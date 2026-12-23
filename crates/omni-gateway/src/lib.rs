@@ -1,0 +1,191 @@
+mod admin;
+mod auth;
+mod dispatch;
+mod flows;
+mod protocol;
+mod spec;
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Context, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::StatusCode,
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use omni_core::{field, id, now};
+use omni_storage::{MetadataStore, Sqlite};
+use omni_webhook::Outbox;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::broadcast;
+
+type Api = Result<Json<Value>, Error>;
+#[derive(Debug)]
+struct Error(StatusCode, String);
+impl Error {
+    fn upstream(e: anyhow::Error) -> Self {
+        Self(StatusCode::BAD_GATEWAY, e.to_string())
+    }
+}
+impl From<anyhow::Error> for Error {
+    fn from(e: anyhow::Error) -> Self {
+        let msg = format!("{e:#}");
+        Self(
+            if msg.ends_with("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            msg,
+        )
+    }
+}
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            Json(json!({"type":"error","error":{"type":"api_error","message":self.1}})),
+        )
+            .into_response()
+    }
+}
+#[derive(Clone)]
+pub struct App {
+    db: Sqlite,
+    admin: String,
+    worker: String,
+    client: reqwest::Client,
+    outbox: Outbox,
+    events: broadcast::Sender<Value>,
+    buckets: Arc<Mutex<HashMap<String, auth::Bucket>>>,
+    stream_lock: Arc<tokio::sync::Mutex<()>>,
+}
+impl App {
+    pub fn new(path: &str, admin: String, worker: String) -> anyhow::Result<Self> {
+        ensure!(
+            !admin.trim().is_empty() && !worker.trim().is_empty() && admin != worker,
+            "distinct credentials required"
+        );
+        let db = Sqlite::open(path)?;
+        let app = Self {
+            outbox: Outbox(db.clone()),
+            db,
+            admin,
+            worker,
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(180))
+                .build()?,
+            events: broadcast::channel(256).0,
+            buckets: Default::default(),
+            stream_lock: Default::default(),
+        };
+        app.seed()?;
+        Ok(app)
+    }
+    fn seed(&self) -> anyhow::Result<()> {
+        use omni_kb::{SqliteHybridVectorStore, VectorStore, local_vector};
+        for mut job in self.db.list("jobs")? {
+            if job["status"] == "pending" {
+                job["status"] = json!("failed");
+                job["error"] = json!("server restarted");
+                self.db.put("jobs", &job)?;
+            }
+        }
+        if self.db.get("meta", "seed").is_ok() {
+            return Ok(());
+        }
+        self.db.put(
+            "models",
+            &json!({"id":"demo","engine":"mock","name":"本地演示模型","type":"llm"}),
+        )?;
+        self.db.put(
+            "algorithms",
+            &json!({"id":"detector","engine":"mock","name":"演示目标检测"}),
+        )?;
+        self.db.put(
+            "knowledge-bases",
+            &json!({"id":"sop","name":"安防与质检 SOP"}),
+        )?;
+        let store = SqliteHybridVectorStore(self.db.clone());
+        if store.chunks("sop")?.is_empty() {
+            for (title, content) in [
+                (
+                    "安防应急处置 SOP",
+                    "人员入侵 person detected in monitored area，通知值守人员复核区域权限，保留告警记录。发现烟火，按现场预案报告并组织疏散。",
+                ),
+                (
+                    "工业质检标准",
+                    "质检发现缺陷，应记录批次和缺陷等级，隔离不合格品并安排复检。",
+                ),
+            ] {
+                store.add(
+                    "sop",
+                    &id(),
+                    title,
+                    &[content.into()],
+                    &[local_vector(content)],
+                )?;
+            }
+        }
+        for p in omni_orchestrator::templates() {
+            self.db.put("pipelines", &p)?;
+        }
+        self.db.put("meta", &json!({"id":"seed"}))
+    }
+    pub fn router(self, web: &str) -> Router {
+        tokio::spawn(self.outbox.clone().run(self.client.clone()));
+        let protected = Router::new()
+            .route("/api/v1/{kind}", get(admin::list).post(admin::upsert))
+            .route("/api/v1/{kind}/{id}", delete(admin::remove))
+            .route(
+                "/api/v1/metrics",
+                get(|State(a): State<App>| async move { Ok::<_, Error>(Json(a.db.metrics()?)) }),
+            )
+            .route("/api/v1/events/stream", get(admin::events))
+            .route("/api/v1/algorithms/reload", post(admin::reload))
+            .route("/api/v1/algorithms/{id}/test", post(admin::test))
+            .route("/api/v1/models/{id}/test", post(admin::test))
+            .route("/api/v1/models/{id}/load", post(admin::deploy))
+            .route("/api/v1/models/{id}/unload", post(admin::deploy))
+            .route("/api/v1/streams/{id}/start", post(admin::stream_action))
+            .route("/api/v1/streams/{id}/stop", post(admin::stream_action))
+            .route("/api/v1/webhooks/{id}/test", post(admin::push))
+            .route("/api/v1/deliveries/{id}/retry", post(admin::push))
+            .route(
+                "/api/v1/knowledge-bases/{id}/documents",
+                post(flows::documents),
+            )
+            .route("/api/v1/knowledge-bases/{id}/chunks", get(flows::chunks))
+            .route("/api/v1/knowledge-bases/{id}/search", post(flows::search))
+            .route("/api/v1/knowledge-bases/{id}/ask", post(flows::search))
+            .route("/api/v1/pipelines/{id}/run", post(flows::run))
+            .route("/internal/heartbeat", post(admin::heartbeat))
+            .route("/internal/trigger", post(flows::trigger))
+            .route("/open/v1/kb/{id}/search", post(flows::search))
+            .route("/open/v1/algorithms/{id}/infer", post(admin::test))
+            .route("/open/v1/pipelines/{id}/run", post(flows::run))
+            .route("/open/v1/jobs", post(flows::job))
+            .route("/open/v1/jobs/{id}", get(flows::status))
+            .route("/v1/models", get(protocol::models))
+            .route("/v1/embeddings", post(protocol::embed))
+            .route("/v1/chat/completions", post(protocol::chat))
+            .route("/v1/messages", post(protocol::chat))
+            .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+            .route_layer(middleware::from_fn_with_state(self.clone(), auth::guard));
+        protected
+            .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
+            .route("/openapi.json", get(spec::openapi))
+            .fallback_service(tower_http::services::ServeDir::new(web))
+            .with_state(self)
+    }
+}

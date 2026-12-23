@@ -1,0 +1,14 @@
+[package]
+name = "omni-kb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+omni-storage.workspace = true

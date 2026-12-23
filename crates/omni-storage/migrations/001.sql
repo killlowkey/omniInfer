@@ -1,0 +1,23 @@
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+BEGIN;
+-- Each resource type has a separate ID namespace. Only administrators can write configuration.
+CREATE TABLE IF NOT EXISTS resources(
+  kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)),
+  PRIMARY KEY(kind,id)
+);
+CREATE TABLE IF NOT EXISTS counters(kind TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS kb_chunks(
+  id INTEGER PRIMARY KEY, kb TEXT NOT NULL, document TEXT NOT NULL, title TEXT NOT NULL,
+  ordinal INTEGER NOT NULL, content TEXT NOT NULL, vector TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS by_kb ON kb_chunks(kb,document);
+CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(terms);
+CREATE TRIGGER IF NOT EXISTS remove_chunk AFTER DELETE ON kb_chunks BEGIN
+ DELETE FROM kb_fts WHERE rowid=old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS remove_library AFTER DELETE ON resources WHEN old.kind='knowledge-bases' BEGIN
+ DELETE FROM kb_chunks WHERE kb=old.id;
+END;
+PRAGMA user_version=1;
+COMMIT;

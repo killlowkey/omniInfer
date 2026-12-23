@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/omni-*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "deny"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.8"
+async-stream = "0.3"
+futures-util = "0.3"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json","stream","rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+omni-core = { path = "crates/omni-core" }
+omni-hal = { path = "crates/omni-hal" }
+omni-storage = { path = "crates/omni-storage" }
+omni-kb = { path = "crates/omni-kb" }
+omni-scheduler = { path = "crates/omni-scheduler" }
+omni-webhook = { path = "crates/omni-webhook" }
+omni-orchestrator = { path = "crates/omni-orchestrator" }
+omni-gateway = { path = "crates/omni-gateway" }
+omni-server = { path = "crates/omni-server" }
+omni-cli = { path = "crates/omni-cli" }

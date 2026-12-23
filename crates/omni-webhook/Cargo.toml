@@ -1,0 +1,19 @@
+[package]
+name = "omni-webhook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+omni-core.workspace = true
+omni-storage.workspace = true
+tokio.workspace = true
