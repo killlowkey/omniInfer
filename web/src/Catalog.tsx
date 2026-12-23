@@ -1,16 +1,31 @@
 import { useState } from 'react'
-import { Boxes, Cpu, FlaskConical, Plus, RefreshCcw } from 'lucide-react'
-import { request, save, type Algorithm, type Model } from './api'
+import {
+  Boxes,
+  Cpu,
+  FlaskConical,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCcw,
+  Search,
+  Square,
+} from 'lucide-react'
+import { request, save, type Algorithm, type Detection, type Model } from './api'
 import {
   Action,
+  Badge,
+  CopyButton,
   csv,
   Delete,
+  DetectionList,
   Empty,
+  ENGINE_LABEL,
   Form,
   identity,
   Identity,
   Json,
   Modal,
+  MODEL_TYPE_LABEL,
   Options,
   readImage,
   str,
@@ -20,25 +35,31 @@ import {
 
 type Kind = 'models' | 'algorithms'
 type Item = Model | Algorithm
+
 const cvEngines = ['onnx', 'ultralytics']
+
 function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => void }) {
   const { data, notice, refresh } = useConsole()
-  const model = kind === 'models'
-  const m = item as Model | undefined,
-    a = item as Algorithm | undefined
-  const [engine, setEngine] = useState<string>(item?.engine ?? (model ? 'openai' : 'onnx'))
-  const weights = cvEngines.includes(engine)
-  const engines = model
+  const isModel = kind === 'models'
+  const m = item as Model | undefined
+  const a = item as Algorithm | undefined
+  const [engine, setEngine] = useState<string>(item?.engine ?? (isModel ? 'openai' : 'onnx'))
+  const isWeights = cvEngines.includes(engine)
+  const engines = isModel
     ? ['openai', 'anthropic', 'vllm', ...cvEngines, 'mock']
     : [...cvEngines, 'plugin', 'http', 'mock']
+
+  const availablePlugins = [...new Set(data.nodes.flatMap((n) => n.plugins))]
+
   return (
-    <Modal title={(item ? '编辑' : '添加') + (model ? '模型' : '算法')} close={close}>
+    <Modal title={(item ? '编辑' : '接入') + (isModel ? '模型' : '算法')} close={close}>
       <Form
         label="保存配置"
+        cancel={close}
         submit={async (f) => {
           const config = {
             ...identity(f, data[kind], item),
-            ...(weights
+            ...(isWeights
               ? {
                   path: str(f, 'path'),
                   device: str(f, 'device') as 'cpu' | 'cuda',
@@ -46,17 +67,17 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
                 }
               : {}),
           }
-          if (model)
+          if (isModel) {
             await save('models', {
               ...config,
               engine: engine as Model['engine'],
-              type: weights ? 'cv' : (str(f, 'type') as Model['type']),
+              type: isWeights ? 'cv' : (str(f, 'type') as Model['type']),
               base_url: str(f, 'base_url') || undefined,
               model: str(f, 'model') || undefined,
               key_env: str(f, 'key_env') || undefined,
               fallback_id: str(f, 'fallback_id') || undefined,
             })
-          else
+          } else {
             await save('algorithms', {
               ...config,
               engine: engine as Algorithm['engine'],
@@ -64,114 +85,153 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
               plugin: str(f, 'plugin') || undefined,
               url: str(f, 'url') || undefined,
             })
+          }
           close()
           refresh()
-          notice('已保存配置')
+          notice(`已保存${isModel ? '模型' : '算法'}配置`, 'success')
         }}
       >
-        <Identity item={item} />
+        <Identity
+          item={item}
+          idPlaceholder={isModel ? '如：qwen-vl 或 yolo-defect' : '如：fire-detector'}
+        />
+
         <div className="pair">
           <label>
-            推理引擎
+            <span>推理引擎</span>
             <select value={engine} onChange={(e) => setEngine(e.target.value)}>
               {engines.map((x) => (
-                <option key={x}>{x}</option>
+                <option key={x} value={x}>
+                  {ENGINE_LABEL[x] ?? x} ({x})
+                </option>
               ))}
             </select>
           </label>
-          {weights && (
+          {isWeights && (
             <label>
-              运行设备
-              <select name="device" defaultValue={item?.device}>
-                <option>cpu</option>
-                <option>cuda</option>
+              <span>运行设备</span>
+              <select name="device" defaultValue={item?.device ?? 'cpu'}>
+                <option value="cpu">CPU</option>
+                <option value="cuda">CUDA GPU</option>
               </select>
             </label>
           )}
-          {model && !weights && (
+          {isModel && !isWeights && (
             <label>
-              模型类型
-              <select name="type" defaultValue={m?.type}>
-                <option>llm</option>
-                <option>vlm</option>
-                <option>embedding</option>
-                {engine === 'mock' && <option>cv</option>}
+              <span>模型能力类型</span>
+              <select name="type" defaultValue={m?.type ?? 'llm'}>
+                <option value="llm">语言模型 (LLM)</option>
+                <option value="vlm">多模态视觉 (VLM)</option>
+                <option value="embedding">向量嵌入 (Embedding)</option>
+                {engine === 'mock' && <option value="cv">视觉检测 (CV)</option>}
               </select>
             </label>
           )}
         </div>
-        {weights && (
+
+        {isWeights && (
           <>
             <label>
-              节点上的权重路径
+              <span>Worker 节点权重路径</span>
               <input
                 required
                 name="path"
                 defaultValue={item?.path}
-                placeholder={engine === 'onnx' ? 'detector.onnx' : 'detector.pt'}
+                placeholder={engine === 'onnx' ? 'weights/detector.onnx' : 'weights/yolov8n.pt'}
               />
             </label>
             <label>
-              分类标签（按索引顺序）
-              <input name="labels" placeholder="person, car" defaultValue={item?.labels?.join(', ')} />
+              <span>分类标签（逗号分隔，按模型输出索引顺序）</span>
+              <input
+                name="labels"
+                placeholder="person, helmet, fire, smoke"
+                defaultValue={item?.labels?.join(', ')}
+              />
             </label>
           </>
         )}
-        {model && !weights && engine !== 'mock' && (
+
+        {isModel && !isWeights && engine !== 'mock' && (
           <>
             <label>
-              上游模型名称
-              <input name="model" defaultValue={m?.model} required />
-            </label>
-            <label>
-              服务地址
+              <span>上游模型标识</span>
               <input
-                name="base_url"
-                type="url"
-                defaultValue={m?.base_url}
-                placeholder="留空使用引擎默认地址"
+                name="model"
+                defaultValue={m?.model}
+                placeholder={engine === 'anthropic' ? 'claude-sonnet-4-20250514' : 'gpt-4o-mini / Qwen2.5-VL'}
+                required
               />
             </label>
-            <label>
-              密钥环境变量名
-              <input
-                name="key_env"
-                pattern="[A-Za-z_][A-Za-z0-9_]*"
-                defaultValue={m?.key_env}
-                placeholder="OPENAI_API_KEY"
-              />
-            </label>
+            <div className="pair">
+              <label>
+                <span>API 服务地址（可选）</span>
+                <input
+                  name="base_url"
+                  type="url"
+                  defaultValue={m?.base_url}
+                  placeholder="留空使用引擎默认地址"
+                />
+              </label>
+              <label>
+                <span>密钥环境变量名</span>
+                <input
+                  name="key_env"
+                  pattern="[A-Za-z_][A-Za-z0-9_]*"
+                  defaultValue={m?.key_env}
+                  placeholder={engine === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY'}
+                />
+              </label>
+            </div>
           </>
         )}
-        {model && !weights && (
+
+        {isModel && !isWeights && (
           <label>
-            备用模型
-            <select name="fallback_id" defaultValue={m?.fallback_id}>
-              <option value="">不启用</option>
+            <span>容灾备用模型（主模型异常时自动切换）</span>
+            <select name="fallback_id" defaultValue={m?.fallback_id ?? ''}>
+              <option value="">不启用备用模型</option>
               <Options items={data.models.filter((x) => x.id !== item?.id)} />
             </select>
           </label>
         )}
+
         {engine === 'plugin' && (
           <label>
-            插件名称
-            <input list="plugins" name="plugin" defaultValue={a?.plugin} required />
+            <span>Worker 插件名称</span>
+            <input
+              list="plugins"
+              name="plugin"
+              defaultValue={a?.plugin}
+              placeholder={availablePlugins[0] ?? '如：intrusion'}
+              required
+            />
             <datalist id="plugins">
-              {[...new Set(data.nodes.flatMap((n) => n.plugins))].map((p) => (
-                <option key={p}>{p}</option>
+              {availablePlugins.map((p) => (
+                <option key={p} value={p} />
               ))}
             </datalist>
+            <small>
+              当前在线节点已上报插件：{availablePlugins.length ? availablePlugins.join('、') : '暂无'}
+            </small>
           </label>
         )}
+
         {engine === 'http' && (
           <label>
-            HTTP 接口
-            <input type="url" name="url" defaultValue={a?.url} required />
+            <span>HTTP 推理接口地址</span>
+            <input
+              type="url"
+              name="url"
+              defaultValue={a?.url}
+              placeholder="http://127.0.0.1:9000/detect"
+              required
+            />
           </label>
         )}
-        {!model && (
+
+        {!isModel && (
           <label>
-            置信度阈值
+            <span>默认置信度阈值（0 ~ 1）</span>
             <input
               type="number"
               min="0"
@@ -188,23 +248,48 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
   )
 }
 
-function Test({ kind, item, close }: { kind: Kind; item: Item; close: () => void }) {
+function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () => void }) {
   const { refresh } = useConsole()
-  const [result, setResult] = useState<unknown>()
+  const [result, setResult] = useState<Record<string, unknown>>()
+  const [preview, setPreview] = useState<string>()
   const type =
     kind === 'algorithms' || cvEngines.includes(item.engine) ? 'cv' : ((item as Model).type ?? 'llm')
+
+  const chatReply =
+    (
+      result as {
+        choices?: { message?: { content?: string } }[]
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }
+      }
+    )?.choices?.[0]?.message?.content
+
+  const chatUsage = (
+    result as {
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }
+    }
+  )?.usage
+
+  const embedVec = (
+    result as {
+      data?: { embedding?: number[] }[]
+    }
+  )?.data?.[0]?.embedding
+
   return (
-    <Modal title={'在线测试 · ' + item.name} close={close}>
+    <Modal title={`在线测试 · ${item.name}`} size="lg" close={close}>
       <Form
-        label="开始测试"
+        label="发送测试请求"
+        cancel={close}
         submit={async (f) => {
           setResult(undefined)
-          const model = item.id,
-            text = str(f, 'text'),
-            image = await readImage(f, type === 'vlm')
-          if (type === 'cv') setResult(await request(kind + '/' + model + '/test', { image }))
-          else if (type === 'embedding') setResult(await request('/v1/embeddings', { model, input: text }))
-          else {
+          const model = item.id
+          const text = str(f, 'text')
+          const image = await readImage(f, type === 'vlm')
+          if (type === 'cv') {
+            setResult(await request(kind + '/' + model + '/test', { image }))
+          } else if (type === 'embedding') {
+            setResult(await request('/v1/embeddings', { model, input: text }))
+          } else {
             const content = image
               ? [
                   { type: 'text', text },
@@ -225,17 +310,66 @@ function Test({ kind, item, close }: { kind: Kind; item: Item; close: () => void
       >
         {type !== 'cv' && (
           <label>
-            输入内容
+            <span>{type === 'embedding' ? '待向量化文本' : '测试提示词'}</span>
             <textarea
               name="text"
-              defaultValue={type === 'vlm' ? '描述图中的内容' : '你好，请介绍一下自己。'}
+              defaultValue={
+                type === 'vlm'
+                  ? '请描述图片中的主要目标，并判断是否存在安全异常。'
+                  : type === 'embedding'
+                    ? '发现烟火时应按现场预案立即上报并组织疏散。'
+                    : '你好，请简短说明你当前的能力与适用场景。'
+              }
               required
             />
           </label>
         )}
-        {(type === 'cv' || type === 'vlm') && <Upload />}
+        {(type === 'cv' || type === 'vlm') && <Upload label="测试图片" onPreview={setPreview} />}
       </Form>
-      <Json value={result} />
+
+      {result && (
+        <div className="result-panel">
+          {type === 'cv' && (
+            <DetectionList
+              detections={result.detections as Detection[] | undefined}
+              score={typeof result.score === 'number' ? result.score : undefined}
+              previewUrl={preview}
+            />
+          )}
+
+          {chatReply !== undefined && (
+            <div className="result-block result-answer">
+              <div className="result-block-head">
+                <strong>模型回复</strong>
+                <div className="row">
+                  {chatUsage && (
+                    <Badge tone="neutral">
+                      Token: {chatUsage.prompt_tokens ?? 0} 入 / {chatUsage.completion_tokens ?? 0} 出
+                    </Badge>
+                  )}
+                  <CopyButton text={chatReply} label="复制" />
+                </div>
+              </div>
+              <p className="whitespace-pre-wrap">{chatReply}</p>
+            </div>
+          )}
+
+          {embedVec && (
+            <div className="result-block">
+              <div className="result-block-head">
+                <strong>向量输出</strong>
+                <Badge tone="info">维度 {embedVec.length}</Badge>
+              </div>
+              <code className="muted-code">
+                [{embedVec.slice(0, 8).map((n) => n.toFixed(4)).join(', ')}
+                {embedVec.length > 8 ? ', ...' : ''}]
+              </code>
+            </div>
+          )}
+
+          <Json value={result} collapsible label="查看原始接口返回" />
+        </div>
+      )}
     </Modal>
   )
 }
@@ -245,89 +379,200 @@ export default function Catalog({ kind }: { kind: Kind }) {
   const [editor, setEditor] = useState<Item | null>()
   const [test, setTest] = useState<Item>()
   const [filter, setFilter] = useState('')
-  const model = kind === 'models',
-    name = model ? '模型' : '算法',
-    Icon = model ? Boxes : Cpu
-  const items = data[kind].filter((i) =>
-    [i.name, i.id, i.engine].join(' ').toLowerCase().includes(filter.toLowerCase()),
-  )
+  const [tab, setTab] = useState('all')
+
+  const isModel = kind === 'models'
+  const label = isModel ? '模型' : '算法'
+  const Icon = isModel ? Boxes : Cpu
+
+  const tabs = isModel
+    ? [
+        ['all', '全部'],
+        ['chat', '语言 / 多模态'],
+        ['embedding', '向量嵌入'],
+        ['cv', '视觉权重'],
+      ]
+    : [
+        ['all', '全部'],
+        ['weights', '本地权重'],
+        ['plugin', 'Worker 插件'],
+        ['http', 'HTTP 接口'],
+        ['mock', '演示'],
+      ]
+
+  const items = data[kind].filter((i) => {
+    const m = i as Model
+    if (tab !== 'all') {
+      if (isModel) {
+        if (tab === 'chat' && !(!m.type || m.type === 'llm' || m.type === 'vlm')) return false
+        if (tab === 'embedding' && m.type !== 'embedding') return false
+        if (tab === 'cv' && !(m.type === 'cv' || cvEngines.includes(m.engine))) return false
+      } else {
+        if (tab === 'weights' && !cvEngines.includes(i.engine)) return false
+        if (tab !== 'weights' && i.engine !== tab) return false
+      }
+    }
+    if (!filter.trim()) return true
+    const q = filter.toLowerCase()
+    return [i.name, i.id, i.engine, m.model, m.path, (i as Algorithm).plugin, (i as Algorithm).url]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+      .includes(q)
+  })
+
   return (
-    <section>
-      <div className="heading">
-        <input
-          type="search"
-          placeholder={'搜索' + name + '名称、ID 或引擎'}
-          aria-label="搜索"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        />
-        <div className="row">
-          {!model && (
-            <Action
-              run={async () => {
-                const r = await request<{ plugins: string[] }>('algorithms/reload', {})
-                notice('已重载插件 · ' + (r.plugins.join('、') || '无可用插件'))
-                refresh()
-              }}
-            >
-              <RefreshCcw />
-              重载插件
-            </Action>
-          )}
-          <button className="primary" onClick={() => setEditor(null)}>
-            <Plus />
-            添加{name}
-          </button>
-        </div>
-      </div>
-      {items.map((i) => {
-        const m = i as Model,
-          a = i as Algorithm
-        return (
-          <div className="record" key={i.id}>
-            <span className="tile">
-              <Icon />
-            </span>
-            <div className="grow">
-              <strong>{i.name}</strong>
-              <small>{i.id}</small>
-            </div>
-            <span className="tag">{i.engine}</span>
-            <div className="grow">
-              {model ? m.type?.toUpperCase() : a.plugin || a.url || i.path || '演示检测'}
-              <small>
-                {model ? (m.deployed_on ? '已部署到 ' + m.deployed_on : m.model || m.path) : i.device}
-              </small>
-            </div>
-            <div className="row">
-              {model && (m.type === 'cv' || cvEngines.includes(m.engine)) && (
-                <Action
-                  run={async () => {
-                    await request('models/' + i.id + (m.deployed_on ? '/unload' : '/load'), {})
-                    refresh()
-                    notice(m.deployed_on ? '已卸载' : '已部署')
-                  }}
+    <div className="stack">
+      <section className="surface surface-tight">
+        <div className="toolbar">
+          <div className="row">
+            <div className="tabs" role="tablist">
+              {tabs.map(([id, text]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  className="tab-btn"
+                  aria-selected={tab === id}
+                  onClick={() => setTab(id)}
                 >
-                  {m.deployed_on ? '卸载' : '部署'}
-                </Action>
-              )}
-              <button onClick={() => setTest(i)}>
-                <FlaskConical />
-                在线测试
-              </button>
-              <button disabled={!!m.deployed_on} onClick={() => setEditor(i)}>
-                编辑
-              </button>
-              <Delete kind={kind} item={i} disabled={!!m.deployed_on} />
+                  {text}
+                </button>
+              ))}
+            </div>
+            <div className="search-box">
+              <Search />
+              <input
+                type="search"
+                placeholder={`搜索${label}名称、ID 或引擎`}
+                aria-label={`搜索${label}`}
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+              />
             </div>
           </div>
-        )
-      })}
-      {!items.length && <Empty>{filter ? '没有匹配的记录' : '添加' + name + '后即可在线测试'}</Empty>}
+
+          <div className="row">
+            {!isModel && (
+              <Action
+                size="sm"
+                run={async () => {
+                  const r = await request<{ plugins: string[] }>('algorithms/reload', {})
+                  notice('已重载插件：' + (r.plugins.join('、') || '无可用插件'), 'success')
+                  refresh()
+                }}
+              >
+                <RefreshCcw />
+                重载 Worker 插件
+              </Action>
+            )}
+            <button type="button" className="primary btn-sm" onClick={() => setEditor(null)}>
+              <Plus />
+              接入{label}
+            </button>
+          </div>
+        </div>
+
+        {items.length ? (
+          <div>
+            {items.map((i) => {
+              const m = i as Model
+              const a = i as Algorithm
+              const deployable = isModel && (m.type === 'cv' || cvEngines.includes(m.engine))
+              const locked = Boolean(isModel && m.deployed_on)
+              return (
+                <div className="list-row" key={i.id}>
+                  <span className={`tile ${isModel ? 'tile-indigo' : ''}`}>
+                    <Icon />
+                  </span>
+                  <div className="grow">
+                    <div className="row" style={{ gap: 6 }}>
+                      <strong>{i.name}</strong>
+                      <span className="mono-pill">{i.id}</span>
+                      <Badge tone="info">{ENGINE_LABEL[i.engine] ?? i.engine}</Badge>
+                      {isModel && m.type && (
+                        <Badge tone="indigo">{MODEL_TYPE_LABEL[m.type] ?? m.type.toUpperCase()}</Badge>
+                      )}
+                      {locked && <Badge tone="success">已部署 · {m.deployed_on}</Badge>}
+                    </div>
+                    <div className="list-meta">
+                      {isModel ? (
+                        <>
+                          {m.model && <small>上游：{m.model}</small>}
+                          {m.path && <small>权重：{m.path}</small>}
+                          {m.base_url && <small>{m.base_url}</small>}
+                          {m.fallback_id && <small>备用：{m.fallback_id}</small>}
+                        </>
+                      ) : (
+                        <>
+                          {a.plugin && <small>插件：{a.plugin}</small>}
+                          {a.url && <small>{a.url}</small>}
+                          {a.path && <small>权重：{a.path}</small>}
+                          {a.device && <small>{a.device.toUpperCase()}</small>}
+                          {a.threshold !== undefined && <small>阈值 {a.threshold}</small>}
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="row">
+                    {deployable && (
+                      <Action
+                        size="sm"
+                        run={async () => {
+                          await request('models/' + i.id + (m.deployed_on ? '/unload' : '/load'), {})
+                          refresh()
+                          notice(m.deployed_on ? `已从节点卸载 ${i.name}` : `已部署 ${i.name} 到推理节点`, 'success')
+                        }}
+                      >
+                        {m.deployed_on ? <Square /> : <Play />}
+                        {m.deployed_on ? '卸载' : '部署到节点'}
+                      </Action>
+                    )}
+                    <button type="button" className="btn-sm" onClick={() => setTest(i)}>
+                      <FlaskConical />
+                      在线测试
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      disabled={locked}
+                      title={locked ? '模型部署中，请先卸载后再编辑' : '编辑配置'}
+                      onClick={() => setEditor(i)}
+                    >
+                      <Pencil />
+                      编辑
+                    </button>
+                    <Delete
+                      kind={kind}
+                      item={i}
+                      disabled={locked}
+                      title={locked ? '模型部署中，请先卸载后再删除' : '删除 ' + i.name}
+                    />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        ) : (
+          <Empty
+            title={filter || tab !== 'all' ? `没有匹配的${label}` : `暂无${label}`}
+            action={
+              !filter && tab === 'all' ? (
+                <button type="button" className="primary" onClick={() => setEditor(null)}>
+                  <Plus />
+                  接入{label}
+                </button>
+              ) : undefined
+            }
+          />
+        )}
+      </section>
+
       {editor !== undefined && (
         <Editor item={editor ?? undefined} kind={kind} close={() => setEditor(undefined)} />
       )}
-      {test && <Test item={test} kind={kind} close={() => setTest(undefined)} />}
-    </section>
+      {test && <TestBench item={test} kind={kind} close={() => setTest(undefined)} />}
+    </div>
   )
 }

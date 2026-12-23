@@ -1,8 +1,22 @@
 import { useState } from 'react'
-import { Copy, Plus } from 'lucide-react'
-import { request, save, type Hook } from './api'
+import {
+  ArrowUpRight,
+  Clock,
+  Code2,
+  Copy,
+  Eye,
+  KeyRound,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Send,
+  Webhook,
+} from 'lucide-react'
+import { request, save, type Hook, type JobRecord } from './api'
 import {
   Action,
+  Badge,
+  CopyButton,
   csv,
   Delete,
   Empty,
@@ -11,227 +25,565 @@ import {
   Identity,
   Modal,
   Options,
+  relativeTime,
+  RunResultView,
+  SCOPE_META,
   str,
   time,
   useConsole,
+  WEBHOOK_FORMAT_LABEL,
 } from './ui'
 
 const origin = location.origin
-const examples = {
-  curl:
-    'curl ' +
-    origin +
-    '/open/v1/pipelines/qa/run -H "Authorization: Bearer $OMNI_KEY" -H "Content-Type: application/json" -d \'{"query":"安全规范"}\'',
-  OpenAI:
-    'import os, openai\nclient = openai.OpenAI(base_url="' +
-    origin +
-    '/v1", api_key=os.environ["OMNI_KEY"])\nprint(client.chat.completions.create(model="demo", messages=[{"role":"user","content":"你好"}]))',
-  Anthropic:
-    'import os, anthropic\nclient = anthropic.Anthropic(base_url="' +
-    origin +
-    '", api_key=os.environ["OMNI_KEY"])\nprint(client.messages.create(model="demo", max_tokens=512, messages=[{"role":"user","content":"你好"}]))',
-}
+
+const SDK_EXAMPLES = {
+  curl: {
+    label: '同步运行流程 (cURL)',
+    scope: 'run',
+    code:
+      `curl ${origin}/open/v1/pipelines/qa/run \\\n` +
+      `  -H "Authorization: Bearer $OMNI_KEY" \\\n` +
+      `  -H "Content-Type: application/json" \\\n` +
+      `  -d '{"query":"发现烟火怎么处理？"}'`,
+  },
+  asyncJob: {
+    label: '提交异步任务 (cURL)',
+    scope: 'jobs',
+    code:
+      `curl ${origin}/open/v1/jobs \\\n` +
+      `  -H "Authorization: Bearer $OMNI_KEY" \\\n` +
+      `  -H "Content-Type: application/json" \\\n` +
+      `  -d '{"pipeline_id":"qa","input":{"query":"质检缺陷如何隔离？"}}'`,
+  },
+  OpenAI: {
+    label: 'OpenAI Python SDK',
+    scope: 'chat',
+    code:
+      `import os, openai\n` +
+      `client = openai.OpenAI(base_url="${origin}/v1", api_key=os.environ["OMNI_KEY"])\n` +
+      `res = client.chat.completions.create(\n` +
+      `    model="demo",\n` +
+      `    messages=[{"role": "user", "content": "你好"}]\n` +
+      `)\n` +
+      `print(res.choices[0].message.content)`,
+  },
+  Anthropic: {
+    label: 'Anthropic Python SDK',
+    scope: 'chat',
+    code:
+      `import os, anthropic\n` +
+      `client = anthropic.Anthropic(base_url="${origin}", api_key=os.environ["OMNI_KEY"])\n` +
+      `msg = client.messages.create(\n` +
+      `    model="demo",\n` +
+      `    max_tokens=512,\n` +
+      `    messages=[{"role": "user", "content": "你好"}]\n` +
+      `)\n` +
+      `print(msg.content[0].text)`,
+  },
+} as const
+
+const EVENT_PRESETS = [
+  'alert.confirmed',
+  'pipeline.completed',
+  'pipeline.failed',
+  'job.completed',
+  'pipeline.push',
+  '*',
+]
+
 export default function Platform() {
   const { data, refresh, notice } = useConsole()
-  const [key, setKey] = useState(''),
-    [app, setApp] = useState(false),
-    [hook, edit] = useState<Hook | null>()
-  const [sdk, setSdk] = useState<keyof typeof examples>('curl')
+  const [tab, setTab] = useState<'apps' | 'webhooks' | 'jobs'>('apps')
+  const [createdKey, setCreatedKey] = useState('')
+  const [appModal, setAppModal] = useState(false)
+  const [hookModal, setHookModal] = useState<Hook | null>()
+  const [hookEventsDraft, setHookEventsDraft] = useState('alert.confirmed,pipeline.completed')
+  const [sdk, setSdk] = useState<keyof typeof SDK_EXAMPLES>('curl')
+  const [inspectJob, setInspectJob] = useState<JobRecord>()
+
+  function openHookEditor(target: Hook | null) {
+    setHookEventsDraft(target ? target.events.join(',') : 'alert.confirmed,pipeline.completed')
+    setHookModal(target)
+  }
+
+  function toggleEventPreset(ev: string) {
+    const current = csv(hookEventsDraft)
+    if (ev === '*') {
+      setHookEventsDraft('*')
+      return
+    }
+    const filtered = current.filter((x) => x !== '*')
+    const next = filtered.includes(ev) ? filtered.filter((x) => x !== ev) : [...filtered, ev]
+    setHookEventsDraft(next.join(','))
+  }
+
+  const failedDeliveries = data.deliveries.filter((d) => d.status === 'failed').length
+
   return (
     <div className="stack">
-      <section>
-        <div className="heading">
-          <h2>应用密钥</h2>
-          <button className="primary" onClick={() => setApp(true)}>
-            <Plus />
-            创建应用
+      <div className="row-between">
+        <div className="tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === 'apps'}
+            onClick={() => setTab('apps')}
+          >
+            <KeyRound />
+            应用密钥与接入 ({data.apps.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === 'webhooks'}
+            onClick={() => setTab('webhooks')}
+          >
+            <Webhook />
+            Webhook 与投递 ({data.webhooks.length})
+            {failedDeliveries > 0 && <Badge tone="danger">{failedDeliveries} 失败</Badge>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === 'jobs'}
+            onClick={() => setTab('jobs')}
+          >
+            <Clock />
+            异步任务队列 ({data.jobs.length})
           </button>
         </div>
-        {!data.apps.length && <Empty>创建应用并分配权限，即可使用开放接口</Empty>}
-        {data.apps.map((a) => (
-          <div className="record" key={a.id}>
-            <strong className="grow">{a.name}</strong>
-            <span>{a.scopes.join(' · ')}</span>
-            <span>{a.qps} QPS</span>
-            <Delete kind="apps" item={a} />
-          </div>
-        ))}
-      </section>
-      <section>
-        <div className="heading">
-          <h2>Webhook 回调</h2>
-          <button onClick={() => edit(null)}>
-            <Plus />
-            添加回调
-          </button>
-        </div>
-        {data.webhooks.map((h) => (
-          <div className="record" key={h.id}>
-            <div className="grow">
-              <strong>{h.name}</strong>
-              <small>{h.events.join(', ')}</small>
-            </div>
-            <span className="tag">{h.format}</span>
-            <Action
-              run={async () => {
-                await request('webhooks/' + h.id + '/test', {})
-                refresh()
-                notice('测试已加入投递队列')
-              }}
-            >
-              发送测试
-            </Action>
-            <button onClick={() => edit(h)}>编辑</button>
-            <Delete kind="webhooks" item={h} />
-          </div>
-        ))}
-        <h3 className="mt-5">投递记录</h3>
-        {!data.deliveries.length && <small>暂无投递记录</small>}
-        {data.deliveries.map((d) => (
-          <div className="record" key={d.id}>
-            <div className="grow">
-              {d.event} · {data.webhooks.find((h) => h.id === d.webhook_id)?.name ?? d.webhook_id}
-              <small>
-                {time(d.created)} {d.error}
-              </small>
-            </div>
-            <span>
-              {d.attempts} 次 · {{ failed: '失败', pending: '待投递', delivered: '已送达' }[d.status]}
-            </span>
-            {d.status === 'failed' && (
-              <Action
-                run={async () => {
-                  await request('deliveries/' + d.id + '/retry', {})
-                  refresh()
-                }}
-              >
-                重试
-              </Action>
-            )}
-          </div>
-        ))}
-      </section>
-      <section className="stack">
-        <div className="heading">
-          <h2>接入示例</h2>
-          <a href="/openapi.json" target="_blank" rel="noreferrer">
-            OpenAPI 文档
+
+        <div className="row">
+          <a href="/openapi.json" target="_blank" rel="noreferrer" className="button btn-sm">
+            OpenAPI 3.1
+            <ArrowUpRight />
           </a>
         </div>
-        <div className="row">
-          {Object.keys(examples).map((k) => (
-            <button key={k} aria-pressed={sdk === k} onClick={() => setSdk(k as typeof sdk)}>
-              {k}
-            </button>
-          ))}
+      </div>
+
+      {tab === 'apps' && (
+        <div className="stack">
+          <section className="surface surface-tight">
+            <div className="surface-head">
+              <h2>已签发应用 ({data.apps.length})</h2>
+              {data.apps.length > 0 && (
+                <button type="button" className="primary btn-sm" onClick={() => setAppModal(true)}>
+                  <Plus />
+                  创建应用
+                </button>
+              )}
+            </div>
+            {!data.apps.length ? (
+              <Empty
+                title="暂无应用"
+                action={
+                  <button type="button" className="primary" onClick={() => setAppModal(true)}>
+                    <Plus />
+                    创建应用
+                  </button>
+                }
+              />
+            ) : (
+              <div>
+                {data.apps.map((a) => {
+                  const cbName = a.callback_id
+                    ? data.webhooks.find((w) => w.id === a.callback_id)?.name ?? a.callback_id
+                    : undefined
+                  return (
+                    <div className="list-row" key={a.id}>
+                      <span className="tile tile-indigo">
+                        <KeyRound />
+                      </span>
+                      <div className="grow">
+                        <div className="row" style={{ gap: 8 }}>
+                          <strong>{a.name}</strong>
+                          <span className="mono-pill">{a.id}</span>
+                          <Badge tone="neutral">限流 {a.qps} QPS</Badge>
+                          {cbName && <Badge tone="info">任务回调：{cbName}</Badge>}
+                        </div>
+                        <div className="list-meta" style={{ marginTop: 6 }}>
+                          {a.scopes.map((s) => (
+                            <Badge key={s} tone="indigo">
+                              {SCOPE_META[s]?.label ?? s} ({s})
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                      <Delete kind="apps" item={a} />
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+
+          <section className="surface stack">
+            <div className="surface-head" style={{ marginBottom: 0 }}>
+              <div className="row">
+                <Code2 style={{ color: '#1d4ed8' }} />
+                <h2>接入示例</h2>
+              </div>
+              <CopyButton text={SDK_EXAMPLES[sdk].code} label="复制代码" />
+            </div>
+
+            <div className="tabs" role="tablist">
+              {(Object.keys(SDK_EXAMPLES) as (keyof typeof SDK_EXAMPLES)[]).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  role="tab"
+                  className="tab-btn"
+                  aria-selected={sdk === k}
+                  onClick={() => setSdk(k)}
+                >
+                  {SDK_EXAMPLES[k].label}
+                </button>
+              ))}
+            </div>
+
+            <pre className="code-block">{SDK_EXAMPLES[sdk].code}</pre>
+          </section>
         </div>
-        <small>将具备 {sdk === 'curl' ? 'run' : 'chat'} 权限的应用密钥设为环境变量 OMNI_KEY</small>
-        <pre>{examples[sdk]}</pre>
-      </section>
-      {app && (
-        <Modal title="创建应用" close={() => setApp(false)}>
+      )}
+
+      {tab === 'webhooks' && (
+        <div className="stack">
+          <section className="surface surface-tight">
+            <div className="surface-head">
+              <h2>Webhook 回调 ({data.webhooks.length})</h2>
+              {data.webhooks.length > 0 && (
+                <button type="button" className="primary btn-sm" onClick={() => openHookEditor(null)}>
+                  <Plus />
+                  添加回调
+                </button>
+              )}
+            </div>
+            {!data.webhooks.length ? (
+              <Empty
+                title="暂无回调"
+                action={
+                  <button type="button" className="primary" onClick={() => openHookEditor(null)}>
+                    <Plus />
+                    添加回调
+                  </button>
+                }
+              />
+            ) : (
+              <div>
+                {data.webhooks.map((h) => (
+                  <div className="list-row" key={h.id}>
+                    <span className="tile tile-emerald">
+                      <Webhook />
+                    </span>
+                    <div className="grow">
+                      <div className="row" style={{ gap: 8 }}>
+                        <strong>{h.name}</strong>
+                        <Badge tone="info">{WEBHOOK_FORMAT_LABEL[h.format] ?? h.format}</Badge>
+                      </div>
+                      <small className="mono" style={{ marginTop: 2 }}>
+                        {h.url}
+                      </small>
+                      <div className="list-meta" style={{ marginTop: 6 }}>
+                        {h.events.map((ev) => (
+                          <span className="mono-pill" key={ev}>
+                            {ev}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="row">
+                      <Action
+                        size="sm"
+                        run={async () => {
+                          await request('webhooks/' + h.id + '/test', {})
+                          refresh()
+                          notice('已发送测试消息到投递队列', 'success')
+                        }}
+                      >
+                        <Send />
+                        测试推送
+                      </Action>
+                      <button type="button" className="btn-sm" onClick={() => openHookEditor(h)}>
+                        <Pencil />
+                        编辑
+                      </button>
+                      <Delete kind="webhooks" item={h} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="surface surface-tight">
+            <div className="surface-head">
+              <h2>投递记录 ({data.deliveries.length})</h2>
+            </div>
+            {!data.deliveries.length ? (
+              <Empty description="暂无投递记录" />
+            ) : (
+              <div>
+                {data.deliveries.map((d) => {
+                  const hookName = data.webhooks.find((h) => h.id === d.webhook_id)?.name ?? d.webhook_id
+                  const badgeTone =
+                    d.status === 'delivered' ? 'success' : d.status === 'failed' ? 'danger' : 'warning'
+                  const badgeText =
+                    d.status === 'delivered' ? '已送达' : d.status === 'failed' ? '投递失败' : '待投递'
+                  return (
+                    <div className="list-row" key={d.id}>
+                      <div className="grow">
+                        <div className="row" style={{ gap: 8 }}>
+                          <Badge tone={badgeTone}>{badgeText}</Badge>
+                          <strong>{hookName}</strong>
+                          <span className="mono-pill">{d.event}</span>
+                          <small>尝试 {d.attempts} 次</small>
+                        </div>
+                        <small style={{ marginTop: 3 }}>
+                          {time(d.created)} {d.error ? `· ${d.error}` : ''}
+                        </small>
+                      </div>
+                      {d.status === 'failed' && (
+                        <Action
+                          size="sm"
+                          run={async () => {
+                            await request('deliveries/' + d.id + '/retry', {})
+                            refresh()
+                            notice('已重新加入投递队列', 'success')
+                          }}
+                        >
+                          <RotateCcw />
+                          重试
+                        </Action>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {tab === 'jobs' && (
+        <section className="surface surface-tight">
+          <div className="surface-head">
+            <h2>异步任务 ({data.jobs.length})</h2>
+          </div>
+          {!data.jobs.length ? (
+            <Empty description="暂无异步任务" />
+          ) : (
+            <div>
+              {data.jobs.map((j) => {
+                const pipeName = data.pipelines.find((p) => p.id === j.pipeline_id)?.name ?? j.pipeline_id
+                const ownerName =
+                  j.owner === '@admin'
+                    ? '管理员'
+                    : data.apps.find((a) => a.id === j.owner)?.name ?? j.owner
+                const tone =
+                  j.status === 'completed' ? 'success' : j.status === 'failed' ? 'danger' : 'warning'
+                const label =
+                  j.status === 'completed' ? '已完成' : j.status === 'failed' ? '执行失败' : '运行中'
+                return (
+                  <div className="list-row" key={j.id}>
+                    <div className="grow">
+                      <div className="row" style={{ gap: 8 }}>
+                        <Badge tone={tone}>{label}</Badge>
+                        <strong>{pipeName}</strong>
+                        <span className="mono-pill">{j.id.slice(0, 12)}</span>
+                        <small>提交方：{ownerName}</small>
+                      </div>
+                      <small style={{ marginTop: 3 }}>
+                        {relativeTime(j.created)}（{time(j.created)}）
+                        {j.error ? ` · ${j.error}` : ''}
+                      </small>
+                    </div>
+                    {(j.result || j.error) && (
+                      <button type="button" className="btn-sm" onClick={() => setInspectJob(j)}>
+                        <Eye />
+                        查看输出
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {appModal && (
+        <Modal title="创建应用" close={() => setAppModal(false)}>
           <Form
-            label="生成密钥"
+            label="签发密钥"
+            cancel={() => setAppModal(false)}
             submit={async (f) => {
               const scopes = f.getAll('scope').map(String)
-              if (!scopes.length) throw Error('至少选择一项权限')
+              if (!scopes.length) throw Error('请至少勾选一项接口权限')
               const a = await save('apps', {
                 name: str(f, 'name'),
                 scopes,
                 qps: Number(f.get('qps')),
                 callback_id: str(f, 'callback') || undefined,
               })
-              setApp(false)
-              setKey(a.key!)
+              setAppModal(false)
+              setCreatedKey(a.key!)
               refresh()
+              notice(`已创建应用「${a.name}」`, 'success')
             }}
           >
-            <label>
-              应用名称
-              <input name="name" required />
-            </label>
-            <label>
-              每秒请求上限
-              <input name="qps" type="number" min="1" max="10000" defaultValue="10" required />
-            </label>
-            <fieldset>
-              <legend>接口权限</legend>
-              <div className="row">
-                {['chat', 'embed', 'kb', 'infer', 'run', 'jobs'].map((s) => (
-                  <label className="check" key={s}>
-                    <input name="scope" type="checkbox" value={s} />
-                    {s}
+            <div className="pair">
+              <label>
+                <span>应用名称</span>
+                <input name="name" required placeholder="如：厂区安防大屏" />
+              </label>
+              <label>
+                <span>每秒限流上限 (QPS)</span>
+                <input name="qps" type="number" min="1" max="10000" defaultValue="20" required />
+              </label>
+            </div>
+            <div>
+              <span className="field-label" style={{ marginBottom: 6 }}>
+                接口权限范围
+              </span>
+              <div className="scope-grid">
+                {Object.entries(SCOPE_META).map(([s, meta]) => (
+                  <label className="scope-card" key={s}>
+                    <input name="scope" type="checkbox" value={s} defaultChecked={s === 'chat' || s === 'run'} />
+                    <div>
+                      <strong style={{ display: 'block', fontSize: 13 }}>{meta.label}</strong>
+                      <small className="mono" style={{ fontSize: 11 }}>
+                        {s}
+                      </small>
+                    </div>
                   </label>
                 ))}
               </div>
-            </fieldset>
+            </div>
             <label>
-              任务回调
+              <span>异步任务完成回调（可选）</span>
               <select name="callback">
-                <option value="">无</option>
+                <option value="">不绑定回调</option>
                 <Options items={data.webhooks} />
               </select>
             </label>
           </Form>
         </Modal>
       )}
-      {key && (
-        <Modal title="密钥仅显示一次，请立即保存" close={() => setKey('')}>
-          <pre>{key}</pre>
-          <Action
-            run={async () => {
-              await navigator.clipboard.writeText(key)
-              setKey('')
-              notice('已复制密钥')
-            }}
-          >
-            <Copy />
-            复制并关闭
-          </Action>
+
+      {createdKey && (
+        <Modal title="密钥仅显示一次，请妥善保存" size="sm" close={() => setCreatedKey('')}>
+          <pre className="code-block">{createdKey}</pre>
+          <div className="form-actions">
+            <button type="button" onClick={() => setCreatedKey('')}>
+              我已保存
+            </button>
+            <Action
+              variant="primary"
+              run={async () => {
+                await navigator.clipboard.writeText(createdKey)
+                setCreatedKey('')
+                notice('已复制密钥到剪贴板', 'success')
+              }}
+            >
+              <Copy />
+              复制并关闭
+            </Action>
+          </div>
         </Modal>
       )}
-      {hook !== undefined && (
-        <Modal title="配置回调" close={() => edit(undefined)}>
+
+      {hookModal !== undefined && (
+        <Modal title={hookModal ? '编辑回调' : '添加回调'} close={() => setHookModal(undefined)}>
           <Form
-            label="保存回调"
+            label="保存回调通道"
+            cancel={() => setHookModal(undefined)}
             submit={async (f) => {
+              const events = csv(str(f, 'events'))
+              if (!events.length) throw Error('请至少填写或选择一个订阅事件')
               await save('webhooks', {
-                ...identity(f, data.webhooks, hook ?? undefined),
+                ...identity(f, data.webhooks, hookModal ?? undefined),
                 url: str(f, 'url'),
                 format: str(f, 'format') as Hook['format'],
                 secret: str(f, 'secret') || undefined,
-                events: csv(str(f, 'events')),
+                events,
               })
               refresh()
-              edit(undefined)
+              setHookModal(undefined)
+              notice('Webhook 回调已保存', 'success')
             }}
           >
-            <Identity item={hook ?? undefined} />
+            <Identity item={hookModal ?? undefined} idPlaceholder="如：sec-dingtalk" />
             <label>
-              回调地址
-              <input type="url" name="url" required defaultValue={hook?.url} />
+              <span>回调接收地址 (HTTP/HTTPS)</span>
+              <input
+                type="url"
+                name="url"
+                required
+                defaultValue={hookModal?.url}
+                placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
+              />
             </label>
+            <div className="pair">
+              <label>
+                <span>消息格式</span>
+                <select name="format" defaultValue={hookModal?.format ?? 'json'}>
+                  {Object.entries(WEBHOOK_FORMAT_LABEL).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>签名密钥（可选）</span>
+                <input
+                  type="password"
+                  name="secret"
+                  placeholder={hookModal ? '留空则保留原密钥' : '用于 HMAC-SHA256 验签'}
+                />
+              </label>
+            </div>
             <label>
-              签名密钥
-              <input type="password" name="secret" placeholder="留空保留原密钥" />
-            </label>
-            <label>
-              消息格式
-              <select name="format" defaultValue={hook?.format}>
-                {['json', 'dingtalk', 'feishu', 'wecom'].map((s) => (
-                  <option key={s}>{s}</option>
-                ))}
-              </select>
-            </label>
-            <label>
-              订阅事件（逗号分隔，* 表示全部）
+              <span>订阅事件（逗号分隔，* 表示订阅全部）</span>
               <input
                 name="events"
                 required
-                defaultValue={hook?.events.join(',') ?? 'alert.confirmed,pipeline.completed'}
+                value={hookEventsDraft}
+                onChange={(e) => setHookEventsDraft(e.target.value)}
               />
             </label>
+            <div className="row" style={{ gap: 6 }}>
+              <small>快速选择：</small>
+              {EVENT_PRESETS.map((ev) => {
+                const selected = csv(hookEventsDraft).includes(ev)
+                return (
+                  <button
+                    key={ev}
+                    type="button"
+                    className="btn-sm"
+                    aria-pressed={selected}
+                    onClick={() => toggleEventPreset(ev)}
+                  >
+                    {ev}
+                  </button>
+                )
+              })}
+            </div>
           </Form>
+        </Modal>
+      )}
+
+      {inspectJob && (
+        <Modal
+          title="异步任务输出详情"
+          subtitle={`任务 ID: ${inspectJob.id} · ${time(inspectJob.created)}`}
+          size="lg"
+          close={() => setInspectJob(undefined)}
+        >
+          <RunResultView result={inspectJob.result} error={inspectJob.error} />
         </Modal>
       )}
     </div>

@@ -1,1 +1,6 @@
-<svg viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg"><path fill="#225be6" d="M18 0 34 9v18L18 36 2 27V9z"/><path fill="white" d="m18 7 10 6v10l-10 6-10-6V13l4 2.5v5.2l6 3.5 6-3.5v-5.4l-10-6z"/><path fill="#8aebff" d="m18 13 4 2.5V20L18 22.5 14 20v-4.5z"/></svg>
+<svg viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect width="36" height="36" rx="9" fill="#1D4ED8" />
+  <path d="M18 7L27.5 12.5V23.5L18 29L8.5 23.5V12.5L18 7Z" stroke="white" stroke-width="2.2" stroke-linejoin="round" />
+  <path d="M18 7V18M18 18L27.5 12.5M18 18L8.5 12.5M18 18V29" stroke="white" stroke-opacity="0.55" stroke-width="1.6" />
+  <circle cx="18" cy="18" r="3.4" fill="#60A5FA" stroke="white" stroke-width="1.6" />
+</svg>
