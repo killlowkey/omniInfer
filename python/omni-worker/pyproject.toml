@@ -1,0 +1,30 @@
+[project]
+name = "omni-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "fastapi>=0.115", "uvicorn>=0.30", "pydantic>=2.10", "httpx>=0.28",
+  "numpy>=1.26", "onnxruntime>=1.20", "opencv-python>=4.10",
+  "openai>=2", "anthropic>=0.60", "psutil>=6",
+]
+
+[project.optional-dependencies]
+yolo = ["ultralytics>=8.3"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.25", "ruff", "mypy", "onnx", "types-psutil"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project.scripts]
+omni-worker = "omni_worker.app:main"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.mypy]
+ignore_missing_imports = true
+check_untyped_defs = true
