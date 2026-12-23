@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 pub trait NodeExecutor: Sync {
     fn execute(
         &self,
@@ -17,6 +17,16 @@ fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .as_str()
         .filter(|x| !x.is_empty())
         .with_context(|| key.to_string())
+}
+// A path carries only its ancestors' writes. Replay in topological order
+// (edge declaration order breaks ties), so siblings cannot reset unrelated fields.
+type Writes = std::collections::BTreeMap<usize,serde_json::Map<String,Value>>;
+fn materialize(base:&Value,writes:&Writes)->Value {
+    let mut state=base.clone();
+    for changes in writes.values(){
+        state.as_object_mut().unwrap().extend(changes.clone());
+    }
+    state
 }
 impl<'a> Graph<'a> {
     pub fn parse(p: &'a Value) -> Result<Self> {
@@ -96,19 +106,21 @@ impl<'a> Graph<'a> {
     }
     pub async fn run(&self, executor: &impl NodeExecutor, mut state: Value) -> Result<Value> {
         ensure!(state.is_object(), "input must be an object");
-        let mut active = HashSet::from([string(self.nodes[0], "id")?]);
-        let mut trace = vec![];
-        let mut filtered = false;
-        for n in &self.nodes {
-            let id = string(n, "id")?;
-            if !active.contains(id) {
-                continue;
-            }
+        state.as_object_mut().unwrap().remove("confirmed");
+        let mut active=HashMap::from([(string(self.nodes[0],"id")?,Writes::new())]);
+        let mut trace=vec![];
+        let mut completed=Writes::new();
+        let mut rejected=Writes::new();
+        let mut success=false;
+        for (index,n) in self.nodes.iter().enumerate() {
+            let id=string(n,"id")?;
+            let Some(mut writes)=active.remove(id) else {continue};
+            let mut branch=materialize(&state,&writes);
             let mut condition = None;
             match string(n, "type")? {
                 "input" => {}
                 "condition" => {
-                    let left = &state[string(n, "field")?];
+                    let left = &branch[string(n, "field")?];
                     let right = &n["value"];
                     condition = Some(if n["op"] == "eq" {
                         left == right
@@ -118,22 +130,36 @@ impl<'a> Graph<'a> {
                             .is_some_and(|(a, b)| a >= b)
                     });
                 }
-                _ => executor
-                    .execute(n, &mut state)
-                    .await
-                    .with_context(|| format!("node {id}"))?,
+                kind => {
+                    let before=branch.clone();
+                    executor.execute(n,&mut branch).await.with_context(||format!("node {id}"))?;
+                    let changes=branch.as_object().context("node output")?.iter()
+                        .filter(|(k,v)| if k.as_str()=="confirmed"{kind=="vlm_analyze"}else{before.get(*k)!=Some(*v)})
+                        .map(|(k,v)|(k.clone(),v.clone())).collect();
+                    writes.insert(index,changes);
+                }
             }
             trace.push(json!({"id":id,"type":n["type"],"condition":condition}));
             let mut followed = false;
             for (to, when) in self.edges.get(id).into_iter().flatten() {
                 if condition.is_none() || condition == Some(when.unwrap_or(true)) {
-                    active.insert(*to);
+                    active.entry(*to).or_default().extend(writes.clone());
                     followed = true;
                 }
             }
-            if condition == Some(false) && !followed {
-                filtered = true
+            if !followed {
+                if condition==Some(false) || self.edges.contains_key(id) {
+                    rejected.extend(writes);
+                } else {
+                    success=true;
+                    completed.extend(writes);
+                }
             }
+        }
+        let filtered=!success;
+        state=materialize(&state,if success {&completed}else{&rejected});
+        if filtered && state["confirmed"]==true {
+            state.as_object_mut().unwrap().remove("confirmed");
         }
         state["trace"] = json!(trace);
         state["filtered"] = json!(filtered);
