@@ -1,0 +1,8 @@
+services:
+  worker:
+    build:
+      args:
+        ENABLE_YOLO: "1"
+    gpus: all
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility

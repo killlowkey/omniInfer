@@ -1,0 +1,56 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: omni-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omni
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: omni}
+  template:
+    metadata:
+      labels: {app: omni}
+    spec:
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: server
+          image: omni-server:local
+          envFrom:
+            - secretRef: {name: omni-keys}
+          volumeMounts:
+            - {name: metadata, mountPath: /data}
+          readinessProbe:
+            httpGet: {path: /health, port: 8080}
+        - name: worker
+          image: omni-worker:local
+          env:
+            - name: OMNI_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef: {name: omni-keys, key: OMNI_WORKER_TOKEN}
+          readinessProbe:
+            httpGet: {path: /health, port: 8090}
+      volumes:
+        - name: metadata
+          persistentVolumeClaim: {claimName: omni-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omni
+spec:
+  selector: {app: omni}
+  ports:
+    - port: 8080
+      targetPort: 8080

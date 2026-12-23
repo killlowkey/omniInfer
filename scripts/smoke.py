@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -14,7 +15,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from dev import ROOT, services
+from dev import ROOT, WORKER, services
 
 secret = secrets.token_hex(24)
 received = []
@@ -49,7 +50,7 @@ def address():
         return s.getsockname()
 
 
-def wait(check, seconds=45):
+def wait(check, seconds=120):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
@@ -64,7 +65,7 @@ def wait(check, seconds=45):
     raise TimeoutError(check)
 
 
-def run(env, sink):
+def run(env, sink, children):
     base = env["OMNI_SERVER_URL"]
     admin = env["OMNI_ADMIN_KEY"]
     prefix = "/api/v1/"
@@ -160,6 +161,13 @@ def run(env, sink):
         "embedding"
     ]
     print("OpenAI + Anthropic, SSE, embeddings and scopes passed")
+    if env.get("OMNI_TEST_CLIENTS"):
+        subprocess.run(
+            [children[1].args[0], str(ROOT / "scripts/clients.py")],
+            env=dict(env, OMNI_ADMIN_KEY=key),
+            check=True,
+            timeout=240,
+        )
     kb = call(prefix + "knowledge-bases", {"name": "test", "embedding_model": "demo"})[
         "id"
     ]
@@ -203,6 +211,13 @@ def run(env, sink):
                 {e["event"] for e in received}
             )
         )
+        if env.get("OMNI_TEST_RESTART"):
+            worker = children[1]
+            worker.terminate()
+            worker.wait(timeout=12)
+            children[1] = subprocess.Popen(worker.args, cwd=WORKER, env=env)
+            wait(lambda: sum(e["event"] == "alert.confirmed" for e in received) >= 2)
+            print("worker restart resumed sampling")
         call(endpoint + "/stop", {})
     result = next(e["data"] for e in received if e["event"] == "alert.confirmed")
     assert result["confirmed"] and result["citations"] and result["answer"]
@@ -224,7 +239,7 @@ if __name__ == "__main__":
         tempfile.TemporaryDirectory() as tmp,
     ):
         threading.Thread(target=sink.serve_forever, daemon=True).start()
-        bind = "%s:%s" % address()
+        bind = "{}:{}".format(*address())
         worker = address()[1]
         env = dict(
             os.environ,
@@ -237,6 +252,6 @@ if __name__ == "__main__":
             OMNI_ADMIN_KEY=secrets.token_hex(24),
             OMNI_WORKER_TOKEN=secrets.token_hex(24),
         )
-        with services(env):
-            run(env, "http://%s:%s" % sink.server_address)
+        with services(env) as processes:
+            run(env, "http://{}:{}".format(*sink.server_address), processes)
         sink.shutdown()

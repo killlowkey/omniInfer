@@ -1,0 +1,13 @@
+FROM python:3.12-slim-bookworm
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY python/omni-worker/ ./
+ARG ENABLE_YOLO=0
+ENV UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1
+RUN if [ "$ENABLE_YOLO" = "1" ]; then uv sync --frozen --no-dev --extra yolo; else uv sync --frozen --no-dev; fi && uv cache clean
+ENV PATH="/app/.venv/bin:$PATH" OMNI_WORKER_HOST=0.0.0.0 HOME=/tmp
+EXPOSE 8090
+USER 10001:10001
+HEALTHCHECK --interval=15s --timeout=5s CMD ["python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health',timeout=3)"]
+ENTRYPOINT ["omni-worker"]

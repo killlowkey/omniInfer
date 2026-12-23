@@ -1,0 +1,8 @@
+services:
+  worker2:
+    extends:
+      file: docker-compose.yml
+      service: worker
+    environment:
+      OMNI_WORKER_ID: edge-02
+      OMNI_WORKER_URL: http://worker2:8090

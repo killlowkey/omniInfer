@@ -1,0 +1,23 @@
+FROM node:24-bookworm-slim AS console
+WORKDIR /ui
+COPY web/package*.json ./
+RUN npm ci
+COPY web ./
+RUN npm run build
+
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+RUN cargo build --locked --release -p omni-server -p omni-cli
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && mkdir /data && chown 10001 /data
+WORKDIR /app
+COPY --from=build /src/target/release/omni-server /src/target/release/omni /usr/local/bin/
+COPY --from=console /ui/dist web/dist
+ENV OMNI_BIND=0.0.0.0:8080 OMNI_DB=/data/omni.sqlite
+USER 10001:10001
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=5s CMD ["omni","health"]
+ENTRYPOINT ["omni-server"]
