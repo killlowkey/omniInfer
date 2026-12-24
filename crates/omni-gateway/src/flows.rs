@@ -4,6 +4,32 @@ use axum::Extension;
 use omni_kb::{Chunker, Paragraphs, SqliteHybridVectorStore, VectorStore};
 use omni_orchestrator::{Graph, NodeExecutor};
 
+fn parse_vlm_json(text: &str) -> anyhow::Result<Value> {
+    let trimmed = text.trim();
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```JSON"))
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed)
+        .trim()
+        .strip_suffix("```")
+        .unwrap_or(trimmed)
+        .trim();
+    if let Ok(v) = serde_json::from_str::<Value>(stripped)
+        && v.is_object()
+    {
+        return Ok(v);
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+        && let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end])
+        && v.is_object()
+    {
+        return Ok(v);
+    }
+    anyhow::bail!("VLM response did not contain valid JSON object")
+}
+
 impl App {
     pub fn emit(&self, name: &str, data: Value, target: Option<&str>) -> anyhow::Result<Value> {
         let e = json!({"id":id(),"event":name,"created":now(),"data":data});
@@ -162,17 +188,21 @@ impl NodeExecutor for Executor<'_> {
                         true,
                     )
                     .await?;
-                let result: Value = serde_json::from_str(
-                    text.trim()
-                        .trim_start_matches("```json")
-                        .trim_end_matches("```"),
-                )?;
-                state["confirmed"] = json!(
-                    result["confirmed"]
-                        .as_bool()
-                        .context("expected boolean confirmed")?
-                );
-                state["description"] = result["description"].clone();
+                let result = parse_vlm_json(&text)?;
+                let confirmed = result["confirmed"]
+                    .as_bool()
+                    .or_else(|| match result["confirmed"].as_str() {
+                        Some("true") | Some("True") => Some(true),
+                        Some("false") | Some("False") => Some(false),
+                        _ => None,
+                    })
+                    .context("expected boolean confirmed")?;
+                state["confirmed"] = json!(confirmed);
+                state["description"] = if result["description"].is_string() {
+                    result["description"].clone()
+                } else {
+                    json!(text.trim())
+                };
             }
             "llm_reason" => {
                 state["answer"] = json!(

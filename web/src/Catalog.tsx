@@ -1,8 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Boxes,
   Cpu,
+  FileUp,
   FlaskConical,
+  HardDrive,
   Pencil,
   Play,
   Plus,
@@ -10,8 +12,19 @@ import {
   Search,
   Sparkles,
   Square,
+  Trash2,
 } from 'lucide-react'
-import { request, save, type Algorithm, type Detection, type Model } from './api'
+import {
+  deleteWeight,
+  listWeights,
+  request,
+  save,
+  uploadWeight,
+  type Algorithm,
+  type Detection,
+  type Model,
+  type WeightFile,
+} from './api'
 import {
   Action,
   Badge,
@@ -39,18 +52,182 @@ type Item = Model | Algorithm
 
 const cvEngines = ['onnx', 'ultralytics']
 
+function formatSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${bytes} B`
+}
+
+function WeightsModal({ close }: { close: () => void }) {
+  const { notice } = useConsole()
+  const [weights, setWeights] = useState<WeightFile[]>([])
+  const [loading, setLoading] = useState(true)
+  const [uploading, setUploading] = useState(false)
+  const fileRef = useRef<HTMLInputElement>(null)
+
+  const load = async () => {
+    setLoading(true)
+    try {
+      setWeights(await listWeights())
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void load()
+  }, [])
+
+  async function onPick(file?: File) {
+    if (!file) return
+    setUploading(true)
+    try {
+      const saved = await uploadWeight(file)
+      notice(
+        `已上传权重 ${saved.name}${saved.labels?.length ? `（内置 ${saved.labels.length} 类标签）` : ''}`,
+        'success',
+      )
+      await load()
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  return (
+    <Modal title="权重文件管理 (.onnx / .pt)" size="lg" close={close}>
+      <div className="stack-sm">
+        <div className="row-between">
+          <small>上传的权重会直接同步至在线 Worker 节点的 weights 目录，供 ONNX / YOLO 模型和算法复用。</small>
+          <div className="row">
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".onnx,.pt"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                void onPick(e.target.files?.[0])
+                e.target.value = ''
+              }}
+            />
+            <button
+              type="button"
+              className="primary pill btn-sm"
+              disabled={uploading}
+              onClick={() => fileRef.current?.click()}
+            >
+              <FileUp />
+              {uploading ? '正在上传…' : '上传权重文件'}
+            </button>
+          </div>
+        </div>
+
+        {loading ? (
+          <Empty title="正在读取权重列表…" />
+        ) : weights.length ? (
+          <div className="surface" style={{ padding: 0 }}>
+            {weights.map((w) => (
+              <div className="list-row" key={w.name}>
+                <span className="glyph">
+                  <HardDrive />
+                </span>
+                <div className="grow">
+                  <div className="row" style={{ gap: 6 }}>
+                    <strong>{w.name}</strong>
+                    <Badge tone="info">{w.format.toUpperCase()}</Badge>
+                    <span className="mono-pill">{w.path}</span>
+                  </div>
+                  <div className="list-meta">
+                    <small>{formatSize(w.size)}</small>
+                  </div>
+                </div>
+                <div className="row">
+                  <CopyButton text={w.path} label="复制路径" />
+                  <button
+                    type="button"
+                    className="btn-sm ghost"
+                    title={`删除 ${w.name}`}
+                    onClick={async () => {
+                      if (!confirm(`确认删除权重文件 ${w.name}？`)) return
+                      try {
+                        await deleteWeight(w.name)
+                        notice(`已删除 ${w.name}`, 'success')
+                        await load()
+                      } catch (e) {
+                        notice(e instanceof Error ? e.message : String(e), 'error')
+                      }
+                    }}
+                  >
+                    <Trash2 />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <Empty
+            title="暂无已上传权重"
+            description="支持上传 YOLOv8 / YOLO11 等标准 .onnx 或 .pt 权重文件"
+          />
+        )}
+      </div>
+    </Modal>
+  )
+}
+
 function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => void }) {
   const { data, notice, refresh } = useConsole()
   const isModel = kind === 'models'
   const m = item as Model | undefined
   const a = item as Algorithm | undefined
   const [engine, setEngine] = useState<string>(item?.engine ?? (isModel ? 'openai' : 'onnx'))
+  const [weightPath, setWeightPath] = useState<string>(item?.path ?? '')
+  const [weights, setWeights] = useState<WeightFile[]>([])
+  const [uploading, setUploading] = useState(false)
+  const [detectedLabels, setDetectedLabels] = useState<number>()
+  const fileRef = useRef<HTMLInputElement>(null)
   const isWeights = cvEngines.includes(engine)
   const engines = isModel
     ? ['openai', 'anthropic', 'vllm', ...cvEngines, 'mock']
     : [...cvEngines, 'plugin', 'http', 'mock']
 
   const availablePlugins = [...new Set(data.nodes.flatMap((n) => n.plugins))]
+
+  useEffect(() => {
+    if (!isWeights) return
+    const ctrl = new AbortController()
+    void listWeights(ctrl.signal)
+      .then((list) => setWeights(list))
+      .catch(() => {})
+    return () => ctrl.abort()
+  }, [isWeights])
+
+  async function handleWeightUpload(file?: File) {
+    if (!file) return
+    setUploading(true)
+    try {
+      const saved = await uploadWeight(file)
+      setWeightPath(saved.path)
+      setDetectedLabels(saved.labels?.length)
+      if (saved.format === 'onnx') setEngine('onnx')
+      else if (saved.format === 'pt') setEngine('ultralytics')
+      setWeights((prev) => {
+        const next = prev.filter((w) => w.name !== saved.name)
+        return [...next, saved].sort((x, y) => x.name.localeCompare(y.name))
+      })
+      notice(
+        `已上传 ${saved.name}${saved.labels?.length ? `（已识别 ${saved.labels.length} 类内置标签）` : ''}`,
+        'success',
+      )
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setUploading(false)
+    }
+  }
 
   return (
     <Modal title={(item ? '编辑' : '接入') + (isModel ? '模型' : '算法')} close={close}>
@@ -132,22 +309,73 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
 
         {isWeights && (
           <>
+            <div className="stack-sm">
+              <div className="row-between">
+                <span className="field-label">权重文件（支持直接上传或选用已有权重）</span>
+                <div>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept=".onnx,.pt"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      void handleWeightUpload(e.target.files?.[0])
+                      e.target.value = ''
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    disabled={uploading}
+                    onClick={() => fileRef.current?.click()}
+                  >
+                    <FileUp />
+                    {uploading ? '正在上传…' : '上传 .onnx / .pt'}
+                  </button>
+                </div>
+              </div>
+              {weights.length > 0 && (
+                <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  {weights.map((w) => {
+                    const active = weightPath === w.path
+                    return (
+                      <button
+                        key={w.name}
+                        type="button"
+                        className={active ? 'btn-sm primary' : 'btn-sm'}
+                        onClick={() => {
+                          setWeightPath(w.path)
+                          if (w.format === 'onnx') setEngine('onnx')
+                          else if (w.format === 'pt') setEngine('ultralytics')
+                        }}
+                      >
+                        {w.name} ({formatSize(w.size)})
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              <label>
+                <span>Worker 权重路径</span>
+                <input
+                  required
+                  name="path"
+                  value={weightPath}
+                  onChange={(e) => setWeightPath(e.target.value)}
+                  placeholder={engine === 'onnx' ? 'weights/yolo11s.onnx' : 'weights/yolo11n.pt'}
+                />
+              </label>
+            </div>
             <label>
-              <span>Worker 权重路径</span>
-              <input
-                required
-                name="path"
-                defaultValue={item?.path}
-                placeholder={engine === 'onnx' ? 'weights/detector.onnx' : 'weights/yolov8n.pt'}
-              />
-            </label>
-            <label>
-              <span>分类标签（逗号分隔）</span>
+              <span>分类标签（逗号分隔，留空自动读取模型内置标签）</span>
               <input
                 name="labels"
-                placeholder="person, helmet, fire, smoke"
+                placeholder="留空自动使用模型内置类别（如 COCO 80 类）"
                 defaultValue={item?.labels?.join(', ')}
               />
+              {detectedLabels ? (
+                <small>当前权重已内置 {detectedLabels} 个分类标签，留空即可自动识别。</small>
+              ) : null}
             </label>
           </>
         )}
@@ -378,6 +606,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
   const { data, refresh, notice } = useConsole()
   const [editor, setEditor] = useState<Item | null>()
   const [test, setTest] = useState<Item>()
+  const [weightsOpen, setWeightsOpen] = useState(false)
   const [filter, setFilter] = useState('')
   const [tab, setTab] = useState('all')
 
@@ -453,6 +682,10 @@ export default function Catalog({ kind }: { kind: Kind }) {
           </div>
 
           <div className="row">
+            <button type="button" className="btn-sm" onClick={() => setWeightsOpen(true)}>
+              <FileUp />
+              管理权重
+            </button>
             {!isModel && (
               <Action
                 size="sm"
@@ -580,6 +813,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
         <Editor item={editor ?? undefined} kind={kind} close={() => setEditor(undefined)} />
       )}
       {test && <TestBench item={test} kind={kind} close={() => setTest(undefined)} />}
+      {weightsOpen && <WeightsModal close={() => setWeightsOpen(false)} />}
     </div>
   )
 }

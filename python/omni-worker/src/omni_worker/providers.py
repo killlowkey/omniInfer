@@ -77,8 +77,10 @@ class OpenAIAdapter(LlmProviderAdapter):
                 res = await client.chat.completions.create(
                     **self.options(c), stream=False
                 )
+                msg = res.choices[0].message
+                text = msg.content or getattr(msg, "reasoning_content", None) or ""
                 yield {
-                    "text": res.choices[0].message.content or "",
+                    "text": text,
                     "input_tokens": res.usage.prompt_tokens if res.usage else 0,
                     "output_tokens": res.usage.completion_tokens if res.usage else 0,
                 }

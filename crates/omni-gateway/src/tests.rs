@@ -26,7 +26,7 @@ async fn both_protocols_stream_vision() {
     .await;
     let app = new_app();
     app.db.put("nodes",&json!({"id":"fake","seen":now(),"url":worker,"devices":[{"name":"cpu","kind":"cpu","free_mb":0}]})).unwrap();
-    let base = serve(app.router("web/dist")).await;
+    let base = serve(app.clone().router("web/dist")).await;
     for api in ["messages", "chat/completions"] {
         let image = if api == "messages" {
             json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"QQ=="}})
@@ -93,7 +93,7 @@ async fn gated_retrieval_and_push() {
 #[tokio::test]
 async fn app_edit_rotate_and_kb_documents() {
     let app = new_app();
-    let base = serve(app.router("web/dist")).await;
+    let base = serve(app.clone().router("web/dist")).await;
     let client = reqwest::Client::new();
     let created: Value = client
         .post(format!("{base}/api/v1/apps"))
@@ -204,4 +204,146 @@ async fn app_edit_rotate_and_kb_documents() {
         .await
         .unwrap();
     assert!(!docs_after.iter().any(|d| d["id"] == doc_id));
+}
+
+#[tokio::test]
+async fn weights_proxy_and_vlm_json_extraction() {
+    use axum::body::Bytes;
+    use axum::extract::Query;
+    let store = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let s1 = store.clone();
+    let s2 = store.clone();
+    let s3 = store.clone();
+    let worker = serve(
+        Router::new()
+            .route(
+                "/weights",
+                get(move || {
+                    let s = s1.clone();
+                    async move {
+                        let list: Vec<Value> = s
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(k, v)| json!({"name":k,"path":format!("weights/{k}"),"size":v,"format":"onnx"}))
+                            .collect();
+                        Json(json!({"weights": list}))
+                    }
+                })
+                .post(move |Query(q): Query<HashMap<String, String>>, body: Bytes| {
+                    let s = s2.clone();
+                    async move {
+                        let name = q["name"].clone();
+                        s.lock().unwrap().insert(name.clone(), body.len());
+                        Json(json!({"name":name,"path":format!("weights/{name}"),"size":body.len(),"format":"onnx"}))
+                    }
+                }),
+            )
+            .route(
+                "/weights/{name}",
+                delete(move |Path(name): Path<String>| {
+                    let s = s3.clone();
+                    async move {
+                        let ok = s.lock().unwrap().remove(&name).is_some();
+                        if ok {
+                            (StatusCode::OK, Json(json!({"ok":true}))).into_response()
+                        } else {
+                            (StatusCode::NOT_FOUND, Json(json!({"detail":"not found"})))
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/chat",
+                post(|| async {
+                    Json(json!({
+                        "text": "分析完成：\n```json\n{\"confirmed\": true, \"description\": \"发现未戴安全帽人员\"}\n```",
+                        "input_tokens": 10,
+                        "output_tokens": 20
+                    }))
+                }),
+            ),
+    )
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id":"w1","seen":now(),"url":worker,"devices":[{"name":"cpu","kind":"cpu","free_mb":1024}]}),
+        )
+        .unwrap();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // Reject unsupported extension
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/weights?name=evil.exe"))
+            .bearer_auth("admin")
+            .body(vec![1u8, 2, 3])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Upload, list, delete
+    let up: Value = client
+        .post(format!("{base}/api/v1/weights?name=custom.onnx"))
+        .bearer_auth("admin")
+        .body(vec![42u8; 16])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(up["path"], "weights/custom.onnx");
+    assert_eq!(up["size"], 16);
+
+    let list: Value = client
+        .get(format!("{base}/api/v1/weights"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["weights"].as_array().unwrap().len(), 1);
+
+    assert!(
+        client
+            .delete(format!("{base}/api/v1/weights/custom.onnx"))
+            .bearer_auth("admin")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+
+    // VLM response with prose + markdown JSON fence parses cleanly
+    app.db
+        .put(
+            "pipelines",
+            &json!({
+                "id": "vlm_fence",
+                "nodes": [
+                    {"id": "0", "type": "input"},
+                    {"id": "1", "type": "vlm_analyze", "model": "demo", "prompt": "check"}
+                ],
+                "edges": [{"source": "0", "target": "1"}]
+            }),
+        )
+        .unwrap();
+    let out = app
+        .run("vlm_fence", json!({"query": "test"}), None)
+        .await
+        .unwrap();
+    assert_eq!(out["confirmed"], true);
+    assert_eq!(out["description"], "发现未戴安全帽人员");
 }

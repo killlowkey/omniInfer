@@ -144,6 +144,14 @@ impl App {
     }
     pub fn router(self, web: &str) -> Router {
         tokio::spawn(self.outbox.clone().run(self.client.clone()));
+        let weights = Router::new()
+            .route(
+                "/api/v1/weights",
+                get(admin::list_weights).post(admin::upload_weight),
+            )
+            .route("/api/v1/weights/{name}", delete(admin::delete_weight))
+            .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
+            .route_layer(middleware::from_fn_with_state(self.clone(), auth::guard));
         let protected = Router::new()
             .route("/api/v1/{kind}", get(admin::list).post(admin::upsert))
             .route("/api/v1/{kind}/{id}", delete(admin::remove))
@@ -189,7 +197,8 @@ impl App {
             .route("/v1/messages", post(protocol::chat))
             .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::guard));
-        protected
+        weights
+            .merge(protected)
             .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
             .route("/openapi.json", get(spec::openapi))
             .fallback_service(tower_http::services::ServeDir::new(web))

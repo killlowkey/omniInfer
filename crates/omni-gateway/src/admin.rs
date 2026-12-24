@@ -1,6 +1,9 @@
 use super::*;
+use axum::body::Bytes;
+use axum::extract::Query;
 use axum::response::sse::{Event, Sse};
 use omni_orchestrator::Graph;
+use std::collections::HashMap;
 use std::convert::Infallible;
 const CONFIG: [&str; 7] = [
     "models",
@@ -367,4 +370,125 @@ pub async fn events(State(app): State<App>) -> Response {
     })
     .keep_alive(Default::default())
     .into_response()
+}
+fn validate_weight_name(name: &str) -> anyhow::Result<String> {
+    let trimmed = name.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && !trimmed.contains('/')
+            && !trimmed.contains('\\')
+            && !trimmed.starts_with('.')
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        "invalid weight filename"
+    );
+    let lower = trimmed.to_ascii_lowercase();
+    ensure!(
+        lower.ends_with(".onnx") || lower.ends_with(".pt"),
+        "only .onnx and .pt weights are supported"
+    );
+    Ok(trimmed.to_owned())
+}
+fn live_workers(app: &App) -> anyhow::Result<Vec<Value>> {
+    Ok(omni_scheduler::SchedulerBackend::rank(
+        &omni_scheduler::LocalPoolScheduler,
+        &app.db.list("nodes")?,
+        &Value::Null,
+        now(),
+    ))
+}
+pub async fn list_weights(State(app): State<App>) -> Api {
+    let workers = live_workers(&app)?;
+    let mut merged: std::collections::BTreeMap<String, Value> = Default::default();
+    for node in workers {
+        let Ok(resp) = app.get(&node, "/weights").await else {
+            continue;
+        };
+        let Ok(body) = resp.json::<Value>().await else {
+            continue;
+        };
+        if let Some(items) = body["weights"].as_array() {
+            for item in items {
+                if let Some(name) = item["name"].as_str() {
+                    merged
+                        .entry(name.to_owned())
+                        .or_insert_with(|| item.clone());
+                }
+            }
+        }
+    }
+    Ok(Json(
+        json!({"weights": merged.into_values().collect::<Vec<_>>()}),
+    ))
+}
+pub async fn upload_weight(
+    State(app): State<App>,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Api {
+    let raw_name = params
+        .get("name")
+        .map(String::as_str)
+        .context("missing name query parameter")?;
+    let name = validate_weight_name(raw_name)?;
+    if body.is_empty() {
+        return Err(anyhow::anyhow!("empty weight file").into());
+    }
+    let workers = live_workers(&app)?;
+    if workers.is_empty() {
+        return Err(Error::upstream(anyhow::anyhow!("no live worker")));
+    }
+    let mut last_result = Value::Null;
+    for node in workers {
+        let base = field(&node, "url")?.trim_end_matches('/');
+        let response = app
+            .client
+            .post(format!("{base}/weights"))
+            .query(&[("name", &name)])
+            .bearer_auth(&app.worker)
+            .header("content-type", "application/octet-stream")
+            .body(body.clone())
+            .send()
+            .await
+            .map_err(|e| Error::upstream(e.without_url().into()))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let detail = response.text().await.unwrap_or_default();
+            return Err(Error::upstream(anyhow::anyhow!(
+                "worker upload failed ({status}): {detail}"
+            )));
+        }
+        last_result = response
+            .json::<Value>()
+            .await
+            .map_err(|e| Error::upstream(e.into()))?;
+    }
+    Ok(Json(last_result))
+}
+pub async fn delete_weight(State(app): State<App>, Path(name): Path<String>) -> Api {
+    let safe = validate_weight_name(&name)?;
+    let workers = live_workers(&app)?;
+    if workers.is_empty() {
+        return Err(Error::upstream(anyhow::anyhow!("no live worker")));
+    }
+    let mut deleted = false;
+    for node in workers {
+        let base = field(&node, "url")?.trim_end_matches('/');
+        let response = app
+            .client
+            .delete(format!("{base}/weights/{safe}"))
+            .bearer_auth(&app.worker)
+            .send()
+            .await
+            .map_err(|e| Error::upstream(e.without_url().into()))?;
+        if response.status().is_success() {
+            deleted = true;
+        }
+    }
+    if !deleted {
+        return Err(anyhow::anyhow!("weight file not found").into());
+    }
+    Ok(Json(json!({"ok": true, "name": safe})))
 }

@@ -33,7 +33,10 @@ export default function Playground() {
   const chatModels = data.models.filter((m) => !m.type || ['llm', 'vlm'].includes(m.type))
   const hashModel = location.hash.split('/')[1]
   const initialModel =
-    chatModels.find((m) => m.id === hashModel)?.id ?? chatModels[0]?.id ?? 'demo'
+    chatModels.find((m) => m.id === hashModel)?.id ??
+    chatModels.find((m) => m.engine !== 'mock')?.id ??
+    chatModels[0]?.id ??
+    'demo'
 
   const [model, setModel] = useState(initialModel)
   const [protocol, setProtocol] = useState<'openai' | 'anthropic'>('openai')

@@ -56,6 +56,7 @@ class Sampler:
                             5000,
                         ],
                     )
+                    self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 if not url.lower().startswith(("rtsp://", "rtmp://", "rtsps://")):
                     self.cap.set(
                         cv2.CAP_PROP_POS_MSEC, self.count * 1000 / self.stream.fps
@@ -66,6 +67,15 @@ class Sampler:
                     self.cap = None
                     self.count = 0
                     raise OSError("no frame")
+                h, w = frame.shape[:2]
+                max_side = max(h, w)
+                if max_side > 1280:
+                    scale = 1280.0 / max_side
+                    frame = cv2.resize(
+                        frame,
+                        (max(1, round(w * scale)), max(1, round(h * scale))),
+                        interpolation=cv2.INTER_AREA,
+                    )
             self.count += 1
             if self.stream.diff:
                 gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 48))

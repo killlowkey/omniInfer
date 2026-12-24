@@ -362,7 +362,19 @@ function StreamStage({
   return (
     <div className="stream-stage" style={large ? { aspectRatio: '16 / 9', borderRadius: 14 } : undefined}>
       {imgUrl ? (
-        <div style={{ position: 'relative', width: '100%', height: '100%', display: 'grid', placeItems: 'center' }}>
+        <div
+          className="stream-frame-box"
+          style={
+            size
+              ? {
+                  aspectRatio: `${size.w} / ${size.h}`,
+                  ...(size.w / size.h >= (large ? 16 / 9 : 16 / 10)
+                    ? { width: '100%' }
+                    : { height: '100%' }),
+                }
+              : { width: '100%', height: '100%' }
+          }
+        >
           <img
             src={imgUrl}
             alt={stream.name}
@@ -376,8 +388,8 @@ function StreamStage({
               const [x1, y1, x2, y2] = d.box
               const left = Math.max(0, Math.min(100, (x1 / size.w) * 100))
               const top = Math.max(0, Math.min(100, (y1 / size.h) * 100))
-              const width = Math.max(2, Math.min(100 - left, ((x2 - x1) / size.w) * 100))
-              const height = Math.max(2, Math.min(100 - top, ((y2 - y1) / size.h) * 100))
+              const width = Math.max(1.5, Math.min(100 - left, ((x2 - x1) / size.w) * 100))
+              const height = Math.max(1.5, Math.min(100 - top, ((y2 - y1) / size.h) * 100))
               return (
                 <div
                   key={idx}
@@ -407,7 +419,9 @@ function StreamStage({
         </span>
         {stream.running && snapshot && (
           <span className="stream-hud-pill mono">
-            帧 {snapshot.frames_sampled ?? 0} · 触发 {snapshot.triggers ?? 0}
+            {snapshot.error
+              ? `异常 ${snapshot.error}`
+              : `帧 ${snapshot.frames_sampled ?? 0} · 触发 ${snapshot.triggers ?? 0}`}
           </span>
         )}
       </div>

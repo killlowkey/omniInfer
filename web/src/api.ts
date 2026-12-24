@@ -165,6 +165,16 @@ export type Worker = {
   disabled_until?: number
 }
 
+export type WeightFile = {
+  name: string
+  path: string
+  size: number
+  format: string
+  modified?: number
+  labels?: string[]
+  input_shape?: number[]
+}
+
 export type Hook = Entity & {
   url: string
   format: 'json' | 'dingtalk' | 'feishu' | 'wecom'
@@ -286,6 +296,42 @@ export function rotateAppKey(id: string) {
 
 export function pingNode(id: string) {
   return request<{ ok: boolean; node_id: string; latency_ms: number }>(`nodes/${id}/ping`, {})
+}
+
+export async function listWeights(signal?: AbortSignal): Promise<WeightFile[]> {
+  const res = await request<{ weights: WeightFile[] }>('weights', undefined, signal)
+  return res.weights ?? []
+}
+
+export async function uploadWeight(file: File): Promise<WeightFile> {
+  const res = await fetch('/api/v1/weights?name=' + encodeURIComponent(file.name), {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + token,
+      'Content-Type': 'application/octet-stream',
+    },
+    body: file,
+  })
+  const text = await res.text()
+  if (!res.ok) {
+    let error: string | undefined
+    try {
+      error = JSON.parse(text).error?.message
+    } catch {
+      error = text.slice(0, 240)
+    }
+    throw Error(res.status === 401 ? '认证失败，请检查管理密钥' : error || res.statusText)
+  }
+  return JSON.parse(text) as WeightFile
+}
+
+export function deleteWeight(name: string) {
+  return request<{ ok: boolean; name: string }>(
+    'weights/' + encodeURIComponent(name),
+    undefined,
+    undefined,
+    'DELETE',
+  )
 }
 
 export function submitJob(pipeline_id: string, input: Record<string, unknown>) {

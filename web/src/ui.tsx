@@ -788,33 +788,35 @@ export function DetectionList({
       </div>
       {previewUrl && (
         <div className="detect-canvas">
-          <img
-            src={previewUrl}
-            alt="检测结果预览"
-            onLoad={(e) =>
-              setImgSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })
-            }
-          />
-          {imgSize &&
-            list.map((d, i) => {
-              if (!d.box || d.box.length < 4) return null
-              const [x1, y1, x2, y2] = d.box
-              const left = Math.max(0, Math.min(100, (x1 / imgSize.w) * 100))
-              const top = Math.max(0, Math.min(100, (y1 / imgSize.h) * 100))
-              const width = Math.max(2, Math.min(100 - left, ((x2 - x1) / imgSize.w) * 100))
-              const height = Math.max(2, Math.min(100 - top, ((y2 - y1) / imgSize.h) * 100))
-              return (
-                <div
-                  key={i}
-                  className="detect-box"
-                  style={{ left: `${left}%`, top: `${top}%`, width: `${width}%`, height: `${height}%` }}
-                >
-                  <span>
-                    {d.label ?? 'target'} {d.score !== undefined ? `${(d.score * 100).toFixed(0)}%` : ''}
-                  </span>
-                </div>
-              )
-            })}
+          <div className="detect-frame">
+            <img
+              src={previewUrl}
+              alt="检测结果预览"
+              onLoad={(e) =>
+                setImgSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })
+              }
+            />
+            {imgSize &&
+              list.map((d, i) => {
+                if (!d.box || d.box.length < 4) return null
+                const [x1, y1, x2, y2] = d.box
+                const left = Math.max(0, Math.min(100, (x1 / imgSize.w) * 100))
+                const top = Math.max(0, Math.min(100, (y1 / imgSize.h) * 100))
+                const width = Math.max(1.5, Math.min(100 - left, ((x2 - x1) / imgSize.w) * 100))
+                const height = Math.max(1.5, Math.min(100 - top, ((y2 - y1) / imgSize.h) * 100))
+                return (
+                  <div
+                    key={i}
+                    className="detect-box"
+                    style={{ left: `${left}%`, top: `${top}%`, width: `${width}%`, height: `${height}%` }}
+                  >
+                    <span>
+                      {d.label ?? 'target'} {d.score !== undefined ? `${(d.score * 100).toFixed(0)}%` : ''}
+                    </span>
+                  </div>
+                )
+              })}
+          </div>
         </div>
       )}
       {list.length > 0 && (
