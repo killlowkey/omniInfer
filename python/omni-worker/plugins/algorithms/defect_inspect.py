@@ -28,8 +28,15 @@ class Plugin(AlgorithmPlugin):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         blur = cv2.GaussianBlur(gray, (21, 21), 0)
         diff = cv2.absdiff(gray, blur)
-        sens = int((self.spec.params or {}).get("sensitivity", 42))
-        min_area = int((self.spec.params or {}).get("min_defect_area", 180))
+        params = self.spec.params or {}
+        sens = int(
+            params["sensitivity"] if params.get("sensitivity") is not None else 42
+        )
+        min_area = int(
+            params["min_defect_area"]
+            if params.get("min_defect_area") is not None
+            else 180
+        )
         _, mask = cv2.threshold(diff, sens, 255, cv2.THRESH_BINARY)
         kernel = np.ones((3, 3), np.uint8)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
@@ -65,7 +72,7 @@ class Plugin(AlgorithmPlugin):
                 annotate_frame(
                     frame,
                     detections,
-                    hud_text=f"DEFECT · Grade {grade} · {len(detections)} issue(s)",
+                    hud_text=f"DEFECT | Grade {grade} | {len(detections)} issue(s)",
                 )
             )
         return out

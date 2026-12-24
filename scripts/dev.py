@@ -14,6 +14,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import URLError
+from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,8 +24,45 @@ EXE = ".exe" if os.name == "nt" else ""
 NPM = "npm.cmd" if os.name == "nt" else "npm"
 
 
+def _normalize_loopback_url(url: str) -> str:
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if host in ("0.0.0.0", "::", ""):
+        netloc = f"127.0.0.1:{parsed.port}" if parsed.port else "127.0.0.1"
+        return urlunsplit(
+            (parsed.scheme or "http", netloc, parsed.path, parsed.query, parsed.fragment)
+        )
+    return url
+
+
+def _terminate_child(child: subprocess.Popen[bytes]) -> None:
+    if child.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(child.pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        try:
+            child.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        return
+    child.terminate()
+    try:
+        child.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+
+
 def _prepare_env(base: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
+    env.setdefault("OMNI_ALLOW_PLUGIN_EDIT", "1")
+    env.setdefault("OMNI_ALLOW_PRIVATE_URLS", "1")
     if os.name == "nt" and not env.get("RUSTUP_TOOLCHAIN"):
         try:
             out = subprocess.check_output(
@@ -80,7 +118,9 @@ def ensure_setup(env: dict[str, str], force: bool = False) -> None:
         _run([NPM, "--prefix", "web", "ci"], env=env)
 
 
-def ensure_build(env: dict[str, str], force_web: bool = False, release: bool = False) -> None:
+def ensure_build(
+    env: dict[str, str], force_web: bool = False, release: bool = False
+) -> None:
     if force_web or _web_needs_build():
         _run([NPM, "--prefix", "web", "run", "build"], env=env)
     cmd = ["cargo", "build", "--locked", "--workspace"]
@@ -106,7 +146,18 @@ def services(env: dict[str, str], with_vite: bool = False):
         if with_vite:
             children.append(
                 subprocess.Popen(
-                    [NPM, "--prefix", "web", "run", "dev", "--", "--host", "127.0.0.1", "--port", "5173"],
+                    [
+                        NPM,
+                        "--prefix",
+                        "web",
+                        "run",
+                        "dev",
+                        "--",
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        "5173",
+                    ],
                     cwd=ROOT,
                     env=env,
                 )
@@ -114,17 +165,16 @@ def services(env: dict[str, str], with_vite: bool = False):
         yield children
     finally:
         for child in children:
-            if child.poll() is None:
-                child.terminate()
-        for child in children:
-            try:
-                child.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
+            _terminate_child(child)
 
 
-def _wait_ready(server_url: str, admin_key: str, processes: list[subprocess.Popen[bytes]], timeout: float = 30.0) -> tuple[bool, bool]:
+def _wait_ready(
+    server_url: str,
+    admin_key: str,
+    processes: list[subprocess.Popen[bytes]],
+    timeout: float = 30.0,
+) -> tuple[bool, bool]:
+    probe_url = _normalize_loopback_url(server_url).rstrip("/")
     deadline = time.monotonic() + timeout
     server_ok = False
     worker_ok = False
@@ -133,7 +183,7 @@ def _wait_ready(server_url: str, admin_key: str, processes: list[subprocess.Pope
             break
         if not server_ok:
             try:
-                with urlopen(f"{server_url}/health", timeout=2) as r:
+                with urlopen(f"{probe_url}/health", timeout=2) as r:
                     if r.status == 200:
                         server_ok = True
             except (URLError, OSError):
@@ -141,7 +191,7 @@ def _wait_ready(server_url: str, admin_key: str, processes: list[subprocess.Pope
         if server_ok and not worker_ok:
             try:
                 req = Request(
-                    f"{server_url}/api/v1/nodes",
+                    f"{probe_url}/api/v1/nodes",
                     headers={"Authorization": f"Bearer {admin_key}"},
                 )
                 with urlopen(req, timeout=2) as r:
@@ -155,7 +205,9 @@ def _wait_ready(server_url: str, admin_key: str, processes: list[subprocess.Pope
     return server_ok, worker_ok
 
 
-def _print_banner(server_url: str, worker_url: str, admin_key: str, with_vite: bool, worker_ok: bool) -> None:
+def _print_banner(
+    server_url: str, worker_url: str, admin_key: str, with_vite: bool, worker_ok: bool
+) -> None:
     line = "─" * 58
     print(f"\n{line}", flush=True)
     print("  OmniInfer 本地环境已就绪", flush=True)
@@ -163,7 +215,10 @@ def _print_banner(server_url: str, worker_url: str, admin_key: str, with_vite: b
     if with_vite:
         print("  前端热更新 (Vite) : http://127.0.0.1:5173", flush=True)
     print(f"  控制面控制台      : {server_url}", flush=True)
-    print(f"  Worker 推理节点   : {worker_url} ({'已上线' if worker_ok else '等待心跳'})", flush=True)
+    print(
+        f"  Worker 推理节点   : {worker_url} ({'已上线' if worker_ok else '等待心跳'})",
+        flush=True,
+    )
     print(f"  OpenAPI 文档      : {server_url}/openapi.json", flush=True)
     print(f"  本地管理密钥      : {admin_key}", flush=True)
     print(f"{line}", flush=True)
@@ -192,8 +247,19 @@ def cmd_run(with_vite: bool = False) -> None:
     ensure_build(env, force_web=False)
 
     bind = env.get("OMNI_BIND", "127.0.0.1:8080")
-    server_url = env.get("OMNI_SERVER_URL", f"http://{bind}")
-    worker_url = env.get("OMNI_WORKER_URL", f"http://{env.get('OMNI_WORKER_HOST', '127.0.0.1')}:{env.get('OMNI_WORKER_PORT', '8090')}")
+    raw_server_url = env.get("OMNI_SERVER_URL") or f"http://{bind}"
+    server_url = _normalize_loopback_url(raw_server_url).rstrip("/")
+    env["OMNI_SERVER_URL"] = server_url
+
+    worker_bind = env.get("OMNI_WORKER_BIND")
+    if worker_bind and ":" in worker_bind:
+        default_worker_url = _normalize_loopback_url(f"http://{worker_bind}").rstrip("/")
+    else:
+        default_worker_url = _normalize_loopback_url(
+            f"http://{env.get('OMNI_WORKER_HOST', '127.0.0.1')}:{env.get('OMNI_WORKER_PORT', '8090')}"
+        ).rstrip("/")
+    worker_url = env.get("OMNI_WORKER_URL", default_worker_url).rstrip("/")
+    env.setdefault("OMNI_WORKER_URL", worker_url)
     admin_key = env.get("OMNI_ADMIN_KEY", "local-admin")
 
     try:
@@ -213,10 +279,25 @@ def cmd_check() -> None:
     os.chdir(ROOT)
     ensure_setup(env, force=False)
     _run(["cargo", "fmt", "--all", "--", "--check"], env=env)
-    _run(["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"], env=env)
+    _run(
+        [
+            "cargo",
+            "clippy",
+            "--locked",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        env=env,
+    )
     _run(["cargo", "test", "--locked", "--workspace"], env=env)
     _run(["uv", "run", "--directory", str(WORKER), "ruff", "check", "."], env=env)
-    _run(["uv", "run", "--directory", str(WORKER), "ruff", "format", "--check", "."], env=env)
+    _run(
+        ["uv", "run", "--directory", str(WORKER), "ruff", "format", "--check", "."],
+        env=env,
+    )
     _run(["uv", "run", "--directory", str(WORKER), "mypy", "src"], env=env)
     _run(["uv", "run", "--directory", str(WORKER), "pytest", "-v"], env=env)
     _run([NPM, "--prefix", "web", "run", "typecheck"], env=env)

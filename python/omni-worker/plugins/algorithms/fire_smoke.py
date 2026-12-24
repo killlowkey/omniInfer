@@ -7,16 +7,21 @@ from omni_worker.engines import AlgorithmPlugin, Data, annotate_frame, decode, e
 
 
 class Plugin(AlgorithmPlugin):
-    """工业园区与仓储烟火检测：基于高饱和明焰色域与灰白烟雾纹理双特征提取。"""
+    """工业园区与仓储烟火检测：基于高饱和明焰色域与灰白烟雾轮廓双特征提取。"""
 
     name = "fire_smoke"
-    description = "烟火融合检测（明焰色度亮度 + 烟雾轮廓特征双校验）"
-    version = "2.0.0"
+    description = "烟火融合检测（明焰色度亮度 + 灰白低饱和烟雾轮廓双校验）"
+    version = "2.1.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "min_area_ratio": {
             "type": "number",
             "default": 0.004,
             "label": "最小火点面积占比",
+        },
+        "smoke_min_area_ratio": {
+            "type": "number",
+            "default": 0.015,
+            "label": "最小烟雾面积占比",
         },
     }
 
@@ -25,26 +30,39 @@ class Plugin(AlgorithmPlugin):
             return {"detections": [], "score": 0.0, "alarm": False}
         frame = decode(data["image"])
         h, w = frame.shape[:2]
-        min_area = max(
-            120,
-            int(h * w * float((self.spec.params or {}).get("min_area_ratio", 0.004))),
+        frame_area = max(1, h * w)
+        params = self.spec.params or {}
+        fire_ratio_min = float(
+            params["min_area_ratio"]
+            if params.get("min_area_ratio") is not None
+            else 0.004
         )
+        smoke_ratio_min = float(
+            params["smoke_min_area_ratio"]
+            if params.get("smoke_min_area_ratio") is not None
+            else 0.015
+        )
+        min_fire_area = max(120, int(frame_area * fire_ratio_min))
+        min_smoke_area = max(240, int(frame_area * smoke_ratio_min))
+
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        fire_mask = cv2.inRange(hsv, (0, 130, 195), (26, 255, 255))
         kernel = np.ones((5, 5), np.uint8)
+
+        # 1. Bright high-saturation flame mask
+        fire_mask = cv2.inRange(hsv, (0, 130, 195), (26, 255, 255))
         fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_OPEN, kernel)
         fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_DILATE, kernel)
 
         detections: list[Data] = []
-        contours, _ = cv2.findContours(
+        fire_contours, _ = cv2.findContours(
             fire_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
         )
-        for cnt in contours:
+        for cnt in fire_contours:
             area = cv2.contourArea(cnt)
-            if area < min_area:
+            if area < min_fire_area:
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
-            conf = min(0.98, 0.55 + (area / max(1, h * w)) * 8.0)
+            conf = min(0.98, 0.55 + (area / frame_area) * 8.0)
             detections.append(
                 {
                     "label": "fire",
@@ -53,10 +71,38 @@ class Plugin(AlgorithmPlugin):
                 }
             )
 
+        # 2. Gray low-saturation mid-high value smoke contour detection
+        smoke_mask = cv2.inRange(hsv, (0, 0, 125), (180, 45, 225))
+        smoke_mask = cv2.bitwise_and(smoke_mask, cv2.bitwise_not(fire_mask))
+        smoke_mask = cv2.morphologyEx(smoke_mask, cv2.MORPH_OPEN, kernel)
+        smoke_mask = cv2.morphologyEx(smoke_mask, cv2.MORPH_CLOSE, kernel)
+
+        smoke_contours, _ = cv2.findContours(
+            smoke_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        for cnt in smoke_contours:
+            area = cv2.contourArea(cnt)
+            # Ignore full-frame uniform gray backgrounds (>= 85% of frame)
+            if area < min_smoke_area or area >= frame_area * 0.85:
+                continue
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            conf = min(0.95, 0.50 + (area / frame_area) * 4.0)
+            detections.append(
+                {
+                    "label": "smoke",
+                    "score": round(float(conf), 3),
+                    "box": [float(x), float(y), float(x + bw), float(y + bh)],
+                }
+            )
+
+        fire_count = sum(1 for d in detections if d["label"] == "fire")
+        smoke_count = sum(1 for d in detections if d["label"] == "smoke")
         out: Data = {
             "detections": detections,
             "score": max((float(d["score"]) for d in detections), default=0.0),
             "alarm": bool(detections),
+            "fire_count": fire_count,
+            "smoke_count": smoke_count,
             "engine": "plugin:fire_smoke",
         }
         if data.get("annotate") or self.spec.annotate:
@@ -64,7 +110,7 @@ class Plugin(AlgorithmPlugin):
                 annotate_frame(
                     frame,
                     detections,
-                    hud_text=f"FIRE/SMOKE · {len(detections)} region(s)",
+                    hud_text=f"FIRE/SMOKE | {fire_count} fire | {smoke_count} smoke",
                 )
             )
         return out

@@ -8,6 +8,7 @@ services:
     environment:
       OMNI_ADMIN_KEY: ${OMNI_ADMIN_KEY:?set OMNI_ADMIN_KEY}
       OMNI_WORKER_TOKEN: ${OMNI_WORKER_TOKEN:?set OMNI_WORKER_TOKEN}
+      OMNI_ALLOW_PLUGIN_EDIT: ${OMNI_ALLOW_PLUGIN_EDIT:-0}
     ports:
       - "${OMNI_LISTEN:-127.0.0.1}:8080:8080"
     volumes:
@@ -24,11 +25,30 @@ services:
       OMNI_SERVER_URL: http://server:8080
       OMNI_WORKER_URL: http://worker:8090
       OMNI_WORKER_TOKEN: ${OMNI_WORKER_TOKEN:?set OMNI_WORKER_TOKEN}
+      OMNI_SAMPLES_DIR: /app/samples
+      OMNI_WEIGHTS_DIR: /app/weights
+      OMNI_ALLOW_PLUGIN_EDIT: ${OMNI_ALLOW_PLUGIN_EDIT:-0}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       VLLM_API_KEY: ${VLLM_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      ZHIPU_API_KEY: ${ZHIPU_API_KEY:-}
+      ARK_API_KEY: ${ARK_API_KEY:-}
+      MOONSHOT_API_KEY: ${MOONSHOT_API_KEY:-}
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
+      SPARK_API_KEY: ${SPARK_API_KEY:-}
+      MINDIE_API_KEY: ${MINDIE_API_KEY:-}
+      SGLANG_API_KEY: ${SGLANG_API_KEY:-}
+      LMDEPLOY_API_KEY: ${LMDEPLOY_API_KEY:-}
+      OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
+      XINFERENCE_API_KEY: ${XINFERENCE_API_KEY:-}
+      TRTLLM_API_KEY: ${TRTLLM_API_KEY:-}
+      LLAMACPP_API_KEY: ${LLAMACPP_API_KEY:-}
     volumes:
-      - ../models:/models:ro
-      - ../python/omni-worker/plugins:/app/plugins:ro
+      - ../python/omni-worker/weights:/app/weights
+      # Writable to allow Plugin Studio hot-editing when OMNI_ALLOW_PLUGIN_EDIT=1
+      - ../python/omni-worker/plugins:/app/plugins
+      - ../web/public/samples:/app/samples:ro
 volumes:
   metadata: {}

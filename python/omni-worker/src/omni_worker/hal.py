@@ -1,10 +1,44 @@
 import importlib.util
 import platform
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import psutil
+
+DOMESTIC_ENGINE_META: dict[str, dict[str, str]] = {
+    "ascend_cann": {"vendor": "华为昇腾", "sdk": "acl", "ext": ".om"},
+    "mindspore": {"vendor": "华为昇思", "sdk": "mindspore_lite", "ext": ".mindir"},
+    "paddle": {"vendor": "百度飞桨", "sdk": "paddle", "ext": ".pdmodel"},
+    "rknn": {"vendor": "瑞芯微", "sdk": "rknnlite", "ext": ".rknn"},
+    "sophgo": {"vendor": "算能 Sophgo", "sdk": "sophon", "ext": ".bmodel"},
+    "cambricon": {"vendor": "寒武纪", "sdk": "magicmind", "ext": ".mm"},
+    "horizon_bpu": {"vendor": "地平线", "sdk": "hobot_dnn", "ext": ".bin"},
+    "musa": {"vendor": "摩尔线程", "sdk": "torch_musa", "ext": ".pt"},
+    "metax": {"vendor": "沐曦", "sdk": "torch_maca", "ext": ".onnx"},
+    "hygon_dcu": {"vendor": "海光 DCU", "sdk": "torch", "ext": ".onnx"},
+    "tensorrt": {"vendor": "NVIDIA TensorRT", "sdk": "tensorrt", "ext": ".engine"},
+    "openvino": {"vendor": "Intel OpenVINO", "sdk": "openvino", "ext": ".xml"},
+    "pytorch": {"vendor": "PyTorch", "sdk": "torch", "ext": ".pt"},
+}
+
+ONNX_COMPAT_ENGINES: frozenset[str] = frozenset(DOMESTIC_ENGINE_META)
+
+_CLI_PATH_CACHE: dict[str, str | None] = {}
+
+
+def _which_cached(binary: str) -> str | None:
+    if binary not in _CLI_PATH_CACHE:
+        _CLI_PATH_CACHE[binary] = shutil.which(binary)
+    return _CLI_PATH_CACHE[binary]
+
+
+def _parse_mb(raw: str) -> int:
+    try:
+        return int(float(raw.strip()))
+    except ValueError:
+        return 0
 
 
 def cpu() -> list[dict[str, Any]]:
@@ -22,10 +56,13 @@ def cpu() -> list[dict[str, Any]]:
 
 
 def nvidia() -> list[dict[str, Any]]:
+    binary = _which_cached("nvidia-smi")
+    if binary is None:
+        return []
     try:
         output = subprocess.check_output(
             [
-                "nvidia-smi",
+                binary,
                 "--query-gpu=name,memory.free,memory.total",
                 "--format=csv,noheader,nounits",
             ],
@@ -36,14 +73,16 @@ def nvidia() -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for line in output.splitlines():
             parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 2:
+            if len(parts) >= 2 and parts[0]:
+                free_mb = _parse_mb(parts[1])
+                total_mb = _parse_mb(parts[2]) if len(parts) >= 3 else free_mb
                 out.append(
                     {
                         "kind": "cuda",
                         "name": parts[0],
                         "vendor": "NVIDIA",
-                        "free_mb": int(parts[1]),
-                        "total_mb": int(parts[2]) if len(parts) >= 3 else int(parts[1]),
+                        "free_mb": free_mb,
+                        "total_mb": total_mb,
                         "domestic": False,
                     }
                 )
@@ -53,9 +92,12 @@ def nvidia() -> list[dict[str, Any]]:
 
 
 def ascend() -> list[dict[str, Any]]:
+    binary = _which_cached("npu-smi")
+    if binary is None:
+        return []
     try:
         output = subprocess.check_output(
-            ["npu-smi", "info", "-l"],
+            [binary, "info", "-l"],
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2,
@@ -81,8 +123,13 @@ def ascend() -> list[dict[str, Any]]:
 def _probe_domestic_cli(
     cmd: list[str], kind: str, name: str, vendor: str, mem_mb: int
 ) -> list[dict[str, Any]]:
+    binary = _which_cached(cmd[0])
+    if binary is None:
+        return []
     try:
-        subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=2)
+        subprocess.check_output(
+            [binary, *cmd[1:]], text=True, stderr=subprocess.DEVNULL, timeout=2
+        )
         return [
             {
                 "kind": kind,
@@ -177,35 +224,32 @@ def _has_module(name: str) -> bool:
         return False
 
 
-_CACHED_CAPS: dict[str, Any] | None = None
+def available_ort_providers() -> list[str]:
+    if not _has_module("onnxruntime"):
+        return []
+    try:
+        import onnxruntime as ort
+
+        return list(ort.get_available_providers())
+    except Exception:  # noqa: BLE001
+        return []
 
 
-def runtime_capabilities() -> dict[str, Any]:
-    global _CACHED_CAPS
-    if _CACHED_CAPS is not None:
-        return _CACHED_CAPS
-    ort_providers: list[str] = []
-    if _has_module("onnxruntime"):
-        try:
-            import onnxruntime as ort
-
-            ort_providers = list(ort.get_available_providers())
-        except Exception:  # noqa: BLE001
-            ort_providers = []
-
-    sdks = {
-        "onnx": bool(ort_providers),
+def probe_engine_sdk(engine: str, ort_providers: list[str] | None = None) -> bool:
+    providers = (
+        available_ort_providers() if ort_providers is None else list(ort_providers)
+    )
+    probes: dict[str, bool] = {
+        "onnx": bool(providers),
         "opencv_dnn": _has_module("cv2"),
         "ultralytics": _has_module("ultralytics"),
-        "tensorrt": _has_module("tensorrt")
-        or "TensorrtExecutionProvider" in ort_providers,
-        "openvino": _has_module("openvino")
-        or "OpenVINOExecutionProvider" in ort_providers,
+        "tensorrt": _has_module("tensorrt") or "TensorrtExecutionProvider" in providers,
+        "openvino": _has_module("openvino") or "OpenVINOExecutionProvider" in providers,
         "pytorch": _has_module("torch"),
         "paddle": _has_module("paddle"),
         "ascend_cann": _has_module("acl")
         or _has_module("ais_bench")
-        or "CANNExecutionProvider" in ort_providers,
+        or "CANNExecutionProvider" in providers,
         "mindspore": _has_module("mindspore_lite") or _has_module("mindspore"),
         "rknn": _has_module("rknnlite") or _has_module("rknn"),
         "sophgo": _has_module("sophon"),
@@ -213,17 +257,61 @@ def runtime_capabilities() -> dict[str, Any]:
         "horizon_bpu": _has_module("hobot_dnn"),
         "musa": _has_module("torch_musa"),
         "metax": _has_module("torch_maca"),
-        "hygon_dcu": _has_module("torch")
-        and "MIGraphXExecutionProvider" in ort_providers,
+        "hygon_dcu": _has_module("torch") and "MIGraphXExecutionProvider" in providers,
         "triton": True,
         "http": True,
         "plugin": True,
-        "local_vision": bool(ort_providers) and _has_module("cv2"),
+        "local_vision": bool(providers) and _has_module("cv2"),
     }
+    if engine in probes:
+        return probes[engine]
+    meta = DOMESTIC_ENGINE_META.get(engine)
+    return _has_module(meta["sdk"]) if meta else False
+
+
+_CACHED_CAPS: dict[str, Any] | None = None
+
+
+def runtime_capabilities() -> dict[str, Any]:
+    global _CACHED_CAPS
+    if _CACHED_CAPS is not None:
+        return _CACHED_CAPS
+    ort_providers = available_ort_providers()
+    engine_names = (
+        "onnx",
+        "opencv_dnn",
+        "ultralytics",
+        "tensorrt",
+        "openvino",
+        "pytorch",
+        "paddle",
+        "ascend_cann",
+        "mindspore",
+        "rknn",
+        "sophgo",
+        "cambricon",
+        "horizon_bpu",
+        "musa",
+        "metax",
+        "hygon_dcu",
+        "triton",
+        "http",
+        "plugin",
+        "local_vision",
+    )
+    sdks = {name: probe_engine_sdk(name, ort_providers) for name in engine_names}
     _CACHED_CAPS = {
         "ort_providers": ort_providers,
         "engines": {
-            k: ("native" if v else ("onnx_compat" if ort_providers else "unavailable"))
+            k: (
+                "native"
+                if v
+                else (
+                    "onnx_compat"
+                    if (ort_providers and k in ONNX_COMPAT_ENGINES)
+                    else "unavailable"
+                )
+            )
             for k, v in sdks.items()
         },
         "native_engines": sorted(k for k, v in sdks.items() if v),

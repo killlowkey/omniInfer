@@ -24,11 +24,14 @@ use omni_webhook::Outbox;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 
 type Api = Result<Json<Value>, Error>;
 #[derive(Debug)]
@@ -40,9 +43,13 @@ impl Error {
 }
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
+        let is_upstream = e.downcast_ref::<dispatch::WorkerHttpError>().is_some()
+            || e.downcast_ref::<reqwest::Error>().is_some();
         let msg = format!("{e:#}");
         Self(
-            if msg.ends_with("not found") {
+            if is_upstream {
+                StatusCode::BAD_GATEWAY
+            } else if msg.ends_with("not found") {
                 StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST
@@ -66,10 +73,14 @@ pub struct App {
     admin: String,
     worker: String,
     client: reqwest::Client,
+    stream_client: reqwest::Client,
     outbox: Outbox,
+    outbox_started: Arc<AtomicBool>,
     events: broadcast::Sender<Value>,
     buckets: Arc<Mutex<HashMap<String, auth::Bucket>>>,
+    app_cache: Arc<RwLock<Option<HashMap<String, Value>>>>,
     stream_lock: Arc<tokio::sync::Mutex<()>>,
+    bg_semaphore: Arc<Semaphore>,
     streams: ShardedStreamRegistry,
 }
 impl App {
@@ -81,6 +92,7 @@ impl App {
         let db = Sqlite::open(path)?;
         let app = Self {
             outbox: Outbox(db.clone()),
+            outbox_started: Arc::new(AtomicBool::new(false)),
             db,
             admin,
             worker,
@@ -89,17 +101,52 @@ impl App {
                 .connect_timeout(Duration::from_secs(4))
                 .timeout(Duration::from_secs(180))
                 .build()?,
+            stream_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(4))
+                .read_timeout(Duration::from_secs(180))
+                .build()?,
             events: broadcast::channel(256).0,
             buckets: Default::default(),
+            app_cache: Arc::new(RwLock::new(None)),
             stream_lock: Default::default(),
+            bg_semaphore: Arc::new(Semaphore::new(32)),
             streams: ShardedStreamRegistry::new(),
         };
         app.seed()?;
         app.hydrate_streams()?;
         Ok(app)
     }
+    pub(crate) fn invalidate_app_cache(&self) {
+        if let Ok(mut cache) = self.app_cache.write() {
+            *cache = None;
+        }
+    }
     fn hydrate_streams(&self) -> anyhow::Result<()> {
-        let rows = self.db.list("streams")?;
+        let ts = now();
+        let online_nodes: HashSet<String> = self
+            .db
+            .list("nodes")?
+            .into_iter()
+            .filter(|n| {
+                ts.saturating_sub(n["seen"].as_u64().unwrap_or_default()) <= 30
+                    && n["disabled_until"].as_u64().unwrap_or_default() <= ts
+            })
+            .filter_map(|n| n["id"].as_str().map(str::to_owned))
+            .collect();
+        let mut rows = self.db.list("streams")?;
+        for s in &mut rows {
+            if s["running"] == true {
+                let node_online = s["node_id"]
+                    .as_str()
+                    .is_some_and(|nid| online_nodes.contains(nid));
+                if !node_online {
+                    s["running"] = json!(false);
+                    s["node_id"] = Value::Null;
+                    self.db.put("streams", s)?;
+                }
+            }
+        }
         let entries = rows
             .iter()
             .filter_map(ShardedStreamRegistry::from_db_value)
@@ -193,7 +240,13 @@ impl App {
         self.db.put("meta", &json!({"id":"seed"}))
     }
     pub fn router(self, web: &str) -> Router {
-        tokio::spawn(self.outbox.clone().run(self.client.clone()));
+        if self
+            .outbox_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            tokio::spawn(self.outbox.clone().run(self.client.clone()));
+        }
         let weights = Router::new()
             .route(
                 "/api/v1/weights",

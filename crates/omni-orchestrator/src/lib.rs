@@ -127,7 +127,9 @@ impl<'a> Graph<'a> {
                     let left = &branch[string(n, "field")?];
                     let right = &n["value"];
                     condition = Some(if n["op"] == "eq" {
-                        left == right
+                        left.as_f64()
+                            .zip(right.as_f64())
+                            .map_or_else(|| left == right, |(a, b)| a == b)
                     } else {
                         left.as_f64()
                             .zip(right.as_f64())
@@ -158,6 +160,8 @@ impl<'a> Graph<'a> {
                     for (k, v) in &changes {
                         if k == "image" {
                             summary.insert("image_updated".into(), json!(true));
+                        } else if k == "annotated_image" {
+                            summary.insert("annotated_image_present".into(), json!(true));
                         } else if k == "citations" {
                             if let Some(arr) = v.as_array() {
                                 summary.insert("citations_count".into(), json!(arr.len()));
@@ -207,12 +211,12 @@ impl<'a> Graph<'a> {
 }
 pub fn templates() -> Vec<Value> {
     let input = json!({"type":"input"});
-    let detector = json!({"type":"algorithm","algorithm_id":"detector"});
+    let detector = json!({"type":"algorithm","algorithm_id":"yolo-industrial"});
     let gate = json!({"type":"condition","field":"score","op":"gte","value":0.5});
     let kb = json!({"type":"kb_retrieve","kb_id":"sop","top_k":3});
     let confirm = json!({"type":"condition","field":"confirmed","op":"eq","value":true});
     let review = json!({"type":"vlm_analyze","model":"demo","prompt":"复核异常，返回 JSON，包含 confirmed 布尔值和 description 描述。"});
-    let reason = json!({"type":"llm_reason","model":"demo","prompt":"依据检索的制度与检测结果回答，注明来源。"});
+    let reason = json!({"type":"llm_reason","model":"local-vlm","prompt":"依据检索的制度与检测结果回答，注明来源。"});
     let mut result = vec![];
     for (id, name, mut nodes) in [
         (
@@ -237,7 +241,7 @@ pub fn templates() -> Vec<Value> {
                 detector,
                 gate,
                 kb.clone(),
-                json!({"type":"llm_reason","model":"demo","prompt":"依据质检标准对缺陷分级，并提出复检建议。"}),
+                json!({"type":"llm_reason","model":"local-vlm","prompt":"依据质检标准对缺陷分级，并提出复检建议。"}),
             ],
         ),
         (
@@ -288,4 +292,42 @@ fn rejects_cycle() {
         .unwrap()
         .push(json!({"source":"2","target":"1"}));
     assert!(Graph::parse(&p).is_err());
+}
+
+#[test]
+fn numeric_eq_and_trace_strips_annotated_image() {
+    struct MockExec;
+    impl NodeExecutor for MockExec {
+        async fn execute(&self, _node: &Value, state: &mut Value) -> Result<()> {
+            state["annotated_image"] = json!("data:image/jpeg;base64,HUGE");
+            state["score"] = json!(1.0);
+            Ok(())
+        }
+    }
+    let p = json!({
+        "id": "t",
+        "nodes": [
+            {"id": "0", "type": "input"},
+            {"id": "1", "type": "algorithm", "algorithm_id": "yolo-industrial"},
+            {"id": "2", "type": "condition", "field": "score", "op": "eq", "value": 1}
+        ],
+        "edges": [
+            {"source": "0", "target": "1"},
+            {"source": "1", "target": "2"}
+        ]
+    });
+    let g = Graph::parse(&p).unwrap();
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let fut = g.run(&MockExec, json!({}));
+    let mut fut = std::pin::pin!(fut);
+    let out = match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(res) => res.unwrap(),
+        std::task::Poll::Pending => panic!("unexpected pending"),
+    };
+    assert_eq!(out["filtered"], false);
+    assert_eq!(out["annotated_image"], "data:image/jpeg;base64,HUGE");
+    let step1_out = &out["trace"][1]["output"];
+    assert!(step1_out.get("annotated_image").is_none());
+    assert_eq!(step1_out["annotated_image_present"], true);
 }

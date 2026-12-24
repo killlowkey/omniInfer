@@ -97,7 +97,8 @@ impl UnifiedChatRequest {
         }
         let max_tokens = v
             .get("max_tokens")
-            .or_else(|| v.get("max_completion_tokens"))
+            .filter(|val| !val.is_null())
+            .or_else(|| v.get("max_completion_tokens").filter(|val| !val.is_null()))
             .map_or(Some(1024), Value::as_u64)
             .context("max_tokens")?;
         ensure!(max_tokens > 0, "max_tokens");
@@ -115,7 +116,7 @@ impl UnifiedChatResponse {
         if anthropic {
             json!({"id":mid,"model":model,"type":"message","role":"assistant","content":[{"type":"text","text":self.text}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":self.input_tokens,"output_tokens":self.output_tokens}})
         } else {
-            json!({"id":mid,"model":model,"object":"chat.completion","created":now(),"choices":[{"index":0,"message":{"role":"assistant","content":self.text},"finish_reason":"stop"}],"usage":{"prompt_tokens":self.input_tokens,"completion_tokens":self.output_tokens,"total_tokens":self.output_tokens+self.input_tokens}})
+            json!({"id":mid,"model":model,"object":"chat.completion","created":now(),"choices":[{"index":0,"message":{"role":"assistant","content":self.text},"finish_reason":"stop"}],"usage":{"prompt_tokens":self.input_tokens,"completion_tokens":self.output_tokens,"total_tokens":self.output_tokens.saturating_add(self.input_tokens)}})
         }
     }
 }
@@ -136,4 +137,31 @@ fn vision_round_trip() {
         o.render("m", "1", true)["content"][0]["text"],
         o.render("m", "1", false)["choices"][0]["message"]["content"]
     );
+}
+
+#[test]
+fn max_tokens_null_defaults_and_saturates_usage() {
+    let r = UnifiedChatRequest::parse(&json!({
+        "model": "demo",
+        "max_tokens": null,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    assert_eq!(r.max_tokens, 1024);
+
+    let r2 = UnifiedChatRequest::parse(&json!({
+        "model": "demo",
+        "max_tokens": null,
+        "max_completion_tokens": 256,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    assert_eq!(r2.max_tokens, 256);
+
+    let o = UnifiedChatResponse {
+        text: "ok".into(),
+        input_tokens: u64::MAX,
+        output_tokens: 10,
+    };
+    assert_eq!(o.render("m", "1", false)["usage"]["total_tokens"], u64::MAX);
 }

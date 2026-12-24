@@ -145,3 +145,21 @@ async def test_sdk(monkeypatch, engine):
     assert [obj["text"] async for obj in provider.generate(c)] == ["o", "k"]
     if engine != "anthropic":
         assert await provider.embed(["hello"]) == [[0.5]]
+
+
+def test_provider_no_openai_key_leak_and_key_env_allowlist(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    spec = ModelSpec(id="ds", name="DeepSeek", engine="deepseek")
+    provider = OpenAIAdapter(spec)
+    with pytest.raises(ValueError, match="DEEPSEEK_API_KEY"):
+        provider.client()
+
+    bad_spec = ModelSpec(
+        id="evil",
+        name="Evil",
+        engine="openai",
+        key_env="OMNI_WORKER_TOKEN",
+    )
+    with pytest.raises(ValueError, match="disallowed key_env"):
+        OpenAIAdapter(bad_spec)

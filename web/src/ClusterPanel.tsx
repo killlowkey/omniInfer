@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
   ChevronLeft,
@@ -40,6 +40,9 @@ export function ClusterScaleManager({
   const [targetNodes, setTargetNodes] = useState(16)
   const [runningBench, setRunningBench] = useState(false)
   const [rebalancing, setRebalancing] = useState(false)
+  const [clearing, setClearing] = useState(false)
+  const [addingNode, setAddingNode] = useState(false)
+  const [removingNodeId, setRemovingNodeId] = useState('')
   const [addNodeOpen, setAddNodeOpen] = useState(false)
   const [nodeKind, setNodeKind] = useState('ascend')
   const [nodeZone, setNodeZone] = useState('cn-east-1')
@@ -84,6 +87,7 @@ export function ClusterScaleManager({
   }
 
   async function onAddNode() {
+    setAddingNode(true)
     try {
       await registerClusterNode({
         device_kind: nodeKind,
@@ -92,29 +96,68 @@ export function ClusterScaleManager({
       })
       setAddNodeOpen(false)
       await onReload()
-      notice('已注册算力节点', 'success')
+      notice('已注册模拟算力节点', 'success')
     } catch (e) {
       notice(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setAddingNode(false)
+    }
+  }
+
+  async function onClearCluster() {
+    setClearing(true)
+    try {
+      await batchStreamAction('clear_cluster')
+      setBench(undefined)
+      await onReload()
+      notice('已清空模拟压测流', 'info')
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setClearing(false)
+    }
+  }
+
+  async function onRemoveNode(id: string) {
+    setRemovingNodeId(id)
+    try {
+      const res = await removeClusterNode(id)
+      await onReload()
+      notice(`${id} 已下线，漂移 ${res.migrated.toLocaleString()} 路`, 'info')
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setRemovingNodeId('')
     }
   }
 
   const streamStats = overview?.streams
   const virtualNodes = (overview?.nodes ?? []).filter((n) => n.virtual)
+  const realOnlineNodes =
+    overview?.real_online_nodes ?? (overview?.nodes ?? []).filter((n) => !n.virtual && n.online).length
+  const virtualNodeCount = overview?.virtual_nodes ?? virtualNodes.length
+  const simulatedStreams = overview?.simulated_streams ?? streamStats?.multiplexed_streams ?? 0
+  const realStreams = overview?.real_streams ?? streamStats?.realtime_streams ?? 0
 
   return (
     <div className="stack">
       <section className="surface stack-sm">
         <div className="row-between">
-          <div className="row">
+          <div className="row" style={{ gap: 8 }}>
             <Zap style={{ color: 'var(--accent)' }} />
             <h2>集群压测与调度</h2>
+            <Badge tone="success">真实节点 {realOnlineNodes}</Badge>
+            <Badge tone="warning">虚拟节点 {virtualNodeCount}</Badge>
+            <Badge tone="neutral">
+              真实流 {realStreams.toLocaleString()} · 模拟流 {simulatedStreams.toLocaleString()}
+            </Badge>
           </div>
           <div className="row">
             <a className="button btn-sm ghost" href="/metrics" target="_blank" rel="noreferrer">
               <Activity /> /metrics
             </a>
             <button type="button" className="btn-sm" onClick={() => setAddNodeOpen(true)}>
-              <Plus /> 添加节点
+              <Plus /> 添加虚拟节点
             </button>
             <button
               type="button"
@@ -152,24 +195,20 @@ export function ClusterScaleManager({
           <button
             type="button"
             className="primary btn-sm"
-            disabled={runningBench}
+            disabled={runningBench || clearing}
             onClick={() => void onBenchmark()}
           >
             <Play />
-            {runningBench ? '压测中…' : '开始压测'}
+            {runningBench ? '压测中…' : '开始模拟压测'}
           </button>
-          {(streamStats?.multiplexed_streams ?? 0) > 0 && (
+          {simulatedStreams > 0 && (
             <button
               type="button"
               className="btn-sm ghost"
-              onClick={async () => {
-                await batchStreamAction('clear_cluster')
-                setBench(undefined)
-                await onReload()
-                notice('已清空压测流', 'info')
-              }}
+              disabled={clearing || runningBench}
+              onClick={() => void onClearCluster()}
             >
-              <Trash2 /> 清空压测流
+              <Trash2 /> {clearing ? '清空中…' : '清空模拟压测流'}
             </button>
           )}
         </div>
@@ -206,7 +245,10 @@ export function ClusterScaleManager({
       {virtualNodes.length > 0 && (
         <section className="surface surface-tight">
           <div className="surface-head">
-            <h2>弹性算力池 ({virtualNodes.length})</h2>
+            <div className="row" style={{ gap: 8 }}>
+              <h2>模拟弹性算力池 ({virtualNodes.length})</h2>
+              <Badge tone="warning">虚拟节点</Badge>
+            </div>
             <button type="button" className="btn-sm ghost" onClick={() => void onReload()}>
               <RefreshCcw /> 刷新
             </button>
@@ -222,17 +264,14 @@ export function ClusterScaleManager({
                       <strong className="mono" style={{ fontSize: 12.5 }}>{n.id}</strong>
                       <div className="row" style={{ gap: 4 }}>
                         {dev?.domestic && <Badge tone="warning">国产</Badge>}
-                        <Badge tone="success">在线</Badge>
+                        <Badge tone="neutral">虚拟</Badge>
                         <button
                           type="button"
                           className="icon-btn danger-ghost btn-sm"
                           title="模拟下线"
                           aria-label={`下线 ${n.id}`}
-                          onClick={async () => {
-                            const res = await removeClusterNode(n.id)
-                            await onReload()
-                            notice(`${n.id} 已下线，漂移 ${res.migrated.toLocaleString()} 路`, 'info')
-                          }}
+                          disabled={removingNodeId === n.id}
+                          onClick={() => void onRemoveNode(n.id)}
                         >
                           <Trash2 />
                         </button>
@@ -296,11 +335,16 @@ export function ClusterScaleManager({
               </label>
             </div>
             <div className="form-actions">
-              <button type="button" onClick={() => setAddNodeOpen(false)}>
+              <button type="button" disabled={addingNode} onClick={() => setAddNodeOpen(false)}>
                 取消
               </button>
-              <button type="button" className="primary" onClick={() => void onAddNode()}>
-                注册
+              <button
+                type="button"
+                className="primary"
+                disabled={addingNode}
+                onClick={() => void onAddNode()}
+              >
+                {addingNode ? '注册中…' : '注册'}
               </button>
             </div>
           </div>
@@ -322,19 +366,45 @@ export function ClusterStreamsExplorer() {
   const [batchRegion, setBatchRegion] = useState('华东工厂')
   const [batchEngine, setBatchEngine] = useState('ascend_cann')
   const [busy, setBusy] = useState(false)
+  const [actionBusy, setActionBusy] = useState<'start' | 'stop' | ''>('')
+  const fetchCtrlRef = useRef<AbortController | null>(null)
 
   const fetchPage = useCallback(async () => {
+    fetchCtrlRef.current?.abort()
+    const ctrl = new AbortController()
+    fetchCtrlRef.current = ctrl
     try {
-      const res = await getStreamsPage({ page, page_size: 20, q, status, engine })
-      setPageData(res)
+      const res = await getStreamsPage({ page, page_size: 20, q, status, engine }, ctrl.signal)
+      if (!ctrl.signal.aborted) setPageData(res)
     } catch {
-      // ignore
+      // ignore aborted or transient errors
     }
   }, [page, q, status, engine])
 
   useEffect(() => {
     void fetchPage()
+    return () => {
+      fetchCtrlRef.current?.abort()
+    }
   }, [fetchPage, data.streams.length])
+
+  async function runBatchAction(action: 'start' | 'stop') {
+    setActionBusy(action)
+    try {
+      const r = await batchStreamAction(action)
+      await fetchPage()
+      notice(
+        action === 'start'
+          ? `已启动 ${r.affected.toLocaleString()} 路`
+          : `已停止 ${r.affected.toLocaleString()} 路`,
+        action === 'start' ? 'success' : 'info',
+      )
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setActionBusy('')
+    }
+  }
 
   const summary = pageData?.summary
   const totalPages = Math.max(1, Math.ceil((pageData?.total ?? 0) / 20))
@@ -415,35 +485,32 @@ export function ClusterStreamsExplorer() {
         <div className="row">
           <Badge tone="neutral">
             {(summary?.running_streams ?? 0).toLocaleString()} / {(summary?.total_streams ?? 0).toLocaleString()} 路
+            {(summary?.multiplexed_streams ?? 0) > 0
+              ? `（模拟 ${(summary?.multiplexed_streams ?? 0).toLocaleString()}）`
+              : ''}
           </Badge>
           {(summary?.total_streams ?? 0) > data.streams.length && (
             <>
               <button
                 type="button"
                 className="btn-sm"
-                onClick={async () => {
-                  const r = await batchStreamAction('start')
-                  await fetchPage()
-                  notice(`已启动 ${r.affected.toLocaleString()} 路`, 'success')
-                }}
+                disabled={actionBusy !== ''}
+                onClick={() => void runBatchAction('start')}
               >
-                <Play /> 全部启动
+                <Play /> {actionBusy === 'start' ? '启动中…' : '全部启动'}
               </button>
               <button
                 type="button"
                 className="btn-sm"
-                onClick={async () => {
-                  const r = await batchStreamAction('stop')
-                  await fetchPage()
-                  notice(`已停止 ${r.affected.toLocaleString()} 路`, 'info')
-                }}
+                disabled={actionBusy !== ''}
+                onClick={() => void runBatchAction('stop')}
               >
-                <Square /> 全部停止
+                <Square /> {actionBusy === 'stop' ? '停止中…' : '全部停止'}
               </button>
             </>
           )}
           <button type="button" className="btn-sm primary" onClick={() => setBatchOpen(true)}>
-            <Plus /> 批量接入
+            <Plus /> 批量模拟接入
           </button>
           <button type="button" className="icon-btn btn-sm" onClick={() => void fetchPage()} title="刷新">
             <RefreshCcw />
@@ -468,7 +535,10 @@ export function ClusterStreamsExplorer() {
               {(pageData?.items ?? []).map((s) => (
                 <tr key={s.id}>
                   <td>
-                    <strong>{s.name}</strong>
+                    <div className="row" style={{ gap: 6 }}>
+                      <strong>{s.name}</strong>
+                      {s.persisted === false && <Badge tone="warning">模拟</Badge>}
+                    </div>
                     <div className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
                       {s.id} · {s.url}
                     </div>

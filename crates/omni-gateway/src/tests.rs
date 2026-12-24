@@ -422,4 +422,156 @@ async fn cluster_100k_streams_engines_and_metrics() {
         .await
         .unwrap();
     assert!(prom.contains("omni_cluster_streams_running 100000"));
+    assert!(prom.contains("omni_cluster_nodes_virtual 16"));
+    assert!(prom.contains("omni_cluster_streams_simulated 100000"));
+    // Requests counter was incremented by earlier protected API calls
+    let req_line = prom
+        .lines()
+        .find(|l| l.starts_with("omni_requests_total "))
+        .unwrap();
+    let req_count: u64 = req_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(
+        req_count >= 4,
+        "expected non-zero requests, got {req_count}"
+    );
+}
+
+#[tokio::test]
+async fn zombie_stream_stop_url_guard_annotated_strip_and_roi_crop_guard() {
+    let worker = serve(
+        Router::new()
+            .route(
+                "/infer",
+                post(|| async {
+                    Json(json!({
+                        "score": 0.92,
+                        "detections": [],
+                        "annotated_image": "data:image/jpeg;base64,BIGDATA"
+                    }))
+                }),
+            )
+            .route(
+                "/crop",
+                post(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"detail": "crop should not be called without valid box"})),
+                    )
+                }),
+            ),
+    )
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id":"w1","seen":now(),"url":worker,"devices":[{"name":"cpu","kind":"cpu","free_mb":1024}]}),
+        )
+        .unwrap();
+    // Simulate a zombie stream attached to a missing/offline worker node
+    let mut zombie = app.db.get("streams", "cam-plaza").unwrap();
+    zombie["running"] = json!(true);
+    zombie["node_id"] = json!("dead-node-missing");
+    app.db.put("streams", &zombie).unwrap();
+
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Stopping zombie stream with missing node succeeds and clears state
+    let stopped: Value = client
+        .post(format!("{base}/api/v1/streams/cam-plaza/stop"))
+        .header("authorization", "bearer admin")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stopped["running"], false);
+    assert!(stopped["node_id"].is_null());
+
+    // 2. Deleting a non-existent resource returns 404
+    let del_missing = client
+        .delete(format!("{base}/api/v1/apps/nonexistent-id"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+
+    // 3. URL validation always rejects cloud metadata & link-local endpoints
+    for bad_url in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata/v1",
+        "http://0.0.0.0:8080/hook",
+        "http://[fe80::1]/hook",
+    ] {
+        let resp = client
+            .post(format!("{base}/api/v1/webhooks"))
+            .bearer_auth("admin")
+            .json(&json!({"name":"bad","url":bad_url,"format":"json","events":["*"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected rejection for {bad_url}"
+        );
+    }
+
+    // 4. Pipeline with roi_crop skips /crop when detections is empty, keeps annotated_image in HTTP response,
+    //    and strips annotated_image from persisted runs/events/trace
+    app.db
+        .put(
+            "pipelines",
+            &json!({
+                "id": "p_crop_strip",
+                "nodes": [
+                    {"id": "0", "type": "input"},
+                    {"id": "1", "type": "algorithm", "algorithm_id": "detector"},
+                    {"id": "2", "type": "roi_crop"}
+                ],
+                "edges": [
+                    {"source": "0", "target": "1"},
+                    {"source": "1", "target": "2"}
+                ]
+            }),
+        )
+        .unwrap();
+    let run_out = app
+        .run("p_crop_strip", json!({"image": "QQ=="}), None)
+        .await
+        .unwrap();
+    assert_eq!(run_out["annotated_image"], "data:image/jpeg;base64,BIGDATA");
+    assert!(
+        run_out["trace"][1]["output"]
+            .get("annotated_image")
+            .is_none()
+    );
+    assert_eq!(
+        run_out["trace"][1]["output"]["annotated_image_present"],
+        true
+    );
+
+    let runs = app.db.list("runs").unwrap();
+    let saved_run = runs.iter().find(|r| r["id"] == run_out["run_id"]).unwrap();
+    assert!(saved_run["result"].get("annotated_image").is_none());
+
+    let events = app.db.list("events").unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|e| e["data"].get("annotated_image").is_none())
+    );
+
+    // 5. parse_vlm_json handles braces inside quoted strings and unclosed fences
+    let parsed = flows::parse_vlm_json(
+        "Result: {\"confirmed\": true, \"description\": \"saw {box} alert\"} trailing {not json",
+    )
+    .unwrap();
+    assert_eq!(parsed["confirmed"], true);
+    assert_eq!(parsed["description"], "saw {box} alert");
 }

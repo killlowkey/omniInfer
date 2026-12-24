@@ -1,3 +1,4 @@
+PRAGMA busy_timeout=5000;
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 BEGIN;
@@ -6,6 +7,9 @@ CREATE TABLE IF NOT EXISTS resources(
   kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)),
   PRIMARY KEY(kind,id)
 );
+CREATE INDEX IF NOT EXISTS idx_deliveries_pending
+  ON resources(kind, json_extract(body, '$.status'), json_extract(body, '$.next'))
+  WHERE kind = 'deliveries';
 CREATE TABLE IF NOT EXISTS counters(kind TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS kb_chunks(
   id INTEGER PRIMARY KEY, kb TEXT NOT NULL, document TEXT NOT NULL, title TEXT NOT NULL,

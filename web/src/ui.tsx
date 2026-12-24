@@ -625,16 +625,23 @@ export function Options({ items }: { items: Entity[] }) {
 
 export function Identity({
   item,
+  defaults,
   idPlaceholder = '自动生成',
 }: {
   item?: Entity
+  defaults?: Partial<Entity>
   idPlaceholder?: string
 }) {
   return (
     <div className="pair">
       <label>
         <span>名称</span>
-        <input name="name" required defaultValue={item?.name} placeholder="输入名称" />
+        <input
+          name="name"
+          required
+          defaultValue={item?.name ?? defaults?.name}
+          placeholder="输入名称"
+        />
       </label>
       <label>
         <span>ID</span>
@@ -643,7 +650,7 @@ export function Identity({
           readOnly={!!item}
           pattern="[a-zA-Z0-9_.\-]+"
           maxLength={128}
-          defaultValue={item?.id}
+          defaultValue={item?.id ?? defaults?.id}
           placeholder={idPlaceholder}
         />
       </label>
@@ -835,6 +842,9 @@ export function DetectionList({
   previewUrl?: string
 }) {
   const [imgSize, setImgSize] = useState<{ w: number; h: number }>()
+  useEffect(() => {
+    setImgSize(undefined)
+  }, [previewUrl])
   const list = detections ?? []
   if (!list.length && score === undefined) return null
 
@@ -855,6 +865,8 @@ export function DetectionList({
               }
             />
             {imgSize &&
+              imgSize.w > 0 &&
+              imgSize.h > 0 &&
               list.map((d, i) => {
                 if (!d.box || d.box.length < 4) return null
                 const [x1, y1, x2, y2] = d.box
@@ -907,6 +919,9 @@ export function RunResultView({
   previewUrl?: string
 }) {
   const [selectedStepIdx, setSelectedStepIdx] = useState<number | null>(null)
+  useEffect(() => {
+    setSelectedStepIdx(null)
+  }, [result])
 
   if (error) {
     return (

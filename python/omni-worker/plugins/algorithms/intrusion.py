@@ -1,3 +1,4 @@
+from threading import Lock
 from typing import Any, ClassVar
 
 from omni_worker.engines import (
@@ -9,6 +10,7 @@ from omni_worker.engines import (
     encode,
     filter_detections,
     find_default_onnx_weight,
+    resolve_weight_path,
 )
 from omni_worker.schemas import AlgorithmSpec
 
@@ -18,7 +20,7 @@ class Plugin(AlgorithmPlugin):
 
     name = "intrusion"
     description = "区域入侵与越界检测（支持自定义多边形 ROI 与类别过滤）"
-    version = "2.0.0"
+    version = "2.1.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "roi": {
             "type": "array",
@@ -32,28 +34,48 @@ class Plugin(AlgorithmPlugin):
     def __init__(self, spec: AlgorithmSpec):
         super().__init__(spec)
         self._detector: OnnxEngine | None = None
+        self._lock = Lock()
+
+    def _resolve_threshold(self) -> float:
+        if self.spec.threshold is not None:
+            return float(self.spec.threshold)
+        params = self.spec.params or {}
+        if params.get("threshold") is not None:
+            return float(params["threshold"])
+        return 0.25
 
     def _get_detector(self) -> OnnxEngine | None:
-        if self._detector is not None:
+        with self._lock:
+            if self._detector is not None:
+                return self._detector
+            weight = (
+                resolve_weight_path(self.spec.path)
+                if self.spec.path
+                else find_default_onnx_weight()
+            )
+            if weight is None:
+                return None
+            self._detector = OnnxEngine(
+                AlgorithmSpec(
+                    id="_intrusion_det",
+                    name="Intrusion Base Detector",
+                    engine="onnx",
+                    path=str(weight),
+                    device=self.spec.device,
+                    threshold=self._resolve_threshold(),
+                ),
+                path_override=weight,
+            )
             return self._detector
-        weight = find_default_onnx_weight()
-        if weight is None:
-            return None
-        self._detector = OnnxEngine(
-            AlgorithmSpec(
-                id="_intrusion_det",
-                name="Intrusion Base Detector",
-                engine="onnx",
-                path=str(weight),
-                threshold=self.spec.threshold or 0.25,
-            ),
-            path_override=weight,
-        )
-        return self._detector
+
+    def close(self) -> None:
+        with self._lock:
+            if self._detector is not None:
+                self._detector.close()
+                self._detector = None
 
     def infer(self, data: Data) -> Data:
         frame = decode(data["image"]) if data.get("image") else None
-        h, w = frame.shape[:2] if frame is not None else (1, 1)
         params = self.spec.params or {}
         roi = (
             data.get("roi")
@@ -76,7 +98,24 @@ class Plugin(AlgorithmPlugin):
             )
         detections = detections or []
 
-        matches = filter_detections(detections, w, h, classes=classes, roi=roi)
+        effective_roi: list[Any] | None = roi
+        if frame is not None:
+            h, w = frame.shape[:2]
+        elif data.get("width") and data.get("height"):
+            w, h = int(data["width"]), int(data["height"])
+        else:
+            # When image dimensions are absent and upstream boxes are in pixel coordinates (> 1.0),
+            # avoid dropping valid pixel-box detections against a dummy 1x1 frame.
+            has_pixel_boxes = any(
+                any(float(v) > 1.0 for v in d.get("box", ())) for d in detections
+            )
+            h, w = 1, 1
+            if has_pixel_boxes:
+                effective_roi = None
+
+        matches = filter_detections(
+            detections, w, h, classes=classes, roi=effective_roi
+        )
         out: Data = {
             "detections": matches,
             "score": max((float(d["score"]) for d in matches), default=0.0),
@@ -90,7 +129,7 @@ class Plugin(AlgorithmPlugin):
                     frame,
                     matches,
                     roi=roi,
-                    hud_text=f"INTRUSION · {len(matches)} alert(s)",
+                    hud_text=f"INTRUSION | {len(matches)} alert(s)",
                 )
             )
         return out

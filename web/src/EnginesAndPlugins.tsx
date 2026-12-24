@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import {
   CheckCircle2,
   Play,
@@ -9,11 +9,13 @@ import {
   Trash2,
 } from 'lucide-react'
 import {
+  ApiError,
   deletePlugin,
   fetchSampleAsBase64,
   getEngines,
   getSampleManifest,
   listPlugins,
+  remove,
   request,
   save,
   savePlugin,
@@ -86,6 +88,32 @@ const STATUS_LABEL: Record<string, { label: string; tone: 'success' | 'info' | '
   unavailable: { label: '未安装', tone: 'warning' },
 }
 
+const DEFAULT_MODEL_BY_ENGINE: Record<string, string | undefined> = {
+  local_vision: undefined,
+  openai: 'gpt-4o-mini',
+  anthropic: 'claude-sonnet-4-20250514',
+  deepseek: 'deepseek-chat',
+  dashscope: 'qwen2.5-vl-72b-instruct',
+  zhipu: 'glm-4v-plus',
+  volcengine: 'doubao-1-5-vision-pro-32k',
+  moonshot: 'moonshot-v1-8k',
+  siliconflow: 'Qwen/Qwen2.5-VL-72B-Instruct',
+  spark: 'generalv3.5',
+  ollama: 'qwen2.5:7b',
+  vllm: 'Qwen/Qwen2.5-7B-Instruct',
+  sglang: 'Qwen/Qwen2.5-7B-Instruct',
+  lmdeploy: 'Qwen/Qwen2.5-7B-Instruct',
+  mindie: 'Qwen/Qwen2.5-7B-Instruct',
+  xinference: 'qwen2.5-instruct',
+  tensorrt_llm: 'Qwen/Qwen2.5-7B-Instruct',
+  llama_cpp: 'qwen2.5-7b-instruct',
+}
+
+export function defaultModelForEngine(engineId: string): string | undefined {
+  if (engineId in DEFAULT_MODEL_BY_ENGINE) return DEFAULT_MODEL_BY_ENGINE[engineId]
+  return 'gpt-4o-mini'
+}
+
 export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescriptor) => void }) {
   const { refresh, notice } = useConsole()
   const [info, setInfo] = useState<EnginesResponse>()
@@ -125,7 +153,7 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
           name: `${eng.name}`,
           type: eng.id === 'local_vision' ? 'vlm' : 'llm',
           engine: eng.id,
-          model: eng.id === 'deepseek' ? 'deepseek-chat' : eng.id === 'dashscope' ? 'qwen2.5-vl-72b-instruct' : eng.id,
+          model: defaultModelForEngine(eng.id),
           base_url: eng.default_base_url || undefined,
           key_env: eng.default_key_env || undefined,
         })
@@ -137,7 +165,12 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
           engine: eng.id,
           path: eng.id === 'plugin' || eng.id === 'http' || eng.id === 'triton' ? undefined : 'weights/yolov8n.onnx',
           plugin: eng.id === 'plugin' ? 'intrusion' : undefined,
-          url: eng.id === 'http' || eng.id === 'triton' ? 'http://127.0.0.1:8000/v2/models/yolo/infer' : undefined,
+          url:
+            eng.id === 'triton'
+              ? 'http://127.0.0.1:8000/v2/models/yolo/infer'
+              : eng.id === 'http'
+                ? 'http://127.0.0.1:9000/detect'
+                : undefined,
           threshold: 0.28,
           annotate: true,
         })
@@ -232,10 +265,11 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
 }
 
 export function PluginStudio() {
-  const { refresh, notice } = useConsole()
+  const { data, refresh, notice } = useConsole()
   const [plugins, setPlugins] = useState<PluginInfo[]>([])
   const [selected, setSelected] = useState<string>('')
   const [code, setCode] = useState<string>('')
+  const [savedCode, setSavedCode] = useState<string>('')
   const [newName, setNewName] = useState('')
   const [creating, setCreating] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -244,19 +278,40 @@ export function PluginStudio() {
   const [samples, setSamples] = useState<SampleImage[]>([])
   const [sampleUrl, setSampleUrl] = useState('/samples/street_bus.jpg')
   const [testOut, setTestOut] = useState<InferResult>()
+  const selectedRef = useRef(selected)
+  selectedRef.current = selected
 
-  const loadAll = useCallback(async () => {
+  const formatPluginError = useCallback((e: unknown) => {
+    const msg = e instanceof Error ? e.message : String(e)
+    if (
+      (e instanceof ApiError && e.status === 403) ||
+      /OMNI_ALLOW_PLUGIN_EDIT|plugin edit|disabled|forbidden/i.test(msg)
+    ) {
+      return `服务端未开启插件在线编辑（请设置环境变量 OMNI_ALLOW_PLUGIN_EDIT=1）：${msg}`
+    }
+    return msg
+  }, [])
+
+  const loadAll = useCallback(async (preferName?: string) => {
     try {
       const list = await listPlugins()
       setPlugins(list)
-      if (list.length && !selected) {
-        setSelected(list[0].name)
-        setCode(list[0].code)
+      const desired = preferName ?? selectedRef.current
+      const hit = list.find((p) => p.name === desired) ?? list[0]
+      if (hit) {
+        setSelected(hit.name)
+        setCode(hit.code)
+        setSavedCode(hit.code)
+      } else {
+        setSelected('')
+        setCode('')
+        setSavedCode('')
       }
+      return list
     } catch {
-      // ignore
+      return []
     }
-  }, [selected])
+  }, [])
 
   useEffect(() => {
     void loadAll()
@@ -264,23 +319,26 @@ export function PluginStudio() {
       setSamples(m.images)
       if (m.images[0]) setSampleUrl(m.images[0].url)
     })
-  }, [])
+  }, [loadAll])
 
   function pickPlugin(p: PluginInfo) {
     setCreating(false)
     setConfirmDelete(false)
     setSelected(p.name)
     setCode(p.code)
+    setSavedCode(p.code)
     setTestOut(undefined)
   }
 
   function startCreate() {
     const slug = 'custom_algo'
+    const tpl = PLUGIN_TEMPLATE(slug)
     setCreating(true)
     setConfirmDelete(false)
     setNewName(slug)
     setSelected(slug)
-    setCode(PLUGIN_TEMPLATE(slug))
+    setCode(tpl)
+    setSavedCode('')
     setTestOut(undefined)
   }
 
@@ -304,51 +362,87 @@ export function PluginStudio() {
       notice(`${targetName} 已重载`, 'success')
       setCreating(false)
       setSelected(targetName)
-      await loadAll()
+      setSavedCode(code)
+      await loadAll(targetName)
       refresh()
     } catch (e) {
-      notice(e instanceof Error ? e.message : String(e), 'error')
+      notice(formatPluginError(e), 'error')
     } finally {
       setSaving(false)
     }
-  }, [code, creating, loadAll, newName, notice, refresh, selected])
+  }, [code, creating, formatPluginError, loadAll, newName, notice, refresh, selected])
 
   async function onDelete(name: string) {
     try {
       await deletePlugin(name)
+      const algId = `plugin-${name}`
+      if (data.algorithms.some((a) => a.id === algId)) {
+        await remove('algorithms', algId).catch(() => {})
+      }
       notice(`已删除 ${name}`, 'success')
       setConfirmDelete(false)
-      setSelected('')
-      setCode('')
-      await loadAll()
+      setTestOut(undefined)
+      const fresh = await listPlugins()
+      setPlugins(fresh)
+      if (fresh.length) {
+        setSelected(fresh[0].name)
+        setCode(fresh[0].code)
+        setSavedCode(fresh[0].code)
+      } else {
+        setSelected('')
+        setCode('')
+        setSavedCode('')
+      }
       refresh()
     } catch (e) {
-      notice(e instanceof Error ? e.message : String(e), 'error')
+      notice(formatPluginError(e), 'error')
     }
   }
 
   async function onDryRun() {
-    if (!selected) return
+    const targetName = (creating ? newName : selected).trim()
+    if (!targetName) {
+      notice('请输入插件标识', 'error')
+      return
+    }
     setTesting(true)
     setTestOut(undefined)
+    const algId = `plugin-${targetName}`
+    const existed = data.algorithms.some((a) => a.id === algId)
+    let createdOrphan = false
     try {
-      await save('algorithms', {
-        id: `plugin-${selected}`,
-        name: selected,
-        engine: 'plugin',
-        plugin: selected,
-        threshold: 0.25,
-        annotate: true,
-      })
+      if (creating || code !== savedCode) {
+        await savePlugin(targetName, code)
+        setCreating(false)
+        setSelected(targetName)
+        setSavedCode(code)
+        await loadAll(targetName)
+      }
+      if (!existed) {
+        await save('algorithms', {
+          id: algId,
+          name: targetName,
+          engine: 'plugin',
+          plugin: targetName,
+          threshold: 0.25,
+          annotate: true,
+        })
+        createdOrphan = true
+      }
       const { base64 } = await fetchSampleAsBase64(sampleUrl)
-      const res = await request<InferResult>(`algorithms/plugin-${selected}/test`, {
+      const res = await request<InferResult>(`algorithms/${algId}/test`, {
         image: base64,
         annotate: true,
       })
+      createdOrphan = false
       setTestOut(res)
+      refresh()
       notice(`检出 ${res.detections.length} 个目标`, 'success')
     } catch (e) {
-      notice(e instanceof Error ? e.message : String(e), 'error')
+      if (createdOrphan) {
+        await remove('algorithms', algId).catch(() => {})
+      }
+      notice(formatPluginError(e), 'error')
     } finally {
       setTesting(false)
     }
@@ -373,7 +467,7 @@ export function PluginStudio() {
     }
   }
 
-  const builtin = ['intrusion', 'ppe_safety', 'fire_smoke', 'traffic_count', 'defect_inspect']
+  const activePlugin = plugins.find((p) => p.name === selected)
 
   return (
     <section className="surface surface-tight">
@@ -420,7 +514,7 @@ export function PluginStudio() {
           <button type="button" className="primary btn-sm" onClick={() => void onSave()} disabled={saving}>
             <Save /> {saving ? '重载中…' : '保存重载'}
           </button>
-          {!creating && selected && !builtin.includes(selected) && (
+          {!creating && activePlugin?.editable && (
             confirmDelete ? (
               <button type="button" className="danger btn-sm" onClick={() => void onDelete(selected)}>
                 确认删除

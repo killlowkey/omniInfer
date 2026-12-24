@@ -11,6 +11,11 @@ export type Algorithm = Entity &
     classes?: string[]
     precision?: string
     annotate?: boolean
+    max_det?: number
+    batch_size?: number
+    tracker?: string
+    roi?: number[][]
+    params?: Record<string, unknown>
     created?: number
   }
 
@@ -92,6 +97,9 @@ export type Stream = Entity & {
   region?: string
   mode?: string
   annotate?: boolean
+  roi?: number[][]
+  classes?: string[]
+  tenant?: string
   running?: boolean
   node_id?: string
   created?: number
@@ -265,6 +273,11 @@ export type ClusterOverview = {
   online_nodes: number
   total_nodes: number
   total_capacity: number
+  real_online_nodes?: number
+  virtual_nodes?: number
+  real_streams?: number
+  simulated_streams?: number
+  real_running_streams?: number
   streams: ClusterStreamSummary
   accelerators: Record<string, number>
   shards: number
@@ -374,6 +387,15 @@ export function setToken(key: string) {
   token = key
 }
 
+export class ApiError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
 export async function request<T>(
   path: string,
   body?: unknown,
@@ -397,7 +419,10 @@ export async function request<T>(
     } catch {
       error = text.slice(0, 240)
     }
-    throw Error(response.status === 401 ? '认证失败，请检查管理密钥' : error || response.statusText)
+    throw new ApiError(
+      response.status,
+      response.status === 401 ? '认证失败，请检查管理密钥' : error || response.statusText,
+    )
   }
   return JSON.parse(text)
 }

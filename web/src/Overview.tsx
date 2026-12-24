@@ -81,13 +81,16 @@ export default function Overview() {
   const [inspectRun, setInspectRun] = useState<RunRecord>()
   const [cluster, setCluster] = useState<ClusterOverview>()
 
+  const realOnlineCount = data.nodes.filter(isWorkerOnline).length
+  const realRunningCount = data.streams.filter((s) => s.running).length
+
   useEffect(() => {
     const ctrl = new AbortController()
     getClusterOverview(ctrl.signal)
       .then(setCluster)
       .catch(() => {})
     return () => ctrl.abort()
-  }, [data.nodes.length, data.streams.length])
+  }, [data.nodes.length, realOnlineCount, data.streams.length, realRunningCount])
 
   const m = data.metrics
   const chatCalls = m.chat ?? 0
@@ -162,7 +165,7 @@ export default function Overview() {
           </div>
           <div className="kpi-value">{onlineNodes}</div>
           <div className="kpi-sub">
-            容量 {(cluster?.total_capacity ?? 10000).toLocaleString()} 路
+            容量 {(cluster?.total_capacity ?? 0).toLocaleString()} 路
           </div>
         </a>
 

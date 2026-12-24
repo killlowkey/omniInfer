@@ -1,12 +1,15 @@
 import ast
 import base64
-import importlib.util
+import ipaddress
+import json
 import logging
 import os
 import re
 import runpy
+import socket
 import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from importlib.metadata import entry_points
 from pathlib import Path
 from threading import RLock
@@ -17,28 +20,79 @@ import cv2
 import httpx
 import numpy as np
 
+from .hal import DOMESTIC_ENGINE_META, probe_engine_sdk
 from .schemas import AlgorithmSpec, Result
 
 Data = dict[str, Any]
 
-DOMESTIC_ENGINE_META: dict[str, dict[str, str]] = {
-    "ascend_cann": {"vendor": "华为昇腾", "sdk": "acl", "ext": ".om"},
-    "mindspore": {"vendor": "华为昇思", "sdk": "mindspore_lite", "ext": ".mindir"},
-    "paddle": {"vendor": "百度飞桨", "sdk": "paddle", "ext": ".pdmodel"},
-    "rknn": {"vendor": "瑞芯微", "sdk": "rknnlite", "ext": ".rknn"},
-    "sophgo": {"vendor": "算能 Sophgo", "sdk": "sophon", "ext": ".bmodel"},
-    "cambricon": {"vendor": "寒武纪", "sdk": "magicmind", "ext": ".mm"},
-    "horizon_bpu": {"vendor": "地平线", "sdk": "hobot_dnn", "ext": ".bin"},
-    "musa": {"vendor": "摩尔线程", "sdk": "torch_musa", "ext": ".pt"},
-    "metax": {"vendor": "沐曦", "sdk": "torch_maca", "ext": ".onnx"},
-    "hygon_dcu": {"vendor": "海光 DCU", "sdk": "torch", "ext": ".onnx"},
-    "tensorrt": {"vendor": "NVIDIA TensorRT", "sdk": "tensorrt", "ext": ".engine"},
-    "openvino": {"vendor": "Intel OpenVINO", "sdk": "openvino", "ext": ".xml"},
-    "pytorch": {"vendor": "PyTorch", "sdk": "torch", "ext": ".pt"},
-}
-
 SAFE_PLUGIN_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
-FORBIDDEN_IMPORTS = {"subprocess", "shutil", "socket", "ctypes", "pty"}
+ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
+    {
+        "os",
+        "sys",
+        "importlib",
+        "builtins",
+        "runpy",
+        "subprocess",
+        "shutil",
+        "socket",
+        "ctypes",
+        "pty",
+        "pathlib",
+        "http",
+        "urllib",
+        "httpx",
+        "pickle",
+    }
+)
+FORBIDDEN_CALLS: frozenset[str] = frozenset(
+    {"__import__", "eval", "exec", "compile", "open"}
+)
+FORBIDDEN_ATTRS: frozenset[str] = FORBIDDEN_CALLS | frozenset(
+    {
+        "__builtins__",
+        "__subclasses__",
+        "__globals__",
+        "__code__",
+        "__loader__",
+        "__spec__",
+    }
+)
+
+ALLOWED_KEY_ENVS: frozenset[str] = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "VLLM_API_KEY",
+        "SGLANG_API_KEY",
+        "OLLAMA_API_KEY",
+        "LMDEPLOY_API_KEY",
+        "XINFERENCE_API_KEY",
+        "MINDIE_API_KEY",
+        "TRTLLM_API_KEY",
+        "LLAMACPP_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "DASHSCOPE_API_KEY",
+        "ZHIPU_API_KEY",
+        "ARK_API_KEY",
+        "MOONSHOT_API_KEY",
+        "SILICONFLOW_API_KEY",
+        "SPARK_API_KEY",
+    }
+)
+
+BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {"metadata.google.internal", "metadata.goog", "instance-data"}
+)
+
+NATIVE_VENDOR_EPS: dict[str, frozenset[str]] = {
+    "ascend_cann": frozenset({"CANNExecutionProvider"}),
+    "tensorrt": frozenset({"TensorrtExecutionProvider"}),
+    "openvino": frozenset({"OpenVINOExecutionProvider"}),
+    "hygon_dcu": frozenset({"MIGraphXExecutionProvider"}),
+}
 
 PALETTE = [
     (56, 132, 244),
@@ -50,6 +104,92 @@ PALETTE = [
     (255, 204, 0),
     (90, 200, 250),
 ]
+
+
+def env_truthy(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def validate_key_env(name: str) -> str:
+    cleaned = name.strip()
+    if not cleaned or not ENV_NAME_RE.match(cleaned):
+        raise ValueError("invalid key_env name")
+    if cleaned in ALLOWED_KEY_ENVS or cleaned.startswith("OMNI_EXT_KEY_"):
+        return cleaned
+    raise ValueError(f"disallowed key_env: {cleaned}")
+
+
+def _check_ip_allowed(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address, allow_private: bool
+) -> None:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_link_local or ip.is_unspecified:
+        raise ValueError("blocked link-local or unspecified IP address")
+    if not allow_private and (ip.is_loopback or ip.is_private):
+        raise ValueError("blocked private or loopback IP address")
+
+
+def validate_external_url(
+    url: str,
+    *,
+    allow_private: bool | None = None,
+    allowed_schemes: tuple[str, ...] = ("http", "https"),
+    reject_query_fragment: bool = True,
+) -> str:
+    if not url or not url.strip():
+        raise ValueError("URL is required")
+    parsed = urlsplit(url.strip())
+    if parsed.scheme.lower() not in allowed_schemes:
+        raise ValueError("unsupported URL scheme")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL credentials are not allowed")
+    if reject_query_fragment and (parsed.query or parsed.fragment):
+        raise ValueError("URL query and fragment are not allowed")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("URL hostname is required")
+    if host in BLOCKED_METADATA_HOSTS:
+        raise ValueError("blocked metadata hostname")
+
+    private_ok = (
+        env_truthy("OMNI_ALLOW_PRIVATE_URLS", default=True)
+        if allow_private is None
+        else allow_private
+    )
+
+    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    host_no_zone = host.split("%", 1)[0]
+    try:
+        ips.append(ipaddress.ip_address(host_no_zone))
+    except ValueError:
+        if host == "localhost" or host.endswith(".localhost"):
+            ips.append(ipaddress.ip_address("127.0.0.1"))
+            ips.append(ipaddress.ip_address("::1"))
+        else:
+            try:
+                infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+                for info in infos:
+                    sockaddr = info[4]
+                    if sockaddr:
+                        addr_str = str(sockaddr[0]).split("%", 1)[0]
+                        ips.append(ipaddress.ip_address(addr_str))
+            except OSError:
+                # Allow unresolvable hostnames to be handled at request time (e.g. mocked tests)
+                pass
+
+    for ip in ips:
+        _check_ip_allowed(ip, private_ok)
+
+    return url.strip()
 
 
 def weights_dir() -> Path:
@@ -67,17 +207,48 @@ def plugins_dir() -> Path:
 def resolve_weight_path(path_str: str | None) -> Path:
     if not path_str or not path_str.strip():
         raise ValueError("model weight path required")
-    candidate = Path(path_str.strip())
-    if candidate.is_file():
-        return candidate
-    if not candidate.is_absolute():
-        in_weights = weights_dir() / candidate
-        if in_weights.is_file():
-            return in_weights
-        if candidate.parts and candidate.parts[0] == "weights":
-            stripped = weights_dir() / Path(*candidate.parts[1:])
-            if stripped.is_file():
-                return stripped
+    raw = path_str.strip()
+    if "\x00" in raw:
+        raise ValueError("invalid weight path")
+
+    base = weights_dir().resolve()
+    allow_external = env_truthy("OMNI_ALLOW_EXTERNAL_WEIGHTS", default=False)
+    candidate = Path(raw)
+
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(base):
+            if resolved.is_file():
+                return resolved
+            raise ValueError(f"weight file not found: {path_str}")
+        if allow_external:
+            if resolved.is_file():
+                return resolved
+            raise ValueError(f"weight file not found: {path_str}")
+        raise ValueError("weight path outside weights directory")
+
+    # Relative path: check against weights_dir (handling optional leading "weights/")
+    candidates: list[Path] = []
+    if candidate.parts and candidate.parts[0] == "weights" and len(candidate.parts) > 1:
+        candidates.append(base / Path(*candidate.parts[1:]))
+    candidates.append(base / candidate)
+
+    escaped = False
+    for target in candidates:
+        resolved = target.resolve()
+        if not resolved.is_relative_to(base):
+            escaped = True
+            continue
+        if resolved.is_file():
+            return resolved
+
+    if allow_external:
+        ext_resolved = candidate.resolve()
+        if ext_resolved.is_file():
+            return ext_resolved
+
+    if escaped:
+        raise ValueError("weight path escapes weights directory")
     raise ValueError(f"weight file not found: {path_str}")
 
 
@@ -105,6 +276,11 @@ def _parse_embedded_names(raw: str | None) -> dict[int, str]:
     if isinstance(parsed, list):
         return {i: str(v) for i, v in enumerate(parsed)}
     return {}
+
+
+def _ascii_hud(text: str) -> str:
+    cleaned = text.replace("·", "|").replace("×", "x")
+    return cleaned.encode("ascii", errors="ignore").decode("ascii").strip()
 
 
 def _letterbox(
@@ -212,7 +388,7 @@ class IoUTracker:
         self.tracks: dict[int, dict[str, Any]] = {}
 
     def update(self, detections: list[Data], now_ts: float | None = None) -> list[Data]:
-        now = time.time() if now_ts is None else now_ts
+        now = time.monotonic() if now_ts is None else now_ts
         expired = [
             tid
             for tid, tr in self.tracks.items()
@@ -221,9 +397,12 @@ class IoUTracker:
         for tid in expired:
             del self.tracks[tid]
 
+        ordered = sorted(
+            detections, key=lambda d: float(d.get("score", 0.0)), reverse=True
+        )
         matched_tracks: set[int] = set()
         out: list[Data] = []
-        for det in detections:
+        for det in ordered:
             box = [float(v) for v in det["box"]]
             label = str(det["label"])
             best_tid: int | None = None
@@ -333,11 +512,12 @@ def annotate_frame(
         bgr = (color[2], color[1], color[0])
         cv2.rectangle(canvas, (x1, y1), (x2, y2), bgr, thickness, cv2.LINE_AA)
         tid = det.get("track_id")
-        caption = (
+        raw_caption = (
             f"#{tid} {label} {score * 100:.0f}%"
             if tid is not None
             else f"{label} {score * 100:.0f}%"
         )
+        caption = _ascii_hud(raw_caption) or f"{score * 100:.0f}%"
         (tw, th), baseline = cv2.getTextSize(
             caption, cv2.FONT_HERSHEY_SIMPLEX, font_scale, max(1, thickness - 1)
         )
@@ -361,23 +541,26 @@ def annotate_frame(
         )
 
     if hud_text:
-        cv2.rectangle(
-            canvas,
-            (10, 10),
-            (min(w - 10, 14 + len(hud_text) * 9), 38),
-            (22, 24, 29),
-            -1,
-        )
-        cv2.putText(
-            canvas,
-            hud_text,
-            (18, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            (240, 244, 248),
-            1,
-            cv2.LINE_AA,
-        )
+        safe_hud = _ascii_hud(hud_text)
+        if safe_hud:
+            (hw, _), _ = cv2.getTextSize(safe_hud, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+            cv2.rectangle(
+                canvas,
+                (10, 10),
+                (min(w - 10, 26 + hw), 38),
+                (22, 24, 29),
+                -1,
+            )
+            cv2.putText(
+                canvas,
+                safe_hud,
+                (18, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                (240, 244, 248),
+                1,
+                cv2.LINE_AA,
+            )
     return canvas
 
 
@@ -392,7 +575,7 @@ def _decode_yolo_outputs(
 
     rows, cols = arr.shape
     # Format 1: End-to-end NMS output [N, 6] -> [x1, y1, x2, y2, score, cls]
-    if cols == 6 and rows != 84 and rows != 85:
+    if cols == 6:
         out: list[tuple[float, float, float, float, float, int]] = []
         for x1, y1, x2, y2, score, cls in arr:
             if float(score) >= conf_thres:
@@ -541,13 +724,29 @@ class OnnxEngine(InferenceEngine):
         providers = _select_ort_providers(spec.device or "auto", available)
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.session = ort.InferenceSession(
+        self.session: Any = ort.InferenceSession(
             str(model_path), sess_options=opts, providers=providers
         )
         self.active_providers = list(self.session.get_providers())
         meta_map = self.session.get_modelmeta().custom_metadata_map
         self.embedded_names = _parse_embedded_names(meta_map.get("names"))
+        inp_type = str(getattr(self.session.get_inputs()[0], "type", "")).lower()
+        if "float16" in inp_type:
+            self.actual_precision = "fp16"
+        elif "int8" in inp_type or "uint8" in inp_type:
+            self.actual_precision = "int8"
+        else:
+            self.actual_precision = "fp32"
         self.lock = RLock()
+
+    def close(self) -> None:
+        with self.lock:
+            self.session = None
+
+    def _require_session(self) -> Any:
+        if self.session is None:
+            raise ValueError("ONNX session has been closed")
+        return self.session
 
     def _label(self, class_id: int) -> str:
         if self.spec.labels and 0 <= class_id < len(self.spec.labels):
@@ -602,28 +801,36 @@ class OnnxEngine(InferenceEngine):
             "latency_ms": round(latency_ms, 2),
         }
         if want_annotate:
-            hud = f"{self.spec.engine.upper()} · {len(detections)} objs · {latency_ms:.1f}ms"
+            hud = f"{self.spec.engine.upper()} | {len(detections)} objs | {latency_ms:.1f}ms"
             out["annotated_image"] = encode(
                 annotate_frame(frame, detections, roi=roi, hud_text=hud)
             )
         return out
 
+    def _input_hw(self, meta: Any) -> tuple[int, int]:
+        shape = list(meta.shape)
+        if len(shape) != 4:
+            raise ValueError(
+                f"unsupported ONNX input shape (expected 4D NCHW): {tuple(shape)}"
+            )
+        ih = shape[2] if isinstance(shape[2], int) and shape[2] > 0 else 640
+        iw = shape[3] if isinstance(shape[3], int) and shape[3] > 0 else 640
+        return ih, iw
+
     def infer(self, data: Data) -> Data:
         t0 = time.perf_counter()
         frame = decode(data["image"])
-        meta = self.session.get_inputs()[0]
-        _, _, ih, iw = meta.shape
-        ih = ih if isinstance(ih, int) and ih > 0 else 640
-        iw = iw if isinstance(iw, int) and iw > 0 else 640
-
-        padded, scale, pad_x, pad_y = _letterbox(frame, iw, ih)
-        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-        batch = (
-            np.ascontiguousarray(rgb.transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
-        )
-
         with self.lock:
-            raw_out = self.session.run(None, {meta.name: batch})[0]
+            sess = self._require_session()
+            meta = sess.get_inputs()[0]
+            ih, iw = self._input_hw(meta)
+            padded, scale, pad_x, pad_y = _letterbox(frame, iw, ih)
+            rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+            batch = (
+                np.ascontiguousarray(rgb.transpose(2, 0, 1)[None], dtype=np.float32)
+                / 255.0
+            )
+            raw_out = sess.run(None, {meta.name: batch})[0]
         latency_ms = (time.perf_counter() - t0) * 1000.0
         roi = data.get("roi") or self.spec.roi
         classes = data.get("classes") or self.spec.classes
@@ -643,31 +850,31 @@ class OnnxEngine(InferenceEngine):
     def infer_batch(self, items: list[Data]) -> list[Data]:
         if len(items) <= 1:
             return [self.infer(items[0])] if items else []
-        meta = self.session.get_inputs()[0]
-        batch_dim = meta.shape[0]
-        # Only run true tensor batching if model has dynamic batch dim
-        if isinstance(batch_dim, int) and batch_dim == 1:
-            return [self.infer(item) for item in items]
-
-        t0 = time.perf_counter()
-        _, _, ih, iw = meta.shape
-        ih = ih if isinstance(ih, int) and ih > 0 else 640
-        iw = iw if isinstance(iw, int) and iw > 0 else 640
-        frames: list[np.ndarray] = []
-        transforms: list[tuple[float, int, int]] = []
-        tensors: list[np.ndarray] = []
-        for item in items:
-            frame = decode(item["image"])
-            padded, scale, pad_x, pad_y = _letterbox(frame, iw, ih)
-            rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-            frames.append(frame)
-            transforms.append((scale, pad_x, pad_y))
-            tensors.append(
-                np.ascontiguousarray(rgb.transpose(2, 0, 1), dtype=np.float32) / 255.0
-            )
-        batch = np.stack(tensors, axis=0)
         with self.lock:
-            raw_out = np.asarray(self.session.run(None, {meta.name: batch})[0])
+            sess = self._require_session()
+            meta = sess.get_inputs()[0]
+            ih, iw = self._input_hw(meta)
+            batch_dim = meta.shape[0]
+            # Only run true tensor batching when dynamic batch or exact static match
+            if isinstance(batch_dim, int) and batch_dim != len(items):
+                return [self.infer(item) for item in items]
+
+            t0 = time.perf_counter()
+            frames: list[np.ndarray] = []
+            transforms: list[tuple[float, int, int]] = []
+            tensors: list[np.ndarray] = []
+            for item in items:
+                frame = decode(item["image"])
+                padded, scale, pad_x, pad_y = _letterbox(frame, iw, ih)
+                rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+                frames.append(frame)
+                transforms.append((scale, pad_x, pad_y))
+                tensors.append(
+                    np.ascontiguousarray(rgb.transpose(2, 0, 1), dtype=np.float32)
+                    / 255.0
+                )
+            batch = np.stack(tensors, axis=0)
+            raw_out = np.asarray(sess.run(None, {meta.name: batch})[0])
         per_ms = ((time.perf_counter() - t0) * 1000.0) / len(items)
         results: list[Data] = []
         for idx, item in enumerate(items):
@@ -698,9 +905,11 @@ class OpenCvDnnEngine(InferenceEngine):
         )
         if model_path is None:
             raise ValueError("no .onnx weight found for opencv_dnn")
-        self.net = cv2.dnn.readNetFromONNX(str(model_path))
+        self.net: Any = cv2.dnn.readNetFromONNX(str(model_path))
         self.lock = RLock()
         self.embedded_names: dict[int, str] = {}
+        self.input_h = 640
+        self.input_w = 640
         try:
             import onnxruntime as ort
 
@@ -710,8 +919,18 @@ class OpenCvDnnEngine(InferenceEngine):
             self.embedded_names = _parse_embedded_names(
                 sess.get_modelmeta().custom_metadata_map.get("names")
             )
+            inp_shape = sess.get_inputs()[0].shape
+            if len(inp_shape) == 4:
+                if isinstance(inp_shape[2], int) and inp_shape[2] > 0:
+                    self.input_h = inp_shape[2]
+                if isinstance(inp_shape[3], int) and inp_shape[3] > 0:
+                    self.input_w = inp_shape[3]
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).debug("opencv_dnn metadata skipped: %s", exc)
+
+    def close(self) -> None:
+        with self.lock:
+            self.net = None
 
     def _label(self, class_id: int) -> str:
         if self.spec.labels and 0 <= class_id < len(self.spec.labels):
@@ -724,16 +943,20 @@ class OpenCvDnnEngine(InferenceEngine):
         t0 = time.perf_counter()
         frame = decode(data["image"])
         h, w = frame.shape[:2]
-        padded, scale, pad_x, pad_y = _letterbox(frame, 640, 640)
+        padded, scale, pad_x, pad_y = _letterbox(frame, self.input_w, self.input_h)
         blob = cv2.dnn.blobFromImage(
-            padded, 1.0 / 255.0, (640, 640), swapRB=True, crop=False
+            padded, 1.0 / 255.0, (self.input_w, self.input_h), swapRB=True, crop=False
         )
         with self.lock:
+            if self.net is None:
+                raise ValueError("OpenCV DNN net has been closed")
             self.net.setInput(blob)
             raw_out = self.net.forward()
         latency_ms = (time.perf_counter() - t0) * 1000.0
         conf = self.spec.threshold if self.spec.threshold is not None else 0.25
-        decoded = _decode_yolo_outputs(np.asarray(raw_out), conf)
+        iou = self.spec.iou_threshold if self.spec.iou_threshold is not None else 0.45
+        max_det = self.spec.max_det if self.spec.max_det is not None else 100
+        decoded = _decode_yolo_outputs(np.asarray(raw_out), conf, iou, max_det)
         detections: list[Data] = []
         for x1, y1, x2, y2, score, cls_id in decoded:
             ox1 = float(np.clip((x1 - pad_x) / scale, 0.0, float(w)))
@@ -764,7 +987,7 @@ class OpenCvDnnEngine(InferenceEngine):
                     frame,
                     detections,
                     roi=roi,
-                    hud_text=f"OPENCV-DNN · {len(detections)} objs · {latency_ms:.1f}ms",
+                    hud_text=f"OPENCV-DNN | {len(detections)} objs | {latency_ms:.1f}ms",
                 )
             )
         return out
@@ -774,9 +997,8 @@ class DomesticAndNativeEngine(InferenceEngine):
     """Unified adapter for domestic NPU engines (Ascend CANN, RKNN, Sophgo, Cambricon,
     MindSpore, Paddle, Horizon BPU, MUSA, MetaX, Hygon) and TensorRT/OpenVINO/PyTorch.
 
-    Uses native vendor SDK when installed & hardware is available; otherwise runs real
-    ONNX Runtime verification on the configured/sibling/default .onnx model so pipelines
-    can be developed, verified, and benchmarked seamlessly on any workstation.
+    Uses native vendor ORT execution provider when active on hardware; otherwise runs
+    honestly labeled ONNX Runtime compatibility execution.
     """
 
     def __init__(self, spec: AlgorithmSpec):
@@ -784,18 +1006,19 @@ class DomesticAndNativeEngine(InferenceEngine):
         self.meta = DOMESTIC_ENGINE_META.get(
             spec.engine, {"vendor": spec.engine, "sdk": spec.engine, "ext": ".onnx"}
         )
-        self.native_sdk_available = self._probe_sdk(self.meta["sdk"])
-        self.runtime_mode = "native" if self.native_sdk_available else "onnx_compat"
-        self.backend: InferenceEngine = self._init_backend(spec)
-
-    @staticmethod
-    def _probe_sdk(sdk_name: str) -> bool:
-        try:
-            return importlib.util.find_spec(sdk_name) is not None
-        except (ImportError, ValueError, ModuleNotFoundError):
-            return False
+        self.native_sdk_available = probe_engine_sdk(spec.engine)
+        self.fallback_weight = False
+        self.backend: OnnxEngine = self._init_backend(spec)
+        expected_eps = NATIVE_VENDOR_EPS.get(spec.engine, frozenset())
+        active_eps = set(getattr(self.backend, "active_providers", []))
+        self.runtime_mode = (
+            "native"
+            if (expected_eps and bool(active_eps & expected_eps))
+            else "onnx_compat"
+        )
 
     def _resolve_compat_onnx(self, spec: AlgorithmSpec) -> Path:
+        allow_fallback = bool((spec.params or {}).get("allow_compat_fallback", True))
         if spec.path:
             try:
                 p = resolve_weight_path(spec.path)
@@ -804,33 +1027,32 @@ class DomesticAndNativeEngine(InferenceEngine):
                 sibling = p.with_suffix(".onnx")
                 if sibling.is_file():
                     return sibling
-            except ValueError:
-                pass
+            except ValueError as exc:
+                if "outside weights directory" in str(exc) or not allow_fallback:
+                    raise
+            if not allow_fallback:
+                raise ValueError(
+                    f"configured weight for '{spec.engine}' is missing a compatible .onnx file: {spec.path}"
+                )
         default_onnx = find_default_onnx_weight()
         if default_onnx is not None:
+            self.fallback_weight = True
             return default_onnx
         raise ValueError(
             f"engine '{spec.engine}' requires native {self.meta['vendor']} SDK or an .onnx weight for compatibility verification"
         )
 
-    def _init_backend(self, spec: AlgorithmSpec) -> InferenceEngine:
-        # Native OpenVINO Runtime if installed and .xml/.onnx provided
+    def _init_backend(self, spec: AlgorithmSpec) -> OnnxEngine:
+        onnx_path = self._resolve_compat_onnx(spec)
         if spec.engine == "openvino" and self.native_sdk_available:
-            onnx_path = self._resolve_compat_onnx(spec)
             ov_spec = spec.model_copy(update={"device": "openvino"})
             return OnnxEngine(ov_spec, path_override=onnx_path)
-        # Native Ascend CANN ORT EP if present
         if spec.engine == "ascend_cann":
-            onnx_path = self._resolve_compat_onnx(spec)
             asc_spec = spec.model_copy(update={"device": "ascend"})
             return OnnxEngine(asc_spec, path_override=onnx_path)
-        # Native TensorRT ORT EP if present
         if spec.engine == "tensorrt":
-            onnx_path = self._resolve_compat_onnx(spec)
             trt_spec = spec.model_copy(update={"device": "tensorrt"})
             return OnnxEngine(trt_spec, path_override=onnx_path)
-        # All other domestic / native engines run via ONNX compat bridge when hardware absent
-        onnx_path = self._resolve_compat_onnx(spec)
         compat_spec = spec.model_copy(update={"device": "auto"})
         return OnnxEngine(compat_spec, path_override=onnx_path)
 
@@ -839,7 +1061,11 @@ class DomesticAndNativeEngine(InferenceEngine):
         out["engine"] = self.spec.engine
         out["vendor"] = self.meta["vendor"]
         out["runtime_mode"] = self.runtime_mode
-        out["precision"] = self.spec.precision or "fp16"
+        out["precision"] = getattr(self.backend, "actual_precision", "fp32")
+        if self.spec.precision:
+            out["requested_precision"] = self.spec.precision
+        if self.fallback_weight:
+            out["fallback_weight"] = True
         return out
 
     def infer(self, data: Data) -> Data:
@@ -860,19 +1086,31 @@ class UltralyticsEngine(InferenceEngine):
         model_path = resolve_weight_path(spec.path)
         from ultralytics import YOLO
 
-        self.model = YOLO(str(model_path))
+        self.model: Any = YOLO(str(model_path))
+        self.lock = RLock()
+
+    def close(self) -> None:
+        with self.lock:
+            self.model = None
 
     def infer(self, data: Data) -> Data:
         t0 = time.perf_counter()
         frame = decode(data["image"])
         h, w = frame.shape[:2]
-        result = self.model.predict(
-            frame,
-            conf=self.spec.threshold or 0.25,
-            iou=self.spec.iou_threshold or 0.45,
-            device=self.spec.device,
-            verbose=False,
-        )[0]
+        conf = self.spec.threshold if self.spec.threshold is not None else 0.25
+        iou = self.spec.iou_threshold if self.spec.iou_threshold is not None else 0.45
+        max_det = self.spec.max_det if self.spec.max_det is not None else 100
+        with self.lock:
+            if self.model is None:
+                raise ValueError("Ultralytics model has been closed")
+            result = self.model.predict(
+                frame,
+                conf=conf,
+                iou=iou,
+                max_det=max_det,
+                device=self.spec.device,
+                verbose=False,
+            )[0]
         detections: list[Data] = [
             {
                 "label": result.names[int(c)],
@@ -903,7 +1141,7 @@ class UltralyticsEngine(InferenceEngine):
                     frame,
                     detections,
                     roi=roi,
-                    hud_text=f"YOLO · {len(detections)} objs · {latency_ms:.1f}ms",
+                    hud_text=f"YOLO | {len(detections)} objs | {latency_ms:.1f}ms",
                 )
             )
         return out
@@ -914,14 +1152,94 @@ class TritonEngine(InferenceEngine):
 
     def __init__(self, spec: AlgorithmSpec):
         super().__init__(spec)
-        url = urlsplit(spec.url or "")
-        if (
-            url.scheme not in ("https", "http")
-            or not url.netloc
-            or url.username is not None
-        ):
-            raise ValueError("invalid triton endpoint URL")
-        self.endpoint = (spec.url or "").rstrip("/")
+        self.endpoint = validate_external_url(
+            spec.url or "",
+            allowed_schemes=("http", "https"),
+            reject_query_fragment=True,
+        ).rstrip("/")
+        key_env = getattr(spec, "key_env", None)
+        if key_env:
+            validate_key_env(str(key_env))
+
+    def _label(self, class_id: int) -> str:
+        if self.spec.labels and 0 <= class_id < len(self.spec.labels):
+            return self.spec.labels[class_id]
+        return str(class_id)
+
+    def _decode_v2_outputs(
+        self, outputs: list[dict[str, Any]], data: Data
+    ) -> Data | None:
+        conf_thres = self.spec.threshold if self.spec.threshold is not None else 0.25
+        iou_thres = (
+            self.spec.iou_threshold if self.spec.iou_threshold is not None else 0.45
+        )
+        max_det = self.spec.max_det if self.spec.max_det is not None else 100
+
+        for tensor in outputs:
+            if not isinstance(tensor, dict):
+                continue
+            shape = tensor.get("shape")
+            raw_data = tensor.get("data")
+            datatype = str(tensor.get("datatype", "")).upper()
+            if not isinstance(shape, list) or not isinstance(raw_data, list):
+                continue
+            if datatype and datatype not in ("FP32", "FP16", "FP64", "INT32", "INT64"):
+                continue
+            try:
+                arr = np.asarray(raw_data, dtype=np.float32).reshape(
+                    [int(d) for d in shape]
+                )
+                decoded = _decode_yolo_outputs(arr, conf_thres, iou_thres, max_det)
+            except (ValueError, TypeError):
+                continue
+
+            frame = decode(data["image"]) if data.get("image") else None
+            detections: list[Data] = []
+            for x1, y1, x2, y2, score, cls_id in decoded:
+                if frame is not None:
+                    h, w = frame.shape[:2]
+                    ox1 = float(np.clip(x1, 0.0, float(w)))
+                    oy1 = float(np.clip(y1, 0.0, float(h)))
+                    ox2 = float(np.clip(x2, 0.0, float(w)))
+                    oy2 = float(np.clip(y2, 0.0, float(h)))
+                else:
+                    ox1, oy1, ox2, oy2 = x1, y1, x2, y2
+                if ox2 <= ox1 or oy2 <= oy1:
+                    continue
+                detections.append(
+                    {
+                        "label": self._label(cls_id),
+                        "score": float(score),
+                        "box": [ox1, oy1, ox2, oy2],
+                    }
+                )
+
+            roi = data.get("roi") or self.spec.roi
+            classes = data.get("classes") or self.spec.classes
+            if frame is not None:
+                h, w = frame.shape[:2]
+                detections = filter_detections(
+                    detections, w, h, classes=classes, roi=roi
+                )
+            elif classes:
+                detections = filter_detections(detections, 1, 1, classes=classes)
+
+            out: Data = {
+                "detections": detections,
+                "score": max((float(d["score"]) for d in detections), default=0.0),
+                "output_name": tensor.get("name"),
+            }
+            if frame is not None and (data.get("annotate") or self.spec.annotate):
+                out["annotated_image"] = encode(
+                    annotate_frame(
+                        frame,
+                        detections,
+                        roi=roi,
+                        hud_text=f"TRITON | {len(detections)} objs",
+                    )
+                )
+            return out
+        return None
 
     def infer(self, data: Data) -> Data:
         t0 = time.perf_counter()
@@ -935,11 +1253,27 @@ class TritonEngine(InferenceEngine):
                 }
             ]
         }
-        r = httpx.post(self.endpoint, json=payload, timeout=15)
+        headers: dict[str, str] = {}
+        key_env = getattr(self.spec, "key_env", None)
+        if key_env:
+            safe_env = validate_key_env(str(key_env))
+            token = os.getenv(safe_env)
+            if not token:
+                raise ValueError(f"missing API key env: {safe_env}")
+            headers["Authorization"] = "Bearer " + token
+
+        r = httpx.post(self.endpoint, json=payload, headers=headers, timeout=15)
         r.raise_for_status()
         body = r.json()
         if isinstance(body, dict) and "detections" in body:
             out = Result.model_validate(body).model_dump()
+        elif isinstance(body, dict) and isinstance(body.get("outputs"), list):
+            parsed = self._decode_v2_outputs(body["outputs"], data)
+            out = (
+                parsed
+                if parsed is not None
+                else {"detections": [], "score": 0.0, "raw": body}
+            )
         else:
             out = {"detections": [], "score": 0.0, "raw": body}
         out["engine"] = "triton"
@@ -948,20 +1282,30 @@ class TritonEngine(InferenceEngine):
 
 
 class HttpEngine(InferenceEngine):
+    def __init__(self, spec: AlgorithmSpec):
+        super().__init__(spec)
+        self.url = validate_external_url(
+            spec.url or "",
+            allowed_schemes=("http", "https"),
+            reject_query_fragment=True,
+        )
+        key_env = getattr(spec, "key_env", None)
+        if key_env:
+            validate_key_env(str(key_env))
+
     def infer(self, data: Data) -> Data:
-        url = self.spec.url or ""
-        parsed = urlsplit(url)
-        if (
-            parsed.scheme not in ("https", "http")
-            or parsed.username is not None
-            or parsed.query
-            or parsed.fragment
-            or not parsed.netloc
-        ):
-            raise ValueError("invalid algorithm URL")
+        url = validate_external_url(
+            self.spec.url or "",
+            allowed_schemes=("http", "https"),
+            reject_query_fragment=True,
+        )
         headers: dict[str, str] = {}
         if key := getattr(self.spec, "key_env", None):
-            headers["Authorization"] = "Bearer " + os.environ[key]
+            safe_env = validate_key_env(str(key))
+            token = os.getenv(safe_env)
+            if not token:
+                raise ValueError(f"missing API key env: {safe_env}")
+            headers["Authorization"] = "Bearer " + token
         r = httpx.post(url, json=data, headers=headers, timeout=20)
         return Result.model_validate(r.raise_for_status().json()).model_dump(
             mode="json"
@@ -982,7 +1326,7 @@ class MockEngine(InferenceEngine):
         if data.get("image") and (data.get("annotate") or self.spec.annotate):
             out["annotated_image"] = encode(
                 annotate_frame(
-                    decode(data["image"]), detections, hud_text="MOCK · 1 obj"
+                    decode(data["image"]), detections, hud_text="MOCK | 1 obj"
                 )
             )
         return out
@@ -1003,10 +1347,22 @@ def validate_plugin_code(name: str, code: str) -> None:
                 root_mod = alias.name.split(".")[0]
                 if root_mod in FORBIDDEN_IMPORTS:
                     raise ValueError(f"forbidden import in custom plugin: {root_mod}")
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root_mod = node.module.split(".")[0]
-            if root_mod in FORBIDDEN_IMPORTS:
-                raise ValueError(f"forbidden import in custom plugin: {root_mod}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                root_mod = node.module.split(".")[0]
+                if root_mod in FORBIDDEN_IMPORTS:
+                    raise ValueError(f"forbidden import in custom plugin: {root_mod}")
+            for alias in node.names:
+                if alias.name in FORBIDDEN_CALLS or alias.name in FORBIDDEN_IMPORTS:
+                    raise ValueError(
+                        f"forbidden import symbol in custom plugin: {alias.name}"
+                    )
+        elif isinstance(node, ast.Name):
+            if node.id in FORBIDDEN_CALLS or node.id == "__builtins__":
+                raise ValueError(f"forbidden builtin in custom plugin: {node.id}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr in FORBIDDEN_ATTRS:
+                raise ValueError(f"forbidden attribute in custom plugin: {node.attr}")
         elif isinstance(node, ast.ClassDef) and node.name == "Plugin":
             has_plugin = True
     if not has_plugin:
@@ -1014,8 +1370,9 @@ def validate_plugin_code(name: str, code: str) -> None:
 
 
 class Registry:
-    def __init__(self) -> None:
-        self.cache: dict[str, tuple[str, InferenceEngine]] = {}
+    def __init__(self, max_cache_size: int = 32) -> None:
+        self.cache: OrderedDict[str, tuple[str, InferenceEngine]] = OrderedDict()
+        self.max_cache_size = max(1, max_cache_size)
         self.plugins: dict[str, type[AlgorithmPlugin]] = {}
         self.plugin_files: dict[str, Path] = {}
         self.lock = RLock()
@@ -1033,6 +1390,8 @@ class Registry:
             if folder.is_dir():
                 for file in sorted(folder.glob("*.py")):
                     try:
+                        code = file.read_text(encoding="utf-8")
+                        validate_plugin_code(file.stem, code)
                         ns = runpy.run_path(str(file))
                         cls = ns.get("Plugin")
                         if (
@@ -1078,33 +1437,35 @@ class Registry:
 
     def save_plugin(self, name: str, code: str) -> Data:
         validate_plugin_code(name, code)
-        target = plugins_dir() / f"{name}.py"
-        old = target.read_text(encoding="utf-8") if target.is_file() else None
-        target.write_text(code, encoding="utf-8")
-        try:
-            ns = runpy.run_path(str(target))
-            cls = ns.get("Plugin")
-            if not (isinstance(cls, type) and issubclass(cls, AlgorithmPlugin)):
-                raise TypeError("Plugin class must inherit AlgorithmPlugin")
-            if getattr(cls, "name", None) != name:
-                raise ValueError(f"Plugin.name must equal '{name}'")
-        except Exception:
-            if old is not None:
-                target.write_text(old, encoding="utf-8")
-            elif target.is_file():
-                target.unlink()
-            raise
-        self.reload()
-        return next(p for p in self.list_plugins() if p["name"] == name)
+        with self.lock:
+            target = plugins_dir() / f"{name}.py"
+            old = target.read_text(encoding="utf-8") if target.is_file() else None
+            target.write_text(code, encoding="utf-8")
+            try:
+                ns = runpy.run_path(str(target))
+                cls = ns.get("Plugin")
+                if not (isinstance(cls, type) and issubclass(cls, AlgorithmPlugin)):
+                    raise TypeError("Plugin class must inherit AlgorithmPlugin")
+                if getattr(cls, "name", None) != name:
+                    raise ValueError(f"Plugin.name must equal '{name}'")
+            except Exception:
+                if old is not None:
+                    target.write_text(old, encoding="utf-8")
+                elif target.is_file():
+                    target.unlink()
+                raise
+            self.reload()
+            return next(p for p in self.list_plugins() if p["name"] == name)
 
     def delete_plugin(self, name: str) -> None:
         if not SAFE_PLUGIN_RE.match(name):
             raise ValueError("invalid plugin name")
-        target = plugins_dir() / f"{name}.py"
-        if not target.is_file():
-            raise ValueError(f"plugin {name} not found")
-        target.unlink()
-        self.reload()
+        with self.lock:
+            target = plugins_dir() / f"{name}.py"
+            if not target.is_file():
+                raise ValueError(f"plugin {name} not found")
+            target.unlink()
+            self.reload()
 
     def build(self, spec: AlgorithmSpec) -> InferenceEngine:
         eng = spec.engine
@@ -1123,28 +1484,51 @@ class Registry:
         if eng in DOMESTIC_ENGINE_META:
             return DomesticAndNativeEngine(spec)
         if eng == "plugin":
-            if not spec.plugin or spec.plugin not in self.plugins:
+            with self.lock:
+                plugin_cls = self.plugins.get(spec.plugin or "")
+            if plugin_cls is None:
                 raise ValueError(f"unknown plugin {spec.plugin}")
-            return self.plugins[spec.plugin](spec)
+            return plugin_cls(spec)
         raise ValueError(f"unsupported engine {eng}")
 
     def get(self, spec: AlgorithmSpec) -> InferenceEngine:
-        fingerprint = spec.model_dump_json()
+        fingerprint = json.dumps(spec.model_dump(), sort_keys=True)
         with self.lock:
             cached = self.cache.get(spec.id)
             if cached and cached[0] == fingerprint:
+                self.cache.move_to_end(spec.id)
                 return cached[1]
-            if cached:
-                cached[1].close()
-            engine = self.build(spec)
-            self.cache[spec.id] = (fingerprint, engine)
-            return engine
+
+        # Build outside the lock so slow initialization doesn't block other requests
+        # and failures never evict/close an existing healthy cached engine.
+        engine = self.build(spec)
+        to_close: list[InferenceEngine] = []
+        with self.lock:
+            existing = self.cache.get(spec.id)
+            if existing and existing[0] == fingerprint:
+                self.cache.move_to_end(spec.id)
+                to_close.append(engine)
+                chosen = existing[1]
+            else:
+                if existing:
+                    to_close.append(existing[1])
+                self.cache[spec.id] = (fingerprint, engine)
+                self.cache.move_to_end(spec.id)
+                while len(self.cache) > self.max_cache_size:
+                    _, (_, evicted) = self.cache.popitem(last=False)
+                    to_close.append(evicted)
+                chosen = engine
+
+        for old_eng in to_close:
+            old_eng.close()
+        return chosen
 
     def load(self, spec: AlgorithmSpec) -> InferenceEngine:
         return self.get(spec)
 
-    def infer(self, spec: AlgorithmSpec, data: Data) -> Data:
-        result = Result.model_validate(self.get(spec).infer(data))
+    @staticmethod
+    def _validate_result(spec: AlgorithmSpec, raw: Data) -> Data:
+        result = Result.model_validate(raw)
         if spec.threshold is not None:
             result.detections = [
                 d for d in result.detections if d.score >= spec.threshold
@@ -1153,7 +1537,26 @@ class Registry:
                 result.score = 0.0
         return result.model_dump(mode="json")
 
+    def infer(self, spec: AlgorithmSpec, data: Data) -> Data:
+        return self._validate_result(spec, self.get(spec).infer(data))
+
+    def infer_batch(self, spec: AlgorithmSpec, items: list[Data]) -> list[Data]:
+        raw_results = self.get(spec).infer_batch(items)
+        return [self._validate_result(spec, raw) for raw in raw_results]
+
     def unload(self, key: str) -> None:
+        old_eng: InferenceEngine | None = None
         with self.lock:
             if old := self.cache.pop(key, None):
-                old[1].close()
+                old_eng = old[1]
+        if old_eng is not None:
+            old_eng.close()
+
+    def clear_cache(self) -> None:
+        engines: list[InferenceEngine] = []
+        with self.lock:
+            for _, eng in self.cache.values():
+                engines.append(eng)
+            self.cache.clear()
+        for eng in engines:
+            eng.close()

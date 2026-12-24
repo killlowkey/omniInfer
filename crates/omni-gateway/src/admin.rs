@@ -28,22 +28,33 @@ fn redact(kind: &str, mut v: Value) -> Value {
     }
     v
 }
-pub async fn list(State(app): State<App>, Path(kind): Path<String>) -> Api {
-    if !matches!(
-        kind.as_str(),
-        "deliveries" | "events" | "nodes" | "runs" | "jobs"
-    ) {
+pub async fn list(
+    State(app): State<App>,
+    Path(kind): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Api {
+    let bounded_kind = matches!(kind.as_str(), "deliveries" | "events" | "runs" | "jobs");
+    if !bounded_kind && kind != "nodes" {
         check_kind(&kind)?
     }
-    let rows = app
-        .db
-        .list(&kind)?
-        .into_iter()
-        .map(|r| redact(&kind, r))
-        .collect::<Vec<_>>();
+    let rows = if bounded_kind {
+        let limit = q
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(200)
+            .clamp(1, 1000);
+        app.db.list_limit(&kind, limit)?
+    } else if let Some(limit) = q.get("limit").and_then(|s| s.parse::<usize>().ok()) {
+        app.db.list_limit(&kind, limit.clamp(1, 10_000))?
+    } else {
+        app.db.list(&kind)?
+    }
+    .into_iter()
+    .map(|r| redact(&kind, r))
+    .collect::<Vec<_>>();
     Ok(Json(json!(rows)))
 }
-fn validate_slug(s: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_slug(s: &str) -> anyhow::Result<()> {
     ensure!(
         !s.is_empty()
             && s.len() <= 128
@@ -54,7 +65,37 @@ fn validate_slug(s: &str) -> anyhow::Result<()> {
     );
     Ok(())
 }
-fn validate_url(s: &str) -> anyhow::Result<()> {
+fn allow_private_urls() -> bool {
+    !matches!(
+        std::env::var("OMNI_ALLOW_PRIVATE_URLS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+fn is_blocked_v4(ip: std::net::Ipv4Addr, allow_private: bool) -> bool {
+    if ip.is_unspecified() || ip.is_link_local() {
+        return true;
+    }
+    if !allow_private {
+        let oct = ip.octets();
+        let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+        if ip.is_loopback()
+            || ip.is_private()
+            || ip.is_broadcast()
+            || ip.is_documentation()
+            || ip.is_multicast()
+            || is_cgnat
+        {
+            return true;
+        }
+    }
+    false
+}
+pub(crate) fn validate_url(s: &str) -> anyhow::Result<()> {
     let u = reqwest::Url::parse(s)?;
     ensure!(
         matches!(u.scheme(), "http" | "https")
@@ -63,6 +104,49 @@ fn validate_url(s: &str) -> anyhow::Result<()> {
             && u.password().is_none(),
         "invalid endpoint"
     );
+    let raw_host = u.host_str().context("invalid endpoint")?;
+    let clean_host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    ensure!(
+        clean_host != "metadata.google.internal",
+        "metadata endpoint forbidden"
+    );
+    let allow_private = allow_private_urls();
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                ensure!(
+                    !is_blocked_v4(v4, allow_private),
+                    "endpoint address forbidden"
+                );
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                if v6.is_unspecified() || is_link_local {
+                    anyhow::bail!("endpoint address forbidden");
+                }
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    ensure!(
+                        !is_blocked_v4(v4, allow_private),
+                        "endpoint address forbidden"
+                    );
+                } else if !allow_private && (v6.is_loopback() || is_ula || v6.is_multicast()) {
+                    anyhow::bail!("endpoint address forbidden");
+                }
+            }
+        }
+    } else if !allow_private
+        && (clean_host == "localhost"
+            || clean_host.ends_with(".localhost")
+            || clean_host.ends_with(".local"))
+    {
+        anyhow::bail!("private hostname forbidden");
+    }
     Ok(())
 }
 fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
@@ -112,6 +196,9 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
                 if let Some(s) = v["base_url"].as_str().filter(|s| !s.is_empty()) {
                     validate_url(s)?
                 }
+                if engine == "triton" {
+                    validate_url(field(v, "url")?)?;
+                }
             } else {
                 let _: omni_core::AlgorithmSpec = serde_json::from_value(v.clone())?;
                 ensure!(
@@ -123,6 +210,30 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
                 }
                 if engine == "plugin" {
                     field(v, "plugin")?;
+                }
+                if !v["threshold"].is_null() {
+                    let t = v["threshold"].as_f64().context("invalid threshold")?;
+                    ensure!(
+                        t.is_finite() && (0.0..=1.0).contains(&t),
+                        "invalid threshold"
+                    );
+                }
+                if !v["iou_threshold"].is_null() {
+                    let t = v["iou_threshold"]
+                        .as_f64()
+                        .context("invalid iou_threshold")?;
+                    ensure!(
+                        t.is_finite() && (0.0..=1.0).contains(&t),
+                        "invalid iou_threshold"
+                    );
+                }
+                if !v["max_det"].is_null() {
+                    let n = v["max_det"].as_u64().context("invalid max_det")?;
+                    ensure!((1..=500).contains(&n), "invalid max_det");
+                }
+                if !v["batch_size"].is_null() {
+                    let n = v["batch_size"].as_u64().context("invalid batch_size")?;
+                    ensure!((1..=128).contains(&n), "invalid batch_size");
                 }
             }
             if matches!(engine, "onnx" | "ultralytics") {
@@ -152,6 +263,19 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
                 if v[k].is_null() {
                     v[k] = json!(d);
                 }
+            }
+            let fps = v["fps"].as_f64().context("invalid fps")?;
+            ensure!(fps.is_finite() && fps > 0.0 && fps <= 120.0, "invalid fps");
+            let threshold = v["threshold"].as_f64().context("invalid threshold")?;
+            ensure!(
+                threshold.is_finite() && (0.0..=1.0).contains(&threshold),
+                "invalid threshold"
+            );
+            let cooldown = v["cooldown"].as_f64().context("invalid cooldown")?;
+            ensure!(cooldown.is_finite() && cooldown >= 0.0, "invalid cooldown");
+            if !v["diff"].is_null() {
+                let diff = v["diff"].as_f64().context("invalid diff")?;
+                ensure!(diff.is_finite() && diff >= 0.0, "invalid diff");
             }
         }
         _ => anyhow::bail!("bad resource"),
@@ -186,11 +310,20 @@ pub async fn upsert(
                 anyhow::anyhow!("create a new knowledge base to change embedding model").into(),
             );
         }
+        if !old["created"].is_null() {
+            v["created"] = old["created"].clone();
+        }
+        if kind == "models" && !old["deployed_on"].is_null() {
+            v["deployed_on"] = old["deployed_on"].clone();
+        }
         if kind == "webhooks" && v["secret"].is_null() {
             v["secret"] = old["secret"].clone();
         }
         if kind == "apps" {
             v["digest"] = old["digest"].clone();
+            if !old["rotated_at"].is_null() {
+                v["rotated_at"] = old["rotated_at"].clone();
+            }
             is_new_app = false;
         }
     }
@@ -199,6 +332,9 @@ pub async fn upsert(
         v["digest"] = json!(auth::hash(&api_key));
     }
     app.db.put(&kind, &v)?;
+    if kind == "apps" {
+        app.invalidate_app_cache();
+    }
     if kind == "streams"
         && let Some(entry) = ShardedStreamRegistry::from_db_value(&v)
     {
@@ -214,9 +350,21 @@ pub async fn remove(State(app): State<App>, Path((kind, key)): Path<(String, Str
     if kind == "streams" && app.db.get(&kind, &key)?["running"] == true {
         return Err(anyhow::anyhow!("stop before deleting").into());
     }
-    app.db.delete(&kind, &key)?;
+    let existed = app.db.delete(&kind, &key)?;
+    if !existed {
+        return Err(Error(
+            StatusCode::NOT_FOUND,
+            format!("{kind}/{key} not found"),
+        ));
+    }
     if kind == "streams" {
         app.streams.remove(&key);
+    }
+    if kind == "apps" {
+        if let Ok(mut buckets) = app.buckets.lock() {
+            buckets.remove(&key);
+        }
+        app.invalidate_app_cache();
     }
     Ok(Json(json!({"ok":true})))
 }
@@ -264,13 +412,27 @@ pub async fn test(
     uri: axum::extract::OriginalUri,
     Json(input): Json<Value>,
 ) -> Api {
+    if !input.is_object() {
+        return Err(anyhow::anyhow!("input must be a JSON object").into());
+    }
     let kind = if uri.path().starts_with("/api/v1/models/") {
         "models"
     } else {
         "algorithms"
     };
     let spec = app.db.get(kind, &key)?;
-    Ok(Json(app.infer(&spec, &input).await?))
+    if kind == "models" {
+        let engine = field(&spec, "engine")?;
+        if !omni_hal::supported_cv_engines().contains(&engine) {
+            return Err(anyhow::anyhow!(
+                "model engine '{engine}' is an LLM/VLM model; test via /v1/chat/completions"
+            )
+            .into());
+        }
+    }
+    Ok(Json(
+        app.infer(&spec, &input).await.map_err(Error::upstream)?,
+    ))
 }
 pub async fn deploy(
     State(app): State<App>,
@@ -279,22 +441,38 @@ pub async fn deploy(
 ) -> Api {
     let mut spec = app.db.get("models", &key)?;
     let load = uri.path().ends_with("/load");
-    let node = if let Some(n) = spec["deployed_on"].as_str() {
-        app.db.get("nodes", n)?
-    } else {
-        app.worker_for(&spec)?
-    };
-    app.post(
-        &node,
-        if load { "/load" } else { "/unload" },
-        &json!({"model":spec}),
-    )
-    .await?;
-    spec["deployed_on"] = if load {
-        node["id"].clone()
-    } else {
-        Value::Null
-    };
+    if load {
+        let engine = field(&spec, "engine")?;
+        if !omni_hal::supported_cv_engines().contains(&engine) {
+            return Err(
+                anyhow::anyhow!("model engine '{engine}' is not a loadable CV runtime").into(),
+            );
+        }
+        let node = if let Some(n) = spec["deployed_on"].as_str() {
+            app.db.get("nodes", n)?
+        } else {
+            app.worker_for(&spec)?
+        };
+        app.post(&node, "/load", &json!({"model": spec}))
+            .await
+            .map_err(Error::upstream)?;
+        spec["deployed_on"] = node["id"].clone();
+        app.db.put("models", &spec)?;
+        return Ok(Json(spec));
+    }
+    if let Some(n) = spec["deployed_on"].as_str() {
+        match app.db.get("nodes", n) {
+            Ok(node) => {
+                if let Err(e) = app.post(&node, "/unload", &json!({"model": spec})).await {
+                    eprintln!("unload {key} from node {n} failed (clearing state): {e}");
+                }
+            }
+            Err(e) => {
+                eprintln!("unload {key}: node {n} missing (clearing state): {e}");
+            }
+        }
+    }
+    spec["deployed_on"] = Value::Null;
     app.db.put("models", &spec)?;
     Ok(Json(spec))
 }
@@ -315,11 +493,26 @@ pub async fn stream_action(
         let node = app.worker_for(&algorithm)?;
         let mut body = s.clone();
         body["algorithm"] = algorithm;
-        app.post(&node, "/streams/start", &body).await?;
+        app.post(&node, "/streams/start", &body)
+            .await
+            .map_err(Error::upstream)?;
         s["node_id"] = node["id"].clone();
     } else {
-        let node = app.db.get("nodes", field(&s, "node_id")?)?;
-        app.post(&node, "/streams/stop", &json!({"id":key})).await?;
+        if let Some(node_id) = s["node_id"].as_str().filter(|id| !id.is_empty()) {
+            match app.db.get("nodes", node_id) {
+                Ok(node) => {
+                    if let Err(e) = app.post(&node, "/streams/stop", &json!({"id": key})).await {
+                        eprintln!(
+                            "stream {key} stop on node {node_id} failed (forcing local stop): {e}"
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("stream {key}: node {node_id} missing (forcing local stop): {e}");
+                }
+            }
+        }
+        s["node_id"] = Value::Null;
     }
     s["running"] = json!(start);
     app.db.put("streams", &s)?;
@@ -346,6 +539,7 @@ pub async fn rotate_app(State(app): State<App>, Path(key): Path<String>) -> Api 
     item["digest"] = json!(auth::hash(&api_key));
     item["rotated_at"] = json!(now());
     app.db.put("apps", &item)?;
+    app.invalidate_app_cache();
     item["key"] = json!(api_key);
     Ok(Json(redact("apps", item)))
 }
@@ -396,9 +590,9 @@ fn validate_weight_name(name: &str) -> anyhow::Result<String> {
     ensure!(
         !trimmed.is_empty()
             && trimmed.len() <= 128
+            && trimmed.as_bytes()[0].is_ascii_alphanumeric()
             && !trimmed.contains('/')
             && !trimmed.contains('\\')
-            && !trimmed.starts_with('.')
             && trimmed
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),

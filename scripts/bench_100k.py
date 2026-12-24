@@ -1,11 +1,11 @@
-"""End-to-end verification & 100,000+ concurrent stream benchmark for OmniInfer.
+"""End-to-end verification & 100,000-stream control-plane sharding & scheduling benchmark for OmniInfer.
 
 Starts an isolated ephemeral Rust control plane + Python worker on random loopback ports,
 verifies:
 1. Full engine catalog (global + domestic NPU + LLM/VLM engines)
-2. Real YOLOv8n ONNX + domestic engine adapters (Ascend CANN / RKNN / Sophgo) on real sample image
-3. Real small-model -> built-in VLM secondary verification cascade
-4. Real 100,000 concurrent streams sharded across 16 heterogeneous nodes, paginated query, failover rebalance
+2. Real YOLOv8n ONNX + domestic engine compat adapters (Ascend CANN / RKNN) on real sample image
+3. Built-in offline heuristic vision verification cascade
+4. 100,000-stream control-plane sharding, scheduling, paginated query, and failover rebalance across 16 nodes
 5. Prometheus /metrics exposition
 """
 
@@ -17,7 +17,6 @@ import os
 import pathlib
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.request
@@ -35,7 +34,11 @@ def free_port() -> int:
 
 
 def req_json(
-    base: str, path: str, token: str, payload: dict | None = None, method: str | None = None
+    base: str,
+    path: str,
+    token: str,
+    payload: dict | None = None,
+    method: str | None = None,
 ) -> dict:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     m = method or ("GET" if payload is None else "POST")
@@ -62,6 +65,20 @@ def wait_health(url: str, timeout: float = 20.0) -> None:
         except Exception:  # noqa: BLE001
             time.sleep(0.25)
     raise RuntimeError(f"service failed to become healthy: {url}")
+
+
+def _stop_proc(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def main() -> int:
@@ -94,6 +111,7 @@ def main() -> int:
             "OMNI_WORKER_ID": "bench-worker-01",
             "OMNI_WEIGHTS_DIR": str(WORKER / "weights"),
             "OMNI_PLUGIN_DIR": str(WORKER / "plugins/algorithms"),
+            "OMNI_ALLOW_PRIVATE_URLS": "1",
         }
 
         srv = subprocess.Popen([str(server_bin)], cwd=ROOT, env=env_s)
@@ -105,21 +123,37 @@ def main() -> int:
         try:
             wait_health(f"{base}/health")
             wait_health(f"{w_url}/health")
-            # Wait for worker heartbeat registration
+            # Wait for worker heartbeat registration and fail fast if it never registers
+            nodes: list = []
             for _ in range(30):
+                if wrk.poll() is not None:
+                    raise RuntimeError("worker exited prematurely before registration")
                 nodes = req_json(base, "/api/v1/nodes", admin_key)
                 if nodes:
                     break
                 time.sleep(0.3)
+            if not nodes:
+                raise RuntimeError(
+                    "worker failed to register with control plane within timeout"
+                )
 
             # 1. Verify full engine catalog
             eng = req_json(base, "/api/v1/engines", admin_key)
-            print(f"[1/5] Engines catalog: {len(eng['engines'])} engines, ORT={eng['ort_providers']}")
+            print(
+                f"[1/5] Engines catalog: {len(eng['engines'])} engines, ORT={eng['ort_providers']}"
+            )
             assert len(eng["engines"]) >= 25
 
-            # 2. Real YOLOv8n + Ascend CANN + PPE plugin on real street_bus.jpg
-            img_b64 = base64.b64encode((SAMPLES / "street_bus.jpg").read_bytes()).decode()
-            for alg_id in ("yolo-industrial", "ascend-detector", "rknn-edge", "traffic-counter"):
+            # 2. Real YOLOv8n + Ascend CANN + RKNN + traffic plugin on real street_bus.jpg
+            img_b64 = base64.b64encode(
+                (SAMPLES / "street_bus.jpg").read_bytes()
+            ).decode()
+            for alg_id in (
+                "yolo-industrial",
+                "ascend-detector",
+                "rknn-edge",
+                "traffic-counter",
+            ):
                 res = req_json(
                     base,
                     f"/api/v1/algorithms/{alg_id}/test",
@@ -129,11 +163,11 @@ def main() -> int:
                 assert len(res["detections"]) >= 3, f"{alg_id} missed objects: {res}"
                 assert res.get("annotated_image"), f"{alg_id} missing annotated image"
                 print(
-                    f"[2/5] {alg_id} ({res.get('engine')}): {len(res['detections'])} objs, "
-                    f"top={res['score']:.2f}, latency={res.get('latency_ms')}ms"
+                    f"[2/5] {alg_id} ({res.get('engine')}, mode={res.get('runtime_mode', 'native')}): "
+                    f"{len(res['detections'])} objs, top={res['score']:.2f}, latency={res.get('latency_ms')}ms"
                 )
 
-            # 3. Real built-in VLM verification
+            # 3. Built-in offline heuristic vision verification
             vlm = req_json(
                 base,
                 "/v1/chat/completions",
@@ -146,10 +180,15 @@ def main() -> int:
                         {
                             "role": "user",
                             "content": [
-                                {"type": "text", "text": "请输出 JSON 格式 confirmed 复核结果"},
+                                {
+                                    "type": "text",
+                                    "text": "请输出 JSON 格式 confirmed 复核结果",
+                                },
                                 {
                                     "type": "image_url",
-                                    "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"},
+                                    "image_url": {
+                                        "url": f"data:image/jpeg;base64,{img_b64}"
+                                    },
                                 },
                             ],
                         }
@@ -159,9 +198,12 @@ def main() -> int:
             vlm_text = vlm["choices"][0]["message"]["content"]
             parsed = json.loads(vlm_text)
             assert parsed["confirmed"] is True
-            print(f"[3/5] VLM review confirmed={parsed['confirmed']} risk={parsed.get('risk_level')} -> {parsed['description']}")
+            print(
+                f"[3/5] Offline vision review confirmed={parsed['confirmed']} "
+                f"risk={parsed.get('risk_level')} -> {parsed['description']}"
+            )
 
-            # 4. Real 100,000 concurrent stream benchmark across 16 heterogeneous nodes
+            # 4. 100,000-stream control-plane sharding & scheduling benchmark across 16 nodes
             bench = req_json(
                 base,
                 "/api/v1/cluster/benchmark",
@@ -171,7 +213,7 @@ def main() -> int:
             assert bench["registered_streams"] == 100000
             assert bench["streams"]["running_streams"] == 100000
             print(
-                f"[4/5] 100,000-stream cluster benchmark PASSED: "
+                f"[4/5] 100,000-stream control-plane sharding & scheduling benchmark PASSED: "
                 f"route={bench['route_ms']}ms, register={bench['register_ms']}ms, "
                 f"query={bench['query_ms']}ms, failover_rebalance={bench['rebalance_ms']}ms "
                 f"(migrated {bench['failover_migrated']} streams, throughput={bench['schedule_throughput_per_sec']:,.0f}/s)"
@@ -181,13 +223,13 @@ def main() -> int:
             with urllib.request.urlopen(f"{base}/metrics", timeout=5) as r:
                 prom = r.read().decode("utf-8")
             assert "omni_cluster_streams_running 100000" in prom
-            print("[5/5] Prometheus /metrics verified (omni_cluster_streams_running 100000)")
+            print(
+                "[5/5] Prometheus /metrics verified (omni_cluster_streams_running 100000)"
+            )
             return 0
         finally:
-            wrk.terminate()
-            srv.terminate()
-            wrk.wait(timeout=5)
-            srv.wait(timeout=5)
+            _stop_proc(wrk)
+            _stop_proc(srv)
 
 
 if __name__ == "__main__":

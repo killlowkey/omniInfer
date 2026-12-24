@@ -239,19 +239,23 @@ if __name__ == "__main__":
         tempfile.TemporaryDirectory() as tmp,
     ):
         threading.Thread(target=sink.serve_forever, daemon=True).start()
-        bind = "{}:{}".format(*address())
-        worker = address()[1]
-        env = dict(
-            os.environ,
-            OMNI_BIND=bind,
-            OMNI_SERVER_URL="http://" + bind,
-            OMNI_WORKER_PORT=str(worker),
-            OMNI_WORKER_HOST="127.0.0.1",
-            OMNI_WORKER_URL=f"http://127.0.0.1:{worker}",
-            OMNI_DB=str(Path(tmp) / "smoke.sqlite"),
-            OMNI_ADMIN_KEY=secrets.token_hex(24),
-            OMNI_WORKER_TOKEN=secrets.token_hex(24),
-        )
-        with services(env) as processes:
-            run(env, "http://{}:{}".format(*sink.server_address), processes)
-        sink.shutdown()
+        try:
+            bind = "{}:{}".format(*address())
+            worker = address()[1]
+            env = dict(
+                os.environ,
+                OMNI_BIND=bind,
+                OMNI_SERVER_URL="http://" + bind,
+                OMNI_WORKER_PORT=str(worker),
+                OMNI_WORKER_HOST="127.0.0.1",
+                OMNI_WORKER_URL=f"http://127.0.0.1:{worker}",
+                OMNI_DB=str(Path(tmp) / "smoke.sqlite"),
+                OMNI_ADMIN_KEY=secrets.token_hex(24),
+                OMNI_WORKER_TOKEN=secrets.token_hex(24),
+                OMNI_ALLOW_PLUGIN_EDIT="1",
+                OMNI_ALLOW_PRIVATE_URLS="1",
+            )
+            with services(env) as processes:
+                run(env, "http://{}:{}".format(*sink.server_address), processes)
+        finally:
+            sink.shutdown()

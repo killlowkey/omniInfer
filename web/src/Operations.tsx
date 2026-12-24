@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import {
   getClusterOverview,
+  getSampleManifest,
   getStreamSnapshot,
   pingNode,
   request,
@@ -29,6 +30,7 @@ import {
   type ClusterOverview,
   type Log,
   type PipelineRunResult,
+  type SampleVideo,
   type Stream,
   type StreamSnapshot,
   type Worker,
@@ -54,7 +56,12 @@ import {
 } from './ui'
 import { ClusterScaleManager, ClusterStreamsExplorer } from './ClusterPanel'
 
-export const online = isWorkerOnline
+const FALLBACK_SAMPLE_VIDEOS: SampleVideo[] = [
+  { id: 'cctv_pedestrians', name: '安防样本', scene: '安防', url: 'sample://cctv_pedestrians.mp4', preview: '' },
+  { id: 'worker_safety', name: '车间样本', scene: '车间', url: 'sample://worker_safety.mp4', preview: '' },
+  { id: 'factory_conveyor', name: '产线样本', scene: '产线', url: 'sample://factory_conveyor.mp4', preview: '' },
+  { id: 'highway_traffic', name: '交通样本', scene: '交通', url: 'sample://highway_traffic.mp4', preview: '' },
+]
 
 function summarizeEvent(e: Log, pipelines: { id: string; name: string }[]): string {
   const d = e.data
@@ -215,11 +222,13 @@ export function Nodes() {
     }
   }, [])
 
+  const onlineWorkers = data.nodes.filter(isWorkerOnline).length
+  const runningStreamCount = data.streams.filter((s) => s.running).length
+
   useEffect(() => {
     void loadOverview()
-  }, [loadOverview, data.nodes.length])
+  }, [loadOverview, data.nodes.length, onlineWorkers, data.streams.length, runningStreamCount])
 
-  const onlineWorkers = data.nodes.filter(isWorkerOnline).length
   const totalOnline = overview?.online_nodes ?? onlineWorkers
   const runningStreams = overview?.streams.running_streams ?? data.streams.filter((s) => s.running).length
   const totalStreams = overview?.streams.total_streams ?? data.streams.length
@@ -413,8 +422,14 @@ function StreamStage({
   large?: boolean
 }) {
   const [size, setSize] = useState<{ w: number; h: number }>()
+  useEffect(() => {
+    setSize(undefined)
+  }, [stream.id])
+
   const imgUrl = snapshot?.image ? `data:image/jpeg;base64,${snapshot.image}` : undefined
   const detections = snapshot?.detections ?? []
+  const hasValidSize = Boolean(size && size.w > 0 && size.h > 0)
+  const renderOverlayBoxes = stream.annotate === false && hasValidSize
 
   return (
     <div className="stream-stage" style={large ? { aspectRatio: '16 / 9', borderRadius: 10 } : undefined}>
@@ -422,7 +437,7 @@ function StreamStage({
         <div
           className="stream-frame-box"
           style={
-            size
+            hasValidSize && size
               ? {
                   aspectRatio: `${size.w} / ${size.h}`,
                   ...(size.w / size.h >= (large ? 16 / 9 : 16 / 10)
@@ -435,11 +450,14 @@ function StreamStage({
           <img
             src={imgUrl}
             alt={stream.name}
-            onLoad={(e) =>
-              setSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })
-            }
+            onLoad={(e) => {
+              const w = e.currentTarget.naturalWidth
+              const h = e.currentTarget.naturalHeight
+              if (w > 0 && h > 0) setSize({ w, h })
+            }}
           />
-          {size &&
+          {renderOverlayBoxes &&
+            size &&
             detections.map((d, idx) => {
               if (!d.box || d.box.length < 4) return null
               const [x1, y1, x2, y2] = d.box
@@ -493,7 +511,7 @@ function StreamCard({
 }: {
   stream: Stream
   onEdit: (s: Stream) => void
-  onExpand: (s: Stream, snap?: StreamSnapshot) => void
+  onExpand: (id: string) => void
 }) {
   const { data, refresh, notice } = useConsole()
   const [snapshot, setSnapshot] = useState<StreamSnapshot>()
@@ -545,7 +563,7 @@ function StreamCard({
               className="icon-btn btn-sm"
               title="放大"
               aria-label="放大"
-              onClick={() => onExpand(stream, snapshot)}
+              onClick={() => onExpand(stream.id)}
             >
               <Maximize2 />
             </button>
@@ -601,12 +619,62 @@ function StreamCard({
   )
 }
 
+function ExpandedStreamModal({ stream, close }: { stream: Stream; close: () => void }) {
+  const [snapshot, setSnapshot] = useState<StreamSnapshot>()
+
+  useEffect(() => {
+    if (!stream.running) {
+      setSnapshot(undefined)
+      return
+    }
+    const ctrl = new AbortController()
+    const pull = async () => {
+      try {
+        const snap = await getStreamSnapshot(stream.id, ctrl.signal)
+        if (!ctrl.signal.aborted) setSnapshot(snap)
+      } catch {
+        // ignore
+      }
+    }
+    void pull()
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void pull()
+    }, 1200)
+    return () => {
+      ctrl.abort()
+      clearInterval(timer)
+    }
+  }, [stream.id, stream.running])
+
+  return (
+    <Modal
+      title={stream.name}
+      subtitle={`${stream.url} · ${stream.fps} FPS`}
+      size="lg"
+      close={close}
+    >
+      <StreamStage stream={stream} snapshot={snapshot} large />
+    </Modal>
+  )
+}
+
 export function Streams() {
   const { data, refresh, notice } = useConsole()
   const [tab, setTab] = useState<'live' | 'cluster' | 'events'>('live')
   const [item, edit] = useState<Stream | null>()
   const [urlDraft, setUrlDraft] = useState('synthetic')
-  const [expanded, setExpanded] = useState<{ stream: Stream; snapshot?: StreamSnapshot }>()
+  const [expandedId, setExpandedId] = useState<string>()
+  const [sampleVideos, setSampleVideos] = useState<SampleVideo[]>(FALLBACK_SAMPLE_VIDEOS)
+
+  useEffect(() => {
+    let active = true
+    getSampleManifest().then((m) => {
+      if (active && m.videos.length > 0) setSampleVideos(m.videos)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
 
   function openEditor(target: Stream | null) {
     setUrlDraft(target?.url ?? 'synthetic')
@@ -614,6 +682,7 @@ export function Streams() {
   }
 
   const runningCount = data.streams.filter((s) => s.running).length
+  const expandedStream = expandedId ? data.streams.find((s) => s.id === expandedId) : undefined
 
   return (
     <div className="stack">
@@ -677,7 +746,7 @@ export function Streams() {
                 key={s.id}
                 stream={s}
                 onEdit={(target) => openEditor(target)}
-                onExpand={(stream, snapshot) => setExpanded({ stream, snapshot })}
+                onExpand={(id) => setExpandedId(id)}
               />
             ))}
           </div>
@@ -688,15 +757,8 @@ export function Streams() {
         <Logs />
       )}
 
-      {expanded && (
-        <Modal
-          title={expanded.stream.name}
-          subtitle={`${expanded.stream.url} · ${expanded.stream.fps} FPS`}
-          size="lg"
-          close={() => setExpanded(undefined)}
-        >
-          <StreamStage stream={expanded.stream} snapshot={expanded.snapshot} large />
-        </Modal>
+      {expandedStream && (
+        <ExpandedStreamModal stream={expandedStream} close={() => setExpandedId(undefined)} />
       )}
 
       {item !== undefined && (
@@ -706,6 +768,16 @@ export function Streams() {
             cancel={() => edit(undefined)}
             submit={async (f) => {
               await save('streams', {
+                ...(item
+                  ? {
+                      region: item.region,
+                      mode: item.mode,
+                      annotate: item.annotate,
+                      roi: item.roi,
+                      classes: item.classes,
+                      tenant: item.tenant,
+                    }
+                  : {}),
                 ...identity(f, data.streams, item ?? undefined),
                 url: str(f, 'url'),
                 algorithm_id: str(f, 'algorithm'),
@@ -725,27 +797,16 @@ export function Streams() {
               <div className="row-between">
                 <span>视频流地址</span>
                 <div className="row" style={{ gap: 4 }}>
-                  <button
-                    type="button"
-                    className="btn-sm ghost"
-                    onClick={() => setUrlDraft('sample://cctv_pedestrians.mp4')}
-                  >
-                    安防样本
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-sm ghost"
-                    onClick={() => setUrlDraft('sample://worker_safety.mp4')}
-                  >
-                    车间样本
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-sm ghost"
-                    onClick={() => setUrlDraft('sample://factory_conveyor.mp4')}
-                  >
-                    产线样本
-                  </button>
+                  {sampleVideos.map((v) => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      className="btn-sm ghost"
+                      onClick={() => setUrlDraft(v.url)}
+                    >
+                      {v.name}
+                    </button>
+                  ))}
                   <button
                     type="button"
                     className="btn-sm ghost"

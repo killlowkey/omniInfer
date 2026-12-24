@@ -109,10 +109,11 @@ def test_http(client, monkeypatch):
     assert client.post("/infer", json=body).json()["score"] == 0.6
     spec["url"] = "http://user:pass@remote/infer"
     result = client.post("/infer", json=body)
-    assert result.status_code == 502 and "pass" not in result.text
+    assert result.status_code == 400 and "pass" not in result.text
 
 
-def test_onnx(client, tmp_path):
+def test_onnx(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("OMNI_WEIGHTS_DIR", str(tmp_path))
     path = tmp_path / "fixture.onnx"
     output = h.make_tensor("boxes", T.FLOAT, [1, 6], [1, 2, 4, 6, 0.9, 0])
     node = h.make_node("Constant", [], ["out"], value=output)
@@ -216,6 +217,7 @@ def test_domestic_engines_local_vision_plugins_and_multiplex_streams(
         assert key in engines
 
     # 2. Build a tiny synthetic YOLO ONNX fixture and run through domestic adapters + opencv_dnn
+    monkeypatch.setenv("OMNI_WEIGHTS_DIR", str(tmp_path))
     shape = (1, 84, 100)
     out_arr = np.zeros(shape, dtype=np.float32)
     out_arr[0, 0, 0], out_arr[0, 1, 0], out_arr[0, 2, 0], out_arr[0, 3, 0] = (
@@ -284,11 +286,30 @@ def test_domestic_engines_local_vision_plugins_and_multiplex_streams(
 
     # 4. Custom Plugin CRUD + AST security guard + hot-reload
     monkeypatch.setenv("OMNI_PLUGIN_DIR", str(tmp_path / "plugins"))
+    monkeypatch.delenv("OMNI_ALLOW_PLUGIN_EDIT", raising=False)
+    denied = client.put(
+        "/plugins/blocked_default",
+        json={"code": "class Plugin: pass"},
+    )
+    assert denied.status_code == 403
+    monkeypatch.setenv("OMNI_ALLOW_PLUGIN_EDIT", "1")
     bad = client.put(
         "/plugins/evil_test",
         json={"code": "import subprocess\nclass Plugin: pass"},
     )
     assert bad.status_code == 400
+    bad_os = client.put(
+        "/plugins/evil_os",
+        json={"code": "import os\nclass Plugin: pass"},
+    )
+    assert bad_os.status_code == 400
+    bad_eval = client.put(
+        "/plugins/evil_eval",
+        json={
+            "code": "from omni_worker.engines import AlgorithmPlugin\nclass Plugin(AlgorithmPlugin):\n    def infer(self, d):\n        return eval('1')\n"
+        },
+    )
+    assert bad_eval.status_code == 400
 
     good_code = (
         "from omni_worker.engines import AlgorithmPlugin, Data\n"
@@ -339,3 +360,139 @@ def test_domestic_engines_local_vision_plugins_and_multiplex_streams(
         "/streams/batch/stop", json={"ids": [f"mux_{i}" for i in range(2000)]}
     )
     assert stop.status_code == 200 and stop.json()["stopped"] == 2000
+
+
+def test_security_guards_triton_v2_and_regressions(client, tmp_path, monkeypatch):
+    import cv2
+
+    monkeypatch.setenv("OMNI_WEIGHTS_DIR", str(tmp_path))
+    # 1. Path traversal outside weights dir rejected
+    outside = tmp_path.parent / "escaped.onnx"
+    outside.write_bytes(b"fake")
+    try:
+        r_trav = client.post(
+            "/infer",
+            json={
+                "algorithm": {**MOCK, "engine": "onnx", "path": str(outside)},
+                "input": {"image": encode(np.zeros((16, 16, 3), np.uint8))},
+            },
+        )
+        assert r_trav.status_code == 400
+    finally:
+        outside.unlink(missing_ok=True)
+
+    # 2. Pickle (.pt) weight upload rejected by default, allowed when opted in
+    r_pt = client.post(
+        "/weights",
+        params={"name": "model.pt"},
+        content=b"not-safe",
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert r_pt.status_code == 400
+    monkeypatch.setenv("OMNI_ALLOW_PICKLE_WEIGHTS", "1")
+    r_pt_ok = client.post(
+        "/weights",
+        params={"name": "model.pt"},
+        content=b"ok-bytes",
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert r_pt_ok.status_code == 200
+    assert client.delete("/weights/model.pt").status_code == 200
+
+    # 3. SSRF metadata IP and forbidden key_env blocked on HttpEngine
+    r_meta = client.post(
+        "/infer",
+        json={
+            "algorithm": {
+                **MOCK,
+                "engine": "http",
+                "url": "http://169.254.169.254/latest/meta-data",
+            },
+            "input": {"data": 1},
+        },
+    )
+    assert r_meta.status_code == 400
+    r_env = client.post(
+        "/infer",
+        json={
+            "algorithm": {
+                **MOCK,
+                "engine": "http",
+                "url": "https://example.com/detect",
+                "key_env": "OMNI_WORKER_TOKEN",
+            },
+            "input": {"data": 1},
+        },
+    )
+    assert r_env.status_code == 400
+
+    # 4. TritonEngine parses standard KServe/Triton v2 outputs[] tensor
+    def fake_triton(url, json, headers, timeout):
+        assert "inputs" in json
+        arr = np.zeros((1, 6, 10), dtype=np.float32)
+        arr[0, :, 0] = [160.0, 120.0, 80.0, 60.0, 0.91, 0.05]
+        return httpx.Response(
+            200,
+            json={
+                "outputs": [
+                    {
+                        "name": "output0",
+                        "shape": [1, 6, 10],
+                        "datatype": "FP32",
+                        "data": arr.flatten().tolist(),
+                    }
+                ]
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_triton)
+    img_b64 = encode(np.zeros((240, 320, 3), np.uint8))
+    r_triton = client.post(
+        "/infer",
+        json={
+            "algorithm": {
+                **MOCK,
+                "id": "triton_v2",
+                "engine": "triton",
+                "url": "https://triton.example.com/v2/models/yolo/infer",
+                "labels": ["person", "car"],
+            },
+            "input": {"image": img_b64},
+        },
+    )
+    assert r_triton.status_code == 200
+    tbody = r_triton.json()
+    assert tbody["detections"] and tbody["detections"][0]["label"] == "person"
+
+    # 5. Static image sample reads multiple consecutive frames without EOF error
+    sample_dir = tmp_path / "samples"
+    sample_dir.mkdir()
+    cv2.imwrite(str(sample_dir / "still.jpg"), np.full((64, 64, 3), 80, np.uint8))
+    monkeypatch.setenv("OMNI_SAMPLES_DIR", str(sample_dir))
+    sampler = Sampler(Stream(**{**STREAM, "url": "sample://still.jpg"}))
+    f1 = sampler.read()
+    f2 = sampler.read()
+    sampler.close()
+    assert f1 is not None and f2 is not None
+
+    # 6. Intrusion plugin preserves upstream detections when image is omitted
+    r_intr = client.post(
+        "/infer",
+        json={
+            "algorithm": {
+                **MOCK,
+                "id": "intr_no_img",
+                "engine": "plugin",
+                "plugin": "intrusion",
+            },
+            "input": {
+                "detections": [
+                    {"label": "person", "score": 0.9, "box": [10, 10, 50, 50]}
+                ]
+            },
+        },
+    )
+    assert r_intr.status_code == 200
+    assert r_intr.json()["intrusion"] is True
+    assert len(r_intr.json()["detections"]) == 1

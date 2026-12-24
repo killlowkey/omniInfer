@@ -1,3 +1,8 @@
+# Multi-node heterogeneous worker pool template.
+# Usage:
+#   docker compose --env-file .env -f docker-compose.yml -f docker-compose.multi-node.yml up -d --build
+#
+# Uncomment hardware device passthrough sections below for your target accelerator hosts.
 services:
   worker-ascend:
     extends:
@@ -8,6 +13,15 @@ services:
       OMNI_WORKER_ZONE: cn-north-1
       OMNI_WORKER_URL: http://worker-ascend:8090
       OMNI_WORKER_MAX_STREAMS: "10000"
+    # Huawei Ascend NPU passthrough (requires Ascend Docker Runtime / CANN drivers on host):
+    # devices:
+    #   - /dev/davinci0:/dev/davinci0
+    #   - /dev/davinci_manager:/dev/davinci_manager
+    #   - /dev/devmm_svm:/dev/devmm_svm
+    #   - /dev/hisi_hdc:/dev/hisi_hdc
+    # volumes:
+    #   - /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro
+    #   - /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro
 
   worker-gpu:
     extends:
@@ -18,6 +32,14 @@ services:
       OMNI_WORKER_ZONE: cn-east-1
       OMNI_WORKER_URL: http://worker-gpu:8090
       OMNI_WORKER_MAX_STREAMS: "10000"
+    # NVIDIA GPU passthrough (requires NVIDIA Container Toolkit on host):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
 
   worker-edge:
     extends:
@@ -28,3 +50,9 @@ services:
       OMNI_WORKER_ZONE: cn-south-1
       OMNI_WORKER_URL: http://worker-edge:8090
       OMNI_WORKER_MAX_STREAMS: "5000"
+    # Rockchip RK3588 / RKNN NPU passthrough (Linux edge device):
+    # devices:
+    #   - /dev/rknpu:/dev/rknpu
+    #   - /dev/dri:/dev/dri
+    # volumes:
+    #   - /usr/lib/librknnrt.so:/usr/lib/librknnrt.so:ro

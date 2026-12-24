@@ -1,21 +1,32 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 import hashlib
 import json
 import os
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
+from threading import Lock
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote_to_bytes
+from weakref import WeakKeyDictionary
 
 import cv2
+import httpx2
 import numpy as np
 
 if TYPE_CHECKING:
     import anthropic
     import openai
 
-from .engines import OnnxEngine, decode, find_default_onnx_weight
+from .engines import (
+    OnnxEngine,
+    decode,
+    find_default_onnx_weight,
+    validate_external_url,
+    validate_key_env,
+)
 from .schemas import AlgorithmSpec, Chat, ModelSpec
 
 # Built-in defaults for domestic + local + global OpenAI-compatible inference engines
@@ -47,50 +58,119 @@ OPENAI_COMPAT_DEFAULTS: dict[str, tuple[str | None, str, bool]] = {
     "spark": ("https://spark-api-open.xf-yun.com/v1", "SPARK_API_KEY", False),
 }
 
+LOCAL_LLM_ENGINES: frozenset[str] = frozenset(
+    {
+        "ollama",
+        "vllm",
+        "sglang",
+        "lmdeploy",
+        "xinference",
+        "mindie",
+        "tensorrt_llm",
+        "llama_cpp",
+    }
+)
+
+LLM_ENGINES: frozenset[str] = frozenset(OPENAI_COMPAT_DEFAULTS) | frozenset(
+    {"anthropic", "local_vision"}
+)
+
+
+class _PooledAsyncClient(httpx2.AsyncClient):
+    """Shared httpx2.AsyncClient whose normal aclose() is a no-op so SDK context managers reuse the pool."""
+
+    async def aclose(self) -> None:
+        return None
+
+    async def force_close(self) -> None:
+        await super().aclose()
+
+
+_SHARED_CLIENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, _PooledAsyncClient] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_shared_httpx_client() -> _PooledAsyncClient | None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    client = _SHARED_CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = _PooledAsyncClient(timeout=httpx2.Timeout(60.0, connect=10.0))
+        _SHARED_CLIENTS[loop] = client
+    return client
+
+
+async def close_shared_http_clients() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    client = _SHARED_CLIENTS.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.force_close()
+
+
 _LOCAL_DETECTOR: OnnxEngine | None = None
+_LOCAL_DETECTOR_LOCK = Lock()
 
 
 def _get_local_detector() -> OnnxEngine | None:
     global _LOCAL_DETECTOR
-    if _LOCAL_DETECTOR is not None:
+    with _LOCAL_DETECTOR_LOCK:
+        if _LOCAL_DETECTOR is not None:
+            return _LOCAL_DETECTOR
+        weight = find_default_onnx_weight()
+        if weight is None:
+            return None
+        try:
+            _LOCAL_DETECTOR = OnnxEngine(
+                AlgorithmSpec(
+                    id="_builtin_local_vision",
+                    name="Built-in YOLO Vision",
+                    engine="onnx",
+                    path=str(weight),
+                    threshold=0.25,
+                ),
+                path_override=weight,
+            )
+        except Exception:  # noqa: BLE001
+            return None
         return _LOCAL_DETECTOR
-    weight = find_default_onnx_weight()
-    if weight is None:
-        return None
-    try:
-        _LOCAL_DETECTOR = OnnxEngine(
-            AlgorithmSpec(
-                id="_builtin_local_vision",
-                name="Built-in YOLO Vision",
-                engine="onnx",
-                path=str(weight),
-                threshold=0.25,
-            ),
-            path_override=weight,
-        )
-    except Exception:  # noqa: BLE001
-        return None
-    return _LOCAL_DETECTOR
+
+
+def reset_local_detector() -> None:
+    global _LOCAL_DETECTOR
+    with _LOCAL_DETECTOR_LOCK:
+        if _LOCAL_DETECTOR is not None:
+            _LOCAL_DETECTOR.close()
+            _LOCAL_DETECTOR = None
 
 
 class LlmProviderAdapter(ABC):
     def __init__(self, spec: ModelSpec):
         self.spec = spec
         self.name = spec.model or spec.name
+        if spec.key_env:
+            validate_key_env(spec.key_env)
         if spec.base_url:
-            url = urlsplit(spec.base_url)
-            if (
-                url.username is not None
-                or url.query
-                or url.fragment
-                or url.scheme not in ("https", "http")
-            ):
-                raise ValueError("invalid upstream URL")
+            allow_private = True if spec.engine in LOCAL_LLM_ENGINES else None
+            validate_external_url(
+                spec.base_url,
+                allow_private=allow_private,
+                allowed_schemes=("http", "https"),
+                reject_query_fragment=True,
+            )
 
     def key(self, default: str) -> str | None:
         if self.spec.key_env:
-            return os.environ[self.spec.key_env]
-        return os.getenv(default)
+            safe_env = validate_key_env(self.spec.key_env)
+            val = os.getenv(safe_env)
+            return val if val else None
+        val = os.getenv(default)
+        return val if val else None
 
     def options(self, c: Chat) -> dict[str, Any]:
         opts: dict[str, Any] = {
@@ -117,9 +197,16 @@ class OpenAIAdapter(LlmProviderAdapter):
             self.spec.engine, (None, "OPENAI_API_KEY", False)
         )
         key = self.key(default_env)
+        if not key and not allow_local:
+            raise ValueError(f"missing API key env: {self.spec.key_env or default_env}")
         if not key and allow_local:
             key = "local"
         url = self.spec.base_url or default_url
+        shared_http = _get_shared_httpx_client()
+        if shared_http is not None:
+            return openai.AsyncOpenAI(
+                api_key=key, base_url=url, http_client=shared_http
+            )
         return openai.AsyncOpenAI(api_key=key, base_url=url)
 
     async def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]:
@@ -129,14 +216,21 @@ class OpenAIAdapter(LlmProviderAdapter):
                     **self.options(c), stream=True
                 )
                 async for chunk in chunks:
-                    if chunk.choices and (text := chunk.choices[0].delta.content):
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
+                    text = delta.content or getattr(delta, "reasoning_content", None)
+                    if text:
                         yield {"text": text}
             else:
                 res = await client.chat.completions.create(
                     **self.options(c), stream=False
                 )
-                msg = res.choices[0].message
-                text = msg.content or getattr(msg, "reasoning_content", None) or ""
+                if res.choices:
+                    msg = res.choices[0].message
+                    text = msg.content or getattr(msg, "reasoning_content", None) or ""
+                else:
+                    text = ""
                 yield {
                     "text": text,
                     "input_tokens": res.usage.prompt_tokens if res.usage else 0,
@@ -159,8 +253,16 @@ def blocks(content: Any) -> list[dict[str, Any]]:
             continue
         url = item["image_url"]["url"]
         if url.startswith("data:"):
-            mime, data = url[5:].split(";base64,", 1)
-            source = {"type": "base64", "media_type": mime, "data": data}
+            header, sep, payload = url[5:].partition(",")
+            if not sep:
+                raise ValueError("malformed data URI")
+            if ";base64" in header:
+                mime = header.split(";base64", 1)[0] or "application/octet-stream"
+                source = {"type": "base64", "media_type": mime, "data": payload}
+            else:
+                mime = header.split(";", 1)[0] or "application/octet-stream"
+                encoded = base64.b64encode(unquote_to_bytes(payload)).decode("ascii")
+                source = {"type": "base64", "media_type": mime, "data": encoded}
         else:
             source = {"type": "url", "url": url}
         result.append({"type": "image", "source": source})
@@ -171,9 +273,17 @@ class AnthropicAdapter(LlmProviderAdapter):
     def client(self) -> anthropic.AsyncAnthropic:
         import anthropic
 
-        return anthropic.AsyncAnthropic(
-            api_key=self.key("ANTHROPIC_API_KEY"), base_url=self.spec.base_url
-        )
+        key = self.key("ANTHROPIC_API_KEY")
+        if not key:
+            raise ValueError(
+                f"missing API key env: {self.spec.key_env or 'ANTHROPIC_API_KEY'}"
+            )
+        shared_http = _get_shared_httpx_client()
+        if shared_http is not None:
+            return anthropic.AsyncAnthropic(
+                api_key=key, base_url=self.spec.base_url, http_client=shared_http
+            )
+        return anthropic.AsyncAnthropic(api_key=key, base_url=self.spec.base_url)
 
     async def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]:
         opts = self.options(c)
@@ -204,6 +314,19 @@ class AnthropicAdapter(LlmProviderAdapter):
                 }
 
 
+def _content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            str(block.get("text", ""))
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        return "\n".join(p for p in parts if p)
+    return str(content or "")
+
+
 def _extract_images_and_text(messages: list[dict[str, Any]]) -> tuple[str, list[str]]:
     texts: list[str] = []
     images: list[str] = []
@@ -213,6 +336,8 @@ def _extract_images_and_text(messages: list[dict[str, Any]]) -> tuple[str, list[
             texts.append(content)
         elif isinstance(content, list):
             for block in content:
+                if not isinstance(block, dict):
+                    continue
                 if block.get("type") == "text":
                     texts.append(str(block.get("text", "")))
                 elif block.get("type") == "image_url":
@@ -258,14 +383,14 @@ def _analyze_frame_semantics(image_b64: str) -> dict[str, Any]:
 
 
 class LocalVisionLlmAdapter(LlmProviderAdapter):
-    """Built-in industrial offline VLM/LLM engine grounded in real ONNX detection + OpenCV scene features."""
+    """Built-in offline heuristic analyzer grounded in ONNX detection + OpenCV features (not a real VLM)."""
 
     async def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]:
         prompt_text, images = _extract_images_and_text(c.messages)
         wants_json = "JSON" in prompt_text or "confirmed" in prompt_text
 
         if images:
-            sem = _analyze_frame_semantics(images[-1])
+            sem = await asyncio.to_thread(_analyze_frame_semantics, images[-1])
             counts = sem["counts"]
             total = sum(counts.values())
             summary_items = (
@@ -281,7 +406,8 @@ class LocalVisionLlmAdapter(LlmProviderAdapter):
             )
             confirmed = total > 0 or has_fire
             desc = (
-                f"实测画面分辨率 {sem['width']}×{sem['height']}，检出 {total} 个目标（{summary_items}），"
+                f"[离线启发式检测分析，非真实VLM] 实测画面分辨率 {sem['width']}×{sem['height']}，"
+                f"检出 {total} 个目标（{summary_items}），"
                 f"最高置信度 {sem['top_score'] * 100:.1f}%，环境平均亮度 {sem['brightness']:.0f}。"
             )
             if has_fire:
@@ -291,6 +417,7 @@ class LocalVisionLlmAdapter(LlmProviderAdapter):
                     {
                         "confirmed": confirmed,
                         "risk_level": risk,
+                        "mode": "heuristic_offline",
                         "objects": counts,
                         "top_confidence": sem["top_score"],
                         "description": desc,
@@ -304,17 +431,18 @@ class LocalVisionLlmAdapter(LlmProviderAdapter):
                 )
             else:
                 text = (
-                    f"【视觉复核结论 · {risk}】\n"
+                    f"【离线启发式分析结论（非真实 VLM）| {risk}】\n"
                     f"1. 目标识别：{desc}\n"
                     f"2. 风险判定：{'已确认存在关注目标，需按现场 SOP 跟进。' if confirmed else '未触发异常规则，建议忽略。'}\n"
-                    f"3. 处置建议：{'触发事件归档并推送值守通道；如需更高语义细粒度，可在引擎页一键切换 Qwen2.5-VL / GLM-4V / MindIE。' if confirmed else '保持常规低频巡检采样即可。'}"
+                    f"3. 处置建议：{'触发事件归档并推送值守通道；如需真实 VLM 语义推理，可在引擎页配置 Qwen2.5-VL / GLM-4V / MindIE。' if confirmed else '保持常规低频巡检采样即可。'}"
                 )
         elif wants_json:
             text = json.dumps(
                 {
                     "confirmed": True,
                     "risk_level": "中风险",
-                    "description": "已完成文本上下文综合复核，建议按知识库 SOP 执行标准处置流程。",
+                    "mode": "heuristic_offline",
+                    "description": "[离线启发式分析，非真实VLM] 已完成文本上下文规则复核，建议按知识库 SOP 执行标准处置流程。",
                 },
                 ensure_ascii=False,
             )
@@ -322,7 +450,7 @@ class LocalVisionLlmAdapter(LlmProviderAdapter):
             last_user = ""
             for m in reversed(c.messages):
                 if m.get("role") == "user":
-                    last_user = str(m.get("content", ""))
+                    last_user = _content_to_text(m.get("content", ""))
                     break
             if (
                 "参考资料" in last_user
@@ -331,16 +459,16 @@ class LocalVisionLlmAdapter(LlmProviderAdapter):
                 or "入侵" in last_user
             ):
                 text = (
-                    "【OmniInfer 工业研判报告】\n"
+                    "【OmniInfer 离线规则研判（非真实 LLM）】\n"
                     "1. 研判结论：结合实时检测结果与 SOP 知识库条款，事件需进入分级处置流程。\n"
                     "2. 处置动作：立即留存关键抓帧与轨迹快照，通知对应区域负责人二次复核，并同步工单/告警 Webhook。\n"
-                    "3. 性能优化：当前由内置离线研判引擎生成；接入 DeepSeek / 通义千问 / 昇腾 MindIE / vLLM 后可获得更强长文本推理能力。"
+                    "3. 引擎提示：当前由内置离线启发式引擎生成；接入 DeepSeek / 通义千问 / 昇腾 MindIE / vLLM 后可获得真实大模型推理能力。"
                 )
             else:
                 text = (
-                    f"已收到您的指令（{last_user[:48].strip() or '通用查询'}）。\n"
-                    "OmniInfer 已打通 ONNX / YOLO / 昇腾 CANN / RKNN / 算能 / 寒武纪 / 飞桨等小模型引擎，以及 DeepSeek / Qwen-VL / GLM / MindIE / vLLM / Ollama 等大模型引擎。\n"
-                    "您可以直接上传图片体验「小模型高速检测 + VLM 语义复核」，或前往引擎中心一键配置云端/本地大模型。"
+                    f"[离线启发式引擎] 已收到您的指令（{last_user[:48].strip() or '通用查询'}）。\n"
+                    "OmniInfer 已接入 ONNX / YOLO / 昇腾 CANN / RKNN / 算能 / 寒武纪 / 飞桨等视觉引擎，以及 DeepSeek / Qwen-VL / GLM / MindIE / vLLM / Ollama 等大模型引擎。\n"
+                    "您可以上传图片体验「小模型检测 + 离线启发式复核」，或前往引擎中心配置真实云端/本地大模型。"
                 )
 
         if c.stream:
@@ -350,16 +478,15 @@ class LocalVisionLlmAdapter(LlmProviderAdapter):
         else:
             yield {
                 "text": text,
+                "analysis_mode": "heuristic_offline",
                 "input_tokens": max(1, len(prompt_text) // 4),
                 "output_tokens": max(1, len(text) // 4),
             }
 
     async def embed(self, inputs: list[str]) -> list[list[float]]:
-        vectors = []
-        for s in inputs:
-            digest = hashlib.sha256(s.encode()).digest()
-            vectors.append([digest[i % 32] / 255 for i in range(64)])
-        return vectors
+        raise NotImplementedError(
+            "local_vision is an offline heuristic vision analyzer and does not provide text embeddings"
+        )
 
 
 class MockAdapter(LlmProviderAdapter):

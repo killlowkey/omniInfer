@@ -50,7 +50,8 @@ pub async fn chat(
         let output = response
             .json::<UnifiedChatResponse>()
             .await
-            .context("invalid worker response")?;
+            .context("invalid worker response")
+            .map_err(Error::upstream)?;
         return Ok(Json(output.render(&model, &mid, anth)).into_response());
     }
     let stream = async_stream::stream! {
@@ -62,14 +63,24 @@ pub async fn chat(
     let mut upstream=response.bytes_stream();
     let mut buf=vec![];
     let mut failed=false;
+    let mut err_msg=String::from("upstream stream interrupted");
     let mut output_tokens=0;
     'read: while let Some(bytes)=upstream.next().await{
     let Ok(bytes)=bytes else{failed=true;break};
     buf.extend_from_slice(&bytes);
     while let Some(end)=buf.iter().position(|&b|b==b'\n'){
     let line=buf.drain(..=end).collect::<Vec<_>>();
+    if line.iter().all(|b|b.is_ascii_whitespace()){continue;}
     let Ok(v)=serde_json::from_slice::<Value>(&line)else{failed=true;break 'read};
-    if v.get("error").is_some(){failed=true;break 'read}
+    if let Some(err)=v.get("error"){
+        err_msg=err
+            .as_str()
+            .or_else(||err["message"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(||err.to_string());
+        failed=true;
+        break 'read;
+    }
     if let Some(count)=v["output_tokens"].as_u64(){output_tokens=count}
     if let Some(text)=v["text"].as_str(){
     if anth{yield Ok(event(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}})));}
@@ -78,8 +89,13 @@ pub async fn chat(
     }
     if buf.len()>8_388_608{failed=true;break}
     }
-    if failed||!buf.is_empty(){
-    yield Ok(event(json!({"type":"error","error":{"type":"api_error","message":"upstream stream interrupted"}})));
+    if failed||!buf.iter().all(|b|b.is_ascii_whitespace()){
+        if anth {
+            yield Ok(event(json!({"type":"error","error":{"type":"api_error","message":err_msg}})));
+        } else {
+            yield Ok(Event::default().data(json!({"error":{"type":"server_error","message":err_msg}}).to_string()));
+            yield Ok(Event::default().data("[DONE]"));
+        }
     }else if anth{
     yield Ok(event(json!({"type":"content_block_stop","index":0})));
     yield Ok(event(json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":output_tokens}})));

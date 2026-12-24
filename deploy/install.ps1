@@ -10,6 +10,7 @@ function New-OmniCredential {
 }
 if (-not (Test-Path -LiteralPath .env)) {
     @("OMNI_ADMIN_KEY=$(New-OmniCredential)", "OMNI_WORKER_TOKEN=$(New-OmniCredential)") | Set-Content -Path .env -Encoding ascii
+    icacls .env /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null
 }
 docker compose --env-file .env -f docker-compose.yml up -d --build --wait
 if ($LASTEXITCODE) { throw 'Deployment failed' }

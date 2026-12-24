@@ -1,5 +1,51 @@
 use super::*;
 use omni_scheduler::{LocalPoolScheduler, SchedulerBackend};
+use std::fmt;
+
+#[derive(Debug)]
+pub(crate) struct WorkerHttpError {
+    pub status: StatusCode,
+    pub message: String,
+}
+impl fmt::Display for WorkerHttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for WorkerHttpError {}
+
+async fn check_worker_response(
+    path: &str,
+    response: reqwest::Response,
+) -> anyhow::Result<reqwest::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    let trimmed: String = body.trim().chars().take(512).collect();
+    let message = if trimmed.is_empty() {
+        format!("worker {path} returned {status}")
+    } else {
+        format!("worker {path} returned {status}: {trimmed}")
+    };
+    Err(WorkerHttpError { status, message }.into())
+}
+
+fn should_failover(err: &anyhow::Error) -> bool {
+    if err
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.is_connect() || e.is_timeout())
+    {
+        return true;
+    }
+    err.downcast_ref::<WorkerHttpError>().is_some_and(|e| {
+        matches!(
+            e.status,
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        )
+    })
+}
 
 impl App {
     pub(crate) fn worker_for(&self, spec: &Value) -> anyhow::Result<Value> {
@@ -18,12 +64,24 @@ impl App {
             .send()
             .await
             .map_err(|e| e.without_url())?;
-        ensure!(
-            response.status().is_success(),
-            "worker {path} returned {}",
-            response.status()
-        );
-        Ok(response)
+        check_worker_response(path, response).await
+    }
+    pub(crate) async fn post_with_client(
+        &self,
+        client: &reqwest::Client,
+        node: &Value,
+        path: &str,
+        body: &Value,
+    ) -> anyhow::Result<reqwest::Response> {
+        let url = format!("{}{path}", field(node, "url")?.trim_end_matches('/'));
+        let response = client
+            .post(url)
+            .bearer_auth(&self.worker)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
+        check_worker_response(path, response).await
     }
     pub(crate) async fn post(
         &self,
@@ -31,24 +89,11 @@ impl App {
         path: &str,
         body: &Value,
     ) -> anyhow::Result<reqwest::Response> {
-        let url = format!("{}{path}", field(node, "url")?.trim_end_matches('/'));
-        let response = self
-            .client
-            .post(url)
-            .bearer_auth(&self.worker)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| e.without_url())?;
-        ensure!(
-            response.status().is_success(),
-            "worker {path} returned {}",
-            response.status()
-        );
-        Ok(response)
+        self.post_with_client(&self.client, node, path, body).await
     }
-    async fn dispatch(
+    async fn dispatch_with_client(
         &self,
+        client: &reqwest::Client,
         spec: &Value,
         path: &str,
         body: &Value,
@@ -56,22 +101,29 @@ impl App {
         let candidates = LocalPoolScheduler.rank(&self.db.list("nodes")?, spec, now());
         let mut last = anyhow::anyhow!("no compatible live worker");
         for mut node in candidates {
-            match self.post(&node, path, body).await {
+            match self.post_with_client(client, &node, path, body).await {
                 Ok(r) => return Ok(r),
                 Err(e) => {
-                    if e.downcast_ref::<reqwest::Error>()
-                        .is_some_and(|e| e.is_connect())
-                    {
+                    if should_failover(&e) {
                         node["disabled_until"] = json!(now() + 10);
                         self.db.put("nodes", &node)?;
+                        last = e;
                     } else {
                         return Err(e);
                     }
-                    last = e;
                 }
             }
         }
         Err(last)
+    }
+    async fn dispatch(
+        &self,
+        spec: &Value,
+        path: &str,
+        body: &Value,
+    ) -> anyhow::Result<reqwest::Response> {
+        self.dispatch_with_client(&self.client, spec, path, body)
+            .await
     }
     pub async fn call(&self, spec: &Value, path: &str, body: Value) -> anyhow::Result<Value> {
         Ok(self.dispatch(spec, path, &body).await?.json().await?)
@@ -79,14 +131,23 @@ impl App {
     pub async fn chat(&self, mut body: Value) -> anyhow::Result<reqwest::Response> {
         self.db.count("chat")?;
         let model = self.db.get("models", field(&body, "model")?)?;
+        let client = if body["stream"].as_bool().unwrap_or(false) {
+            &self.stream_client
+        } else {
+            &self.client
+        };
         body["model"] = model.clone();
-        let result = self.dispatch(&model, "/chat", &body).await;
-        if result.is_err() {
-            if let Some(id) = model["fallback_id"].as_str() {
-                let fallback = self.db.get("models", id)?;
-                body["model"] = fallback.clone();
-                return self.dispatch(&fallback, "/chat", &body).await;
-            }
+        let result = self
+            .dispatch_with_client(client, &model, "/chat", &body)
+            .await;
+        if result.is_err()
+            && let Some(id) = model["fallback_id"].as_str().filter(|s| !s.is_empty())
+        {
+            let fallback = self.db.get("models", id)?;
+            body["model"] = fallback.clone();
+            return self
+                .dispatch_with_client(client, &fallback, "/chat", &body)
+                .await;
         }
         result
     }

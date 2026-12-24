@@ -161,6 +161,18 @@ function computeAutoLayout(steps: Step[], edges: PipelineEdge[]): Map<string, { 
   return positions
 }
 
+const FALLBACK_STEP_META = {
+  label: '未知节点',
+  group: 'logic' as const,
+  accent: '#64748b',
+  tint: 'rgba(100, 116, 139, 0.14)',
+  icon: AlertTriangle,
+}
+
+function getStepMeta(type: string) {
+  return STEP_META[type as StepType] ?? FALLBACK_STEP_META
+}
+
 function describeStep(step: Step, data: Data): { summary: string; missing: boolean } {
   switch (step.type) {
     case 'input':
@@ -195,11 +207,13 @@ function describeStep(step: Step, data: Data): { summary: string; missing: boole
       const h = data.webhooks.find((w) => w.id === step.webhook_id)
       return { summary: `${h ? h.name : step.webhook_id}`, missing: false }
     }
+    default:
+      return { summary: `不支持的节点类型 (${String(step.type)})`, missing: true }
   }
 }
 
 function OmniNode({ data, selected }: NodeProps<FlowNode>) {
-  const meta = STEP_META[data.step.type]
+  const meta = getStepMeta(data.step.type)
   const Icon = meta.icon
   const cls = [
     'omni-node',
@@ -301,40 +315,47 @@ export default function Flows() {
 
   const rfRef = useRef<ReactFlowInstance<FlowNode, FlowEdge> | null>(null)
   const importRef = useRef<HTMLInputElement>(null)
+  const dragSnapshotRef = useRef<Snapshot | null>(null)
 
   const selectedNode = nodes.find((n) => n.selected)
   const selectedStep = selectedNode?.data.step
   const selectedEdge = edges.find((e) => e.selected)
   const currentPipeline = list.find((p) => p.id === id)
 
-  const pushHistory = useCallback(() => {
-    setPast((p) => [...p.slice(-24), { nodes, edges }])
+  const pushHistory = useCallback((snap?: Snapshot) => {
+    setPast((p) => [...p.slice(-24), snap ?? { nodes, edges }])
     setFuture([])
   }, [nodes, edges])
 
   const undo = useCallback(() => {
-    setPast((p) => {
-      if (!p.length) return p
-      const prev = p[p.length - 1]
-      setFuture((f) => [{ nodes, edges }, ...f.slice(0, 24)])
-      setNodes(prev.nodes)
-      setEdges(prev.edges)
-      setDirty(true)
-      return p.slice(0, -1)
-    })
-  }, [nodes, edges, setEdges, setNodes])
+    if (!past.length) return
+    const prev = past[past.length - 1]
+    setPast((p) => p.slice(0, -1))
+    setFuture((f) => [{ nodes, edges }, ...f.slice(0, 24)])
+    setNodes(prev.nodes)
+    setEdges(prev.edges)
+    setDirty(true)
+  }, [past, nodes, edges, setEdges, setNodes])
 
   const redo = useCallback(() => {
-    setFuture((f) => {
-      if (!f.length) return f
-      const next = f[0]
-      setPast((p) => [...p.slice(-24), { nodes, edges }])
-      setNodes(next.nodes)
-      setEdges(next.edges)
-      setDirty(true)
-      return f.slice(1)
-    })
-  }, [nodes, edges, setEdges, setNodes])
+    if (!future.length) return
+    const next = future[0]
+    setFuture((f) => f.slice(1))
+    setPast((p) => [...p.slice(-24), { nodes, edges }])
+    setNodes(next.nodes)
+    setEdges(next.edges)
+    setDirty(true)
+  }, [future, nodes, edges, setEdges, setNodes])
+
+  useEffect(() => {
+    if (!dirty) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [dirty])
 
   const pipelineRuns = useMemo(
     () =>
@@ -356,6 +377,10 @@ export default function Flows() {
       setActiveTrace(undefined)
       setRunResult(undefined)
       setViewKey((v) => v + 1)
+      const nextHash = p.id ? '#pipelines/' + p.id : '#pipelines'
+      if (location.hash !== nextHash) {
+        history.replaceState(null, '', nextHash)
+      }
     },
     [data, setEdges, setNodes],
   )
@@ -496,6 +521,10 @@ export default function Flows() {
     })
     setId(saved.id)
     setDirty(false)
+    const nextHash = '#pipelines/' + saved.id
+    if (location.hash !== nextHash) {
+      history.replaceState(null, '', nextHash)
+    }
     refresh()
     return saved.id
   }, [edges, id, name, nodes, refresh])
@@ -549,8 +578,26 @@ export default function Flows() {
     if (!file) return
     try {
       const parsed = JSON.parse(await file.text()) as Pipeline
-      if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
-        throw Error('JSON 缺少 nodes 或 edges')
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
+        throw Error('JSON 缺少 nodes 或 edges 数组')
+      }
+      for (const n of parsed.nodes) {
+        if (!n || typeof n !== 'object' || typeof n.id !== 'string' || !n.id.trim()) {
+          throw Error('存在无效节点（缺少 id）')
+        }
+        if (typeof n.type !== 'string' || !(n.type in STEP_META)) {
+          throw Error(`存在不支持的节点类型：${String((n as { type?: unknown }).type)}`)
+        }
+      }
+      for (const edge of parsed.edges) {
+        if (
+          !edge ||
+          typeof edge !== 'object' ||
+          typeof edge.source !== 'string' ||
+          typeof edge.target !== 'string'
+        ) {
+          throw Error('存在无效连线（缺少 source 或 target）')
+        }
       }
       pushHistory()
       setId('')
@@ -559,6 +606,7 @@ export default function Flows() {
       setEdges(buildEdges(parsed))
       setDirty(true)
       setViewKey((v) => v + 1)
+      history.replaceState(null, '', '#pipelines')
       notice('已导入，点击保存生效', 'success')
     } catch (err) {
       notice(`导入失败：${err instanceof Error ? err.message : String(err)}`, 'error')
@@ -808,11 +856,23 @@ export default function Flows() {
               onInit={(inst) => {
                 rfRef.current = inst
               }}
+              onNodeDragStart={() => {
+                dragSnapshotRef.current = { nodes, edges }
+              }}
+              onNodeDragStop={() => {
+                if (dragSnapshotRef.current) {
+                  pushHistory(dragSnapshotRef.current)
+                  dragSnapshotRef.current = null
+                }
+                setDirty(true)
+              }}
               onNodesChange={(cs) => {
+                if (cs.some((c) => c.type === 'remove')) pushHistory()
                 onNodesChange(cs)
                 if (cs.some((c) => c.type === 'remove' || c.type === 'position')) setDirty(true)
               }}
               onEdgesChange={(cs) => {
+                if (cs.some((c) => c.type === 'remove')) pushHistory()
                 onEdgesChange(cs)
                 if (cs.some((c) => c.type === 'remove')) setDirty(true)
               }}
@@ -842,7 +902,7 @@ export default function Flows() {
                 zoomable
                 nodeColor={(n) => {
                   const s = (n.data as NodeDisplayData | undefined)?.step
-                  return s ? STEP_META[s.type].accent : '#94a3b8'
+                  return s ? getStepMeta(s.type).accent : '#94a3b8'
                 }}
               />
             </ReactFlow>
@@ -885,6 +945,7 @@ export default function Flows() {
             {inspectorTab === 'run' ? (
               <div className="stack-sm">
                 <Form
+                  key={id || 'new'}
                   label={!id || dirty ? '保存并运行' : '运行'}
                   submit={async (f) => {
                     setRunResult(undefined)
@@ -986,17 +1047,17 @@ export default function Flows() {
                     <span
                       className="palette-icon"
                       style={{
-                        background: STEP_META[selectedStep.type].tint,
-                        color: STEP_META[selectedStep.type].accent,
+                        background: getStepMeta(selectedStep.type).tint,
+                        color: getStepMeta(selectedStep.type).accent,
                       }}
                     >
                       {(() => {
-                        const Icon = STEP_META[selectedStep.type].icon
+                        const Icon = getStepMeta(selectedStep.type).icon
                         return <Icon />
                       })()}
                     </span>
                     <div>
-                      <h3>{STEP_META[selectedStep.type].label}</h3>
+                      <h3>{getStepMeta(selectedStep.type).label}</h3>
                       <small className="mono">{selectedStep.id}</small>
                     </div>
                   </div>

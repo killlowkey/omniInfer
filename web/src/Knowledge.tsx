@@ -66,6 +66,8 @@ function Documents({ base }: { base: Base }) {
   const [selectedDoc, setSelectedDoc] = useState<string>('all')
   const [error, setError] = useState('')
   const [adding, setAdding] = useState(false)
+  const [deletingDoc, setDeletingDoc] = useState<KbDocument | null>(null)
+  const [deletingPending, setDeletingPending] = useState(false)
   const [mode, setMode] = useState<'search' | 'ask'>('ask')
   const [queryText, setQueryText] = useState(QUICK_PROMPTS[0].query)
   const [chunkFilter, setChunkFilter] = useState('')
@@ -104,14 +106,19 @@ function Documents({ base }: { base: Base }) {
 
   const chatModels = data.models.filter((m) => !m.type || ['llm', 'vlm'].includes(m.type))
 
-  async function removeDoc(doc: KbDocument) {
+  async function confirmRemoveDoc() {
+    if (!deletingDoc || deletingPending) return
+    setDeletingPending(true)
     try {
-      const res = await deleteKbDocument(base.id, doc.id)
-      notice(`已删除「${doc.title}」（${res.removed_chunks} 片段）`, 'success')
-      if (selectedDoc === doc.id) setSelectedDoc('all')
+      const res = await deleteKbDocument(base.id, deletingDoc.id)
+      notice(`已删除「${deletingDoc.title}」（${res.removed_chunks} 片段）`, 'success')
+      if (selectedDoc === deletingDoc.id) setSelectedDoc('all')
+      setDeletingDoc(null)
       update((v) => v + 1)
     } catch (e) {
       notice(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setDeletingPending(false)
     }
   }
 
@@ -159,7 +166,7 @@ function Documents({ base }: { base: Base }) {
                     aria-label={`删除 ${doc.title}`}
                     onClick={(e) => {
                       e.stopPropagation()
-                      void removeDoc(doc)
+                      setDeletingDoc(doc)
                     }}
                   >
                     <Trash2 />
@@ -323,6 +330,35 @@ function Documents({ base }: { base: Base }) {
           </div>
         )}
       </section>
+
+      {deletingDoc && (
+        <Modal
+          title="确认删除文档"
+          size="sm"
+          close={() => !deletingPending && setDeletingDoc(null)}
+        >
+          <p className="confirm-text">
+            删除文档 <strong>{deletingDoc.title}</strong>（共 {deletingDoc.chunks} 个片段）？此操作不可恢复。
+          </p>
+          <div className="form-actions">
+            <button
+              type="button"
+              disabled={deletingPending}
+              onClick={() => setDeletingDoc(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="danger"
+              disabled={deletingPending}
+              onClick={() => void confirmRemoveDoc()}
+            >
+              {deletingPending ? '删除中…' : '删除'}
+            </button>
+          </div>
+        </Modal>
+      )}
 
       {adding && (
         <Modal title={`导入文档 · ${base.name}`} close={() => setAdding(false)}>

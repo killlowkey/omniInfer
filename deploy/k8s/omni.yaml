@@ -1,3 +1,23 @@
+# Before applying this manifest, create the `omni-keys` Secret in your target namespace:
+#
+#   kubectl create secret generic omni-keys \
+#     --from-literal=OMNI_ADMIN_KEY="$(openssl rand -hex 32)" \
+#     --from-literal=OMNI_WORKER_TOKEN="$(openssl rand -hex 32)"
+#
+# Optional LLM provider keys can also be added to `omni-keys` (e.g. OPENAI_API_KEY,
+# ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, DASHSCOPE_API_KEY, ZHIPU_API_KEY, ARK_API_KEY).
+#
+# Example Secret manifest (do not commit real secrets):
+# ---
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: omni-keys
+# type: Opaque
+# stringData:
+#   OMNI_ADMIN_KEY: "replace-with-strong-admin-key"
+#   OMNI_WORKER_TOKEN: "replace-with-strong-worker-token"
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -35,10 +55,28 @@ spec:
             - containerPort: 8080
           envFrom:
             - secretRef: {name: omni-keys}
+          env:
+            - name: OMNI_ALLOW_PRIVATE_URLS
+              value: "0"
+            - name: OMNI_ALLOW_PLUGIN_EDIT
+              value: "0"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
           volumeMounts:
             - {name: metadata, mountPath: /data}
           readinessProbe:
             httpGet: {path: /health, port: 8080}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: 8080}
+            initialDelaySeconds: 15
+            periodSeconds: 20
       volumes:
         - name: metadata
           persistentVolumeClaim: {claimName: omni-data}
@@ -55,14 +93,22 @@ spec:
     metadata:
       labels: {app: omni-worker}
     spec:
+      securityContext:
+        fsGroup: 10001
       containers:
         - name: worker
           image: omni-worker:local
           ports:
             - containerPort: 8090
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: OMNI_SERVER_URL
               value: http://omni:8080
+            - name: OMNI_WORKER_URL
+              value: "http://$(POD_IP):8090"
             - name: OMNI_WORKER_MAX_STREAMS
               value: "10000"
             - name: OMNI_WORKER_ID
@@ -72,8 +118,36 @@ spec:
             - name: OMNI_WORKER_TOKEN
               valueFrom:
                 secretKeyRef: {name: omni-keys, key: OMNI_WORKER_TOKEN}
+            - name: OMNI_WEIGHTS_DIR
+              value: "/app/weights"
+            - name: OMNI_ALLOW_PRIVATE_URLS
+              value: "0"
+            - name: OMNI_ALLOW_PLUGIN_EDIT
+              value: "0"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+          volumeMounts:
+            - {name: weights, mountPath: /app/weights}
+            - {name: plugins, mountPath: /app/plugins/algorithms}
           readinessProbe:
             httpGet: {path: /health, port: 8090}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: 8090}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+      volumes:
+        # Use a ReadWriteMany (RWX) PVC in production to share uploaded weights and plugins across replicas.
+        - name: weights
+          emptyDir: {}
+        - name: plugins
+          emptyDir: {}
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler

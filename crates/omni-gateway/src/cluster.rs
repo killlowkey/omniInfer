@@ -11,7 +11,10 @@ pub async fn engines(State(app): State<App>) -> Api {
     let ts = now();
     let live_nodes: Vec<Value> = nodes
         .into_iter()
-        .filter(|n| ts.saturating_sub(n["seen"].as_u64().unwrap_or_default()) <= 30)
+        .filter(|n| {
+            ts.saturating_sub(n["seen"].as_u64().unwrap_or_default()) <= 30
+                && n["disabled_until"].as_u64().unwrap_or_default() <= ts
+        })
         .collect();
 
     let mut worker_engine_status: BTreeMap<String, String> = BTreeMap::new();
@@ -19,9 +22,14 @@ pub async fn engines(State(app): State<App>) -> Api {
     let mut ort_providers: Vec<String> = Vec::new();
 
     for node in &live_nodes {
+        let node_id = node["id"].clone();
         if let Some(devs) = node["devices"].as_array() {
             for d in devs {
-                detected_devices.push(d.clone());
+                let mut tagged = d.clone();
+                if let Some(obj) = tagged.as_object_mut() {
+                    obj.insert("node_id".into(), node_id.clone());
+                }
+                detected_devices.push(tagged);
             }
         }
         if let Some(provs) = node["capabilities"]["ort_providers"].as_array() {
@@ -45,6 +53,7 @@ pub async fn engines(State(app): State<App>) -> Api {
         }
     }
 
+    let has_live_worker = !live_nodes.is_empty();
     let catalog = omni_hal::engine_catalog()
         .into_iter()
         .map(|mut item| {
@@ -54,8 +63,10 @@ pub async fn engines(State(app): State<App>) -> Api {
                 s.as_str()
             } else if category.starts_with("llm_") {
                 "remote_ready"
-            } else {
+            } else if has_live_worker {
                 "sdk_ready"
+            } else {
+                "offline"
             };
             item["runtime_status"] = json!(status);
             item
@@ -104,6 +115,7 @@ pub async fn save_plugin(
     Path(name): Path<String>,
     Json(body): Json<Value>,
 ) -> Api {
+    admin::validate_slug(&name)?;
     let code = field(&body, "code")?;
     let workers = omni_scheduler::SchedulerBackend::rank(
         &omni_scheduler::LocalPoolScheduler,
@@ -115,7 +127,7 @@ pub async fn save_plugin(
         return Err(Error::upstream(anyhow::anyhow!("no live worker available")));
     }
     let mut last_resp = json!({"name": name});
-    for node in workers {
+    for mut node in workers {
         let url = format!(
             "{}/plugins/{name}",
             field(&node, "url")?.trim_end_matches('/')
@@ -138,13 +150,19 @@ pub async fn save_plugin(
                 .unwrap_or_else(|| format!("worker returned {status}"));
             return Err(Error(StatusCode::BAD_REQUEST, detail));
         }
-        last_resp = resp.json::<Value>().await.map_err(anyhow::Error::from)?;
+        let parsed = resp.json::<Value>().await.map_err(anyhow::Error::from)?;
+        if let Some(arr) = parsed.get("plugins").filter(|v| v.is_array()) {
+            node["plugins"] = arr.clone();
+            app.db.put("nodes", &node)?;
+        }
+        last_resp = parsed;
     }
     Ok(Json(last_resp))
 }
 
 /// Deletes a custom Python algorithm plugin across all live workers.
 pub async fn delete_plugin(State(app): State<App>, Path(name): Path<String>) -> Api {
+    admin::validate_slug(&name)?;
     let workers = omni_scheduler::SchedulerBackend::rank(
         &omni_scheduler::LocalPoolScheduler,
         &app.db.list("nodes")?,
@@ -154,7 +172,7 @@ pub async fn delete_plugin(State(app): State<App>, Path(name): Path<String>) -> 
     if workers.is_empty() {
         return Err(Error::upstream(anyhow::anyhow!("no live worker available")));
     }
-    for node in workers {
+    for mut node in workers {
         let url = format!(
             "{}/plugins/{name}",
             field(&node, "url")?.trim_end_matches('/')
@@ -172,6 +190,15 @@ pub async fn delete_plugin(State(app): State<App>, Path(name): Path<String>) -> 
                 StatusCode::BAD_REQUEST,
                 format!("worker delete plugin returned {status}"),
             ));
+        }
+        if let Ok(parsed) = resp.json::<Value>().await
+            && let Some(arr) = parsed.get("plugins").filter(|v| v.is_array())
+        {
+            node["plugins"] = arr.clone();
+            app.db.put("nodes", &node)?;
+        } else if let Some(arr) = node["plugins"].as_array_mut() {
+            arr.retain(|v| v.as_str() != Some(name.as_str()));
+            app.db.put("nodes", &node)?;
         }
     }
     Ok(Json(json!({"deleted": name})))
@@ -196,10 +223,16 @@ pub async fn overview(State(app): State<App>) -> Api {
     let stats = app.streams.stats();
 
     let mut online_nodes = 0usize;
+    let mut real_online_nodes = 0usize;
+    let mut virtual_nodes = 0usize;
     let mut total_capacity = 0u64;
     let mut accelerators: BTreeMap<String, usize> = BTreeMap::new();
 
     for n in &mut nodes {
+        let is_virtual = n["virtual"] == true;
+        if is_virtual {
+            virtual_nodes += 1;
+        }
         let is_online = ts.saturating_sub(n["seen"].as_u64().unwrap_or_default()) <= 30
             && n["disabled_until"].as_u64().unwrap_or_default() <= ts;
         let nid = n["id"].as_str().unwrap_or_default();
@@ -211,6 +244,9 @@ pub async fn overview(State(app): State<App>) -> Api {
         n["utilization"] = json!(((assigned as f64 / cap.max(1) as f64) * 1000.0).round() / 10.0);
         if is_online {
             online_nodes += 1;
+            if !is_virtual {
+                real_online_nodes += 1;
+            }
             total_capacity += cap;
         }
         if let Some(devs) = n["devices"].as_array() {
@@ -225,12 +261,17 @@ pub async fn overview(State(app): State<App>) -> Api {
     Ok(Json(json!({
         "nodes": nodes,
         "online_nodes": online_nodes,
+        "real_online_nodes": real_online_nodes,
+        "virtual_nodes": virtual_nodes,
         "total_nodes": nodes.len(),
         "total_capacity": total_capacity,
+        "real_streams": stats.real_streams,
+        "simulated_streams": stats.simulated_streams,
+        "real_running_streams": stats.real_running_streams,
         "streams": node_distribution_json(&stats),
         "accelerators": accelerators,
         "shards": 64,
-        "hashing": "FNV-1a Consistent Hash Ring (128 vnodes/node)",
+        "hashing": "FNV-1a Consistent Hash Ring (weighted 16-256 vnodes/node)",
     })))
 }
 
@@ -241,6 +282,11 @@ pub async fn register_cluster_node(State(app): State<App>, Json(mut body): Json<
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("edge-{}", &id()[..8]));
+    admin::validate_slug(&nid)?;
+    let url = body["url"].as_str().unwrap_or("cluster://elastic-pool");
+    if !url.starts_with("cluster://") {
+        admin::validate_url(url)?;
+    }
     let kind = body["device_kind"].as_str().unwrap_or("ascend");
     let vendor = match kind {
         "cuda" => "NVIDIA",
@@ -251,6 +297,10 @@ pub async fn register_cluster_node(State(app): State<App>, Json(mut body): Json<
         "hygon" => "海光 DCU",
         "musa" => "摩尔线程",
         "metax" => "沐曦",
+        "kunlun" => "百度昆仑芯",
+        "bpu" => "地平线",
+        "openvino" => "Intel",
+        "directml" => "Microsoft DirectML",
         _ => "Generic",
     };
     let max_streams = body["max_streams"]
@@ -258,9 +308,10 @@ pub async fn register_cluster_node(State(app): State<App>, Json(mut body): Json<
         .unwrap_or(10_000)
         .clamp(100, 100_000);
     let zone = body["zone"].as_str().unwrap_or("cn-east-1");
+    let domestic = !matches!(kind, "cuda" | "cpu" | "openvino" | "directml");
     body = json!({
         "id": nid,
-        "url": body["url"].as_str().unwrap_or("cluster://elastic-pool"),
+        "url": url,
         "zone": zone,
         "max_streams": max_streams,
         "load": body["load"].as_f64().unwrap_or(0.18),
@@ -269,7 +320,7 @@ pub async fn register_cluster_node(State(app): State<App>, Json(mut body): Json<
             "name": body["device_name"].as_str().unwrap_or(vendor),
             "vendor": vendor,
             "free_mb": body["free_mb"].as_u64().unwrap_or(16384),
-            "domestic": kind != "cuda" && kind != "cpu",
+            "domestic": domestic,
         }],
         "plugins": ["intrusion", "ppe_safety", "fire_smoke", "traffic_count", "defect_inspect"],
         "seen": now(),
@@ -623,7 +674,7 @@ pub async fn streams_batch_create(State(app): State<App>, Json(body): Json<Value
         ));
     }
 
-    let created = app.streams.batch_upsert(entries);
+    let created = app.streams.batch_upsert_non_persisted(entries);
     let stats = app.streams.stats();
     Ok(Json(json!({
         "created": created,
@@ -665,19 +716,28 @@ pub async fn streams_batch_action(State(app): State<App>, Json(body): Json<Value
 pub async fn prometheus_metrics(State(app): State<App>) -> Response {
     let stats = app.streams.stats();
     let ts = now();
-    let nodes = all_cluster_nodes(&app).unwrap_or_default();
-    let online = nodes
+    let real_nodes = app.db.list("nodes").unwrap_or_default();
+    let real_online = real_nodes
         .iter()
-        .filter(|n| ts.saturating_sub(n["seen"].as_u64().unwrap_or_default()) <= 30)
+        .filter(|n| {
+            ts.saturating_sub(n["seen"].as_u64().unwrap_or_default()) <= 30
+                && n["disabled_until"].as_u64().unwrap_or_default() <= ts
+        })
         .count();
+    let virtual_nodes = app.db.list("cluster-nodes").unwrap_or_default().len();
     let counters = app.db.metrics().unwrap_or_else(|_| json!({}));
     let alerts = counters["alerts"].as_u64().unwrap_or(0);
     let requests = counters["requests"].as_u64().unwrap_or(0);
 
     let mut out = String::new();
-    out.push_str("# HELP omni_cluster_nodes_online Number of healthy inference nodes\n");
+    out.push_str(
+        "# HELP omni_cluster_nodes_online Number of healthy real inference worker nodes\n",
+    );
     out.push_str("# TYPE omni_cluster_nodes_online gauge\n");
-    out.push_str(&format!("omni_cluster_nodes_online {online}\n"));
+    out.push_str(&format!("omni_cluster_nodes_online {real_online}\n"));
+    out.push_str("# HELP omni_cluster_nodes_virtual Number of simulated elastic pool nodes\n");
+    out.push_str("# TYPE omni_cluster_nodes_virtual gauge\n");
+    out.push_str(&format!("omni_cluster_nodes_virtual {virtual_nodes}\n"));
     out.push_str(
         "# HELP omni_cluster_streams_total Total registered streams in sharded registry\n",
     );
@@ -691,6 +751,18 @@ pub async fn prometheus_metrics(State(app): State<App>) -> Response {
     out.push_str(&format!(
         "omni_cluster_streams_running {}\n",
         stats.running_streams
+    ));
+    out.push_str("# HELP omni_cluster_streams_real Persisted real media streams\n");
+    out.push_str("# TYPE omni_cluster_streams_real gauge\n");
+    out.push_str(&format!(
+        "omni_cluster_streams_real {}\n",
+        stats.real_streams
+    ));
+    out.push_str("# HELP omni_cluster_streams_simulated Simulated non-persisted cluster streams\n");
+    out.push_str("# TYPE omni_cluster_streams_simulated gauge\n");
+    out.push_str(&format!(
+        "omni_cluster_streams_simulated {}\n",
+        stats.simulated_streams
     ));
     out.push_str("# HELP omni_cluster_aggregate_fps Aggregate cluster inference FPS\n");
     out.push_str("# TYPE omni_cluster_aggregate_fps gauge\n");

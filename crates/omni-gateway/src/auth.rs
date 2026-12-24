@@ -2,6 +2,7 @@ use super::*;
 use axum::{extract::Request, http::HeaderMap, middleware::Next};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
+
 #[derive(Clone)]
 pub struct Principal {
     pub id: String,
@@ -26,30 +27,83 @@ impl Bucket {
 pub fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 fn token(h: &HeaderMap) -> Option<&str> {
     h.get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|v| {
+            let (scheme, rest) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+        })
         .or_else(|| h.get("x-api-key")?.to_str().ok())
         .filter(|s| !s.is_empty())
+}
+pub(crate) fn error_type(code: StatusCode) -> &'static str {
+    match code.as_u16() {
+        401 => "authentication_error",
+        403 => "permission_error",
+        429 => "rate_limit_error",
+        500..=599 => "server_error",
+        _ => "api_error",
+    }
 }
 pub trait AuthProvider {
     fn check(&self, key: &str, scope: &str) -> Result<Principal, StatusCode>;
 }
+impl App {
+    fn lookup_app_by_digest(&self, digest: &str) -> Result<Option<Value>, StatusCode> {
+        {
+            let guard = self
+                .app_cache
+                .read()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if let Some(map) = guard.as_ref() {
+                return Ok(map.get(digest).and_then(|a| {
+                    a["digest"]
+                        .as_str()
+                        .is_some_and(|d| ct_eq(d, digest))
+                        .then(|| a.clone())
+                }));
+            }
+        }
+        let rows = self
+            .db
+            .list("apps")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut map = HashMap::with_capacity(rows.len());
+        let mut found = None;
+        for a in rows {
+            if let Some(d) = a["digest"].as_str() {
+                if ct_eq(d, digest) {
+                    found = Some(a.clone());
+                }
+                map.insert(d.to_owned(), a);
+            }
+        }
+        if let Ok(mut guard) = self.app_cache.write() {
+            *guard = Some(map);
+        }
+        Ok(found)
+    }
+}
 impl AuthProvider for App {
     fn check(&self, key: &str, scope: &str) -> Result<Principal, StatusCode> {
         if scope == "internal" {
-            if key != self.worker {
+            if !ct_eq(key, &self.worker) {
                 return Err(StatusCode::UNAUTHORIZED);
             }
-        } else if key != self.admin {
+        } else if !ct_eq(key, &self.admin) {
             let digest = hash(key);
             let app = self
-                .db
-                .list("apps")
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .into_iter()
-                .find(|a| a["digest"] == digest)
+                .lookup_app_by_digest(&digest)?
                 .ok_or(StatusCode::UNAUTHORIZED)?;
             if scope == "admin"
                 || !app["scopes"]
@@ -86,6 +140,7 @@ impl AuthProvider for App {
     }
 }
 pub async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response {
+    let _ = app.db.count("requests");
     let path = req.uri().path();
     let scope = match path {
         "/internal/heartbeat" | "/internal/trigger" => "internal",
@@ -97,10 +152,20 @@ pub async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Resp
         s if s.starts_with("/open/v1/jobs") => "jobs",
         _ => "admin",
     };
-    match token(req.headers()).ok_or(StatusCode::UNAUTHORIZED).and_then(|key|app.check(key,scope)){
- Ok(principal)=>{req.extensions_mut().insert(principal);next.run(req).await}
- Err(code)=>(code,Json(json!({"type":"error","error":{"message":code.to_string(),"type":match code.as_u16(){401=>"authentication_error",403=>"permission_error",_=>"rate_limit_error"}}}))).into_response()
- }
+    match token(req.headers())
+        .ok_or(StatusCode::UNAUTHORIZED)
+        .and_then(|key| app.check(key, scope))
+    {
+        Ok(principal) => {
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(code) => (
+            code,
+            Json(json!({"type":"error","error":{"message":code.to_string(),"type":error_type(code)}})),
+        )
+            .into_response(),
+    }
 }
 #[test]
 fn scopes_and_rate() {
@@ -118,10 +183,20 @@ fn scopes_and_rate() {
         Err(StatusCode::FORBIDDEN)
     ));
     assert!(app.check("key", "chat").is_ok());
-    h.insert("authorization", "Bearer key".parse().unwrap());
+    h.insert("authorization", "bearer key".parse().unwrap());
     assert!(matches!(
         app.check(token(&h).unwrap(), "chat"),
         Err(StatusCode::TOO_MANY_REQUESTS)
     ));
     assert!(app.check("admin", "internal").is_err());
+    assert!(ct_eq("secret-token", "secret-token"));
+    assert!(!ct_eq("secret-token", "secret-token-2"));
+    assert_eq!(
+        error_type(StatusCode::INTERNAL_SERVER_ERROR),
+        "server_error"
+    );
+    assert_eq!(
+        error_type(StatusCode::TOO_MANY_REQUESTS),
+        "rate_limit_error"
+    );
 }

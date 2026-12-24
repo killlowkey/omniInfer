@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react'
 import {
   CheckCircle2,
-  Copy,
   Cpu,
   ImagePlus,
   Layers,
@@ -23,7 +22,7 @@ import {
   type InferResult,
   type SampleImage,
 } from './api'
-import { Badge, DetectionList, ENGINE_LABEL, useConsole } from './ui'
+import { Badge, CopyButton, DetectionList, ENGINE_LABEL, useConsole } from './ui'
 
 type UiMessage = {
   id: string
@@ -65,6 +64,9 @@ function VisionCascadeLab() {
   const [vlmText, setVlmText] = useState('')
   const [vlmMs, setVlmMs] = useState<number>()
   const fileRef = useRef<HTMLInputElement>(null)
+  const abortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => () => abortRef.current?.abort(), [])
 
   useEffect(() => {
     getSampleManifest().then((m) => {
@@ -100,20 +102,28 @@ function VisionCascadeLab() {
 
   const runCascade = useCallback(async () => {
     if (running) return
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     setRunning(true)
     setCvResult(undefined)
     setVlmText('')
     setVlmMs(undefined)
     try {
       const media = customImage ?? (activeSample ? await fetchSampleAsBase64(activeSample.url) : null)
+      if (ctrl.signal.aborted) return
       if (!media) {
         notice('请先选择样本或上传图片', 'error')
         return
       }
-      const cv = await request<InferResult>(`algorithms/${algoId}/test`, {
-        image: media.base64,
-        annotate: true,
-      })
+      const cv = await request<InferResult>(
+        `algorithms/${algoId}/test`,
+        {
+          image: media.base64,
+          annotate: true,
+        },
+        ctrl.signal,
+      )
+      if (ctrl.signal.aborted) return
       setCvResult(cv)
 
       if (enableVlm && vlmModel) {
@@ -146,25 +156,35 @@ function VisionCascadeLab() {
           ],
           temperature: 0.2,
           maxTokens: 512,
-          signal: new AbortController().signal,
+          signal: ctrl.signal,
           onDelta: (chunk) => {
             out += chunk
             setVlmText(out)
           },
         })
-        setVlmMs(Math.round(performance.now() - t0))
+        if (!ctrl.signal.aborted) setVlmMs(Math.round(performance.now() - t0))
       }
-      refresh()
-      notice(`检出 ${cv.detections.length} 个目标`, 'success')
+      if (!ctrl.signal.aborted) {
+        refresh()
+        notice(`检出 ${cv.detections.length} 个目标`, 'success')
+      }
     } catch (e) {
-      notice(e instanceof Error ? e.message : String(e), 'error')
+      if (ctrl.signal.aborted) {
+        notice('已停止推理', 'info')
+      } else {
+        notice(e instanceof Error ? e.message : String(e), 'error')
+      }
     } finally {
+      if (abortRef.current === ctrl) abortRef.current = null
       setRunning(false)
     }
   }, [activeSample, algoId, customImage, enableVlm, notice, refresh, running, vlmModel])
 
   useEffect(() => {
+    const hasOverlayOpen = () =>
+      Boolean(document.querySelector('dialog[open], .spotlight-backdrop, .drawer-backdrop'))
     const onPaste = (e: globalThis.ClipboardEvent) => {
+      if (hasOverlayOpen()) return
       const item = Array.from(e.clipboardData?.items ?? []).find((x) => x.type.startsWith('image/'))
       const file = item?.getAsFile()
       if (file) {
@@ -173,6 +193,7 @@ function VisionCascadeLab() {
       }
     }
     const onKey = (e: KeyboardEvent) => {
+      if (hasOverlayOpen()) return
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault()
         void runCascade()
@@ -239,14 +260,23 @@ function VisionCascadeLab() {
         <button type="button" className="btn-sm" onClick={() => fileRef.current?.click()}>
           <ImagePlus /> 上传
         </button>
-        <button
-          type="button"
-          className="primary btn-sm"
-          onClick={() => void runCascade()}
-          disabled={running}
-        >
-          <Play /> {running ? '推理中…' : '运行'}
-        </button>
+        {running ? (
+          <button
+            type="button"
+            className="danger btn-sm"
+            onClick={() => abortRef.current?.abort()}
+          >
+            <Square /> 停止
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="primary btn-sm"
+            onClick={() => void runCascade()}
+          >
+            <Play /> 运行
+          </button>
+        )}
       </section>
 
       {samples.length > 0 && (
@@ -615,17 +645,7 @@ function ChatLab() {
                     <div className="row" style={{ marginTop: 8, gap: 6 }}>
                       {m.ttftMs !== undefined && <Badge tone="neutral">TTFT {m.ttftMs}ms</Badge>}
                       {m.totalMs !== undefined && <Badge tone="neutral">{m.totalMs}ms</Badge>}
-                      <button
-                        type="button"
-                        className="icon-btn btn-sm"
-                        title="复制"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(m.text)
-                          notice('已复制', 'info')
-                        }}
-                      >
-                        <Copy />
-                      </button>
+                      <CopyButton text={m.text} />
                     </div>
                   )}
                 </div>

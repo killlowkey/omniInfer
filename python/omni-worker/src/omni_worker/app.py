@@ -4,9 +4,11 @@ import logging
 import os
 import re
 import secrets
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Annotated
 from urllib.parse import urlsplit
 
@@ -24,9 +26,15 @@ from .engines import (
     _parse_embedded_names,
     decode,
     encode,
+    env_truthy,
     weights_dir,
 )
-from .providers import adapter
+from .providers import (
+    LLM_ENGINES,
+    adapter,
+    close_shared_http_clients,
+    reset_local_detector,
+)
 from .schemas import (
     AlgorithmSpec,
     BatchInfer,
@@ -34,7 +42,6 @@ from .schemas import (
     Crop,
     Embed,
     Infer,
-    ModelSpec,
     PluginSource,
     Stream,
     StreamBatchStart,
@@ -58,8 +65,13 @@ ALLOWED_WEIGHT_EXTS = {
     ".bin",
     ".mm",
 }
+PICKLE_WEIGHT_EXTS = {".pt", ".pth"}
 MAX_WEIGHT_BYTES = 512 * 1024 * 1024
 SAFE_WEIGHT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+_WEIGHT_INFO_CACHE: OrderedDict[tuple[str, int, int], Data] = OrderedDict()
+_WEIGHT_INFO_LOCK = Lock()
+_WEIGHT_INFO_MAX_CACHE = 256
 
 
 def _sanitize_weight_name(raw: str) -> str:
@@ -75,8 +87,23 @@ def _sanitize_weight_name(raw: str) -> str:
     return cleaned
 
 
+def _evict_weight_info_cache(path: Path) -> None:
+    target = str(path.resolve())
+    with _WEIGHT_INFO_LOCK:
+        for key in [k for k in _WEIGHT_INFO_CACHE if k[0] == target]:
+            _WEIGHT_INFO_CACHE.pop(key, None)
+
+
 def _inspect_weight(path: Path) -> Data:
+    resolved = str(path.resolve())
     stat = path.stat()
+    cache_key = (resolved, stat.st_mtime_ns, stat.st_size)
+    with _WEIGHT_INFO_LOCK:
+        cached = _WEIGHT_INFO_CACHE.get(cache_key)
+        if cached is not None:
+            _WEIGHT_INFO_CACHE.move_to_end(cache_key)
+            return dict(cached)
+
     ext = path.suffix.lower().lstrip(".")
     info: Data = {
         "name": path.name,
@@ -100,6 +127,12 @@ def _inspect_weight(path: Path) -> Data:
             logging.getLogger(__name__).debug(
                 "weight metadata skipped (%s)", type(exc).__name__
             )
+
+    with _WEIGHT_INFO_LOCK:
+        _WEIGHT_INFO_CACHE[cache_key] = dict(info)
+        _WEIGHT_INFO_CACHE.move_to_end(cache_key)
+        while len(_WEIGHT_INFO_CACHE) > _WEIGHT_INFO_MAX_CACHE:
+            _WEIGHT_INFO_CACHE.popitem(last=False)
     return info
 
 
@@ -171,8 +204,9 @@ async def lifespan(app: FastAPI):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await streams.close_all()
-        for key in list(registry.cache):
-            registry.unload(key)
+        await close_shared_http_clients()
+        await asyncio.to_thread(reset_local_detector)
+        await asyncio.to_thread(registry.clear_cache)
 
 
 app = FastAPI(lifespan=lifespan)
@@ -188,11 +222,36 @@ async def protect(request: Request, call_next):
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
     try:
         return await call_next(request)
-    except Exception as exc:  # noqa: BLE001
+    except ValueError as exc:
+        logging.getLogger(__name__).warning(
+            "request %s invalid (%s)",
+            request.url.path,
+            type(exc).__name__,
+            exc_info=True,
+        )
+        return JSONResponse({"detail": str(exc) or "invalid request"}, status_code=400)
+    except (KeyError, FileNotFoundError) as exc:
+        logging.getLogger(__name__).warning(
+            "request %s not found (%s)",
+            request.url.path,
+            type(exc).__name__,
+            exc_info=True,
+        )
+        return JSONResponse({"detail": "resource not found"}, status_code=404)
+    except NotImplementedError as exc:
+        logging.getLogger(__name__).warning(
+            "request %s not implemented (%s)",
+            request.url.path,
+            type(exc).__name__,
+            exc_info=True,
+        )
+        return JSONResponse({"detail": str(exc) or "not implemented"}, status_code=501)
+    except Exception as exc:
         logging.getLogger(__name__).warning(
             "request %s failed (%s)",
             request.url.path,
             type(exc).__name__,
+            exc_info=True,
         )
         return JSONResponse({"detail": "worker failure"}, status_code=502)
 
@@ -233,8 +292,9 @@ async def chat(req: Chat):
             async with aclosing(provider.generate(req)) as stream:
                 async for item in stream:
                     yield (json.dumps(item, ensure_ascii=False) + "\n").encode()
-        except Exception as exc:  # noqa: BLE001
-            yield (json.dumps({"error": str(exc) or "upstream error"}) + "\n").encode()
+        except Exception:
+            logging.getLogger(__name__).exception("streaming /chat failed")
+            yield (json.dumps({"error": "upstream inference error"}) + "\n").encode()
 
     return StreamingResponse(lines(), media_type="application/x-ndjson")
 
@@ -251,8 +311,9 @@ async def infer(req: Infer):
 
 @app.post("/infer/batch")
 async def infer_batch(req: BatchInfer):
-    engine = await asyncio.to_thread(app.state.registry.get, req.algorithm)
-    results = await asyncio.to_thread(engine.infer_batch, req.inputs)
+    results = await asyncio.to_thread(
+        app.state.registry.infer_batch, req.algorithm, req.inputs
+    )
     return {"results": results, "batch_size": len(results)}
 
 
@@ -270,21 +331,22 @@ async def crop(req: Crop):
 
 
 @app.post("/load")
-async def load(model: Annotated[ModelSpec, Body(embed=True)]):
-    algo = AlgorithmSpec.model_validate(model.model_dump(exclude_none=True))
-    await asyncio.to_thread(app.state.registry.load, algo)
+async def load(model: Annotated[AlgorithmSpec, Body(embed=True)]):
+    if model.engine in LLM_ENGINES:
+        return {"ok": True, "loaded": model.id, "noop": True}
+    await asyncio.to_thread(app.state.registry.load, model)
     return {"ok": True, "loaded": model.id}
 
 
 @app.post("/unload")
-async def unload(model: Annotated[ModelSpec, Body(embed=True)]):
-    app.state.registry.unload(model.id)
+async def unload(model: Annotated[AlgorithmSpec, Body(embed=True)]):
+    await asyncio.to_thread(app.state.registry.unload, model.id)
     return {"ok": True, "unloaded": model.id}
 
 
 @app.post("/reload")
 async def reload():
-    return {"plugins": app.state.registry.reload()}
+    return {"plugins": await asyncio.to_thread(app.state.registry.reload)}
 
 
 @app.get("/plugins")
@@ -292,8 +354,21 @@ async def list_plugins():
     return {"plugins": await asyncio.to_thread(app.state.registry.list_plugins)}
 
 
+def _plugin_edit_disabled_response() -> JSONResponse | None:
+    if not env_truthy("OMNI_ALLOW_PLUGIN_EDIT", default=False):
+        return JSONResponse(
+            {
+                "detail": "plugin editing disabled (set OMNI_ALLOW_PLUGIN_EDIT=1 to enable)"
+            },
+            status_code=403,
+        )
+    return None
+
+
 @app.put("/plugins/{name}")
 async def save_plugin(name: str, body: PluginSource):
+    if denied := _plugin_edit_disabled_response():
+        return denied
     try:
         saved = await asyncio.to_thread(app.state.registry.save_plugin, name, body.code)
         return {"plugin": saved, "plugins": sorted(app.state.registry.plugins)}
@@ -303,6 +378,8 @@ async def save_plugin(name: str, body: PluginSource):
 
 @app.delete("/plugins/{name}")
 async def delete_plugin(name: str):
+    if denied := _plugin_edit_disabled_response():
+        return denied
     try:
         await asyncio.to_thread(app.state.registry.delete_plugin, name)
         return {"deleted": name, "plugins": sorted(app.state.registry.plugins)}
@@ -333,45 +410,73 @@ async def upload_weight(
         safe = _sanitize_weight_name(name)
     except ValueError as exc:
         return JSONResponse({"detail": str(exc)}, status_code=400)
-    folder = weights_dir()
+    ext = Path(safe).suffix.lower()
+    if ext in PICKLE_WEIGHT_EXTS and not env_truthy(
+        "OMNI_ALLOW_PICKLE_WEIGHTS", default=False
+    ):
+        return JSONResponse(
+            {
+                "detail": "pickle-based weight formats (.pt/.pth) are disabled by default (set OMNI_ALLOW_PICKLE_WEIGHTS=1 to enable)"
+            },
+            status_code=400,
+        )
+
+    folder = await asyncio.to_thread(weights_dir)
     dest = folder / safe
     tmp = folder / f".{safe}.{secrets.token_hex(6)}.part"
     written = 0
+    fh = await asyncio.to_thread(tmp.open, "wb")
     try:
-        with tmp.open("wb") as fh:
-            async for chunk in request.stream():
-                if not chunk:
-                    continue
-                written += len(chunk)
-                if written > MAX_WEIGHT_BYTES:
-                    fh.close()
-                    tmp.unlink(missing_ok=True)
-                    return JSONResponse(
-                        {"detail": "weight file exceeds 512 MB limit"}, status_code=413
-                    )
-                fh.write(chunk)
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            written += len(chunk)
+            if written > MAX_WEIGHT_BYTES:
+                await asyncio.to_thread(fh.close)
+                await asyncio.to_thread(tmp.unlink, missing_ok=True)
+                return JSONResponse(
+                    {"detail": "weight file exceeds 512 MB limit"}, status_code=413
+                )
+            await asyncio.to_thread(fh.write, chunk)
+        await asyncio.to_thread(fh.close)
         if written == 0:
-            tmp.unlink(missing_ok=True)
+            await asyncio.to_thread(tmp.unlink, missing_ok=True)
             return JSONResponse({"detail": "empty weight file"}, status_code=400)
-        tmp.replace(dest)
+        await asyncio.to_thread(tmp.replace, dest)
     except Exception:
-        tmp.unlink(missing_ok=True)
+        await asyncio.to_thread(fh.close)
+        await asyncio.to_thread(tmp.unlink, missing_ok=True)
         raise
 
-    with app.state.registry.lock:
-        for key in list(app.state.registry.cache):
-            app.state.registry.unload(key)
+    def _finalize() -> Data:
+        _evict_weight_info_cache(dest)
+        app.state.registry.clear_cache()
+        reset_local_detector()
+        return _inspect_weight(dest)
 
-    return JSONResponse(await asyncio.to_thread(_inspect_weight, dest))
+    return JSONResponse(await asyncio.to_thread(_finalize))
 
 
 @app.delete("/weights/{name}")
 async def delete_weight(name: str):
-    safe = _sanitize_weight_name(name)
-    target = weights_dir() / safe
-    if not target.is_file():
+    try:
+        safe = _sanitize_weight_name(name)
+    except ValueError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    def _remove() -> bool:
+        target = weights_dir() / safe
+        if not target.is_file():
+            return False
+        target.unlink()
+        _evict_weight_info_cache(target)
+        app.state.registry.clear_cache()
+        reset_local_detector()
+        return True
+
+    removed = await asyncio.to_thread(_remove)
+    if not removed:
         return JSONResponse({"detail": "weight not found"}, status_code=404)
-    target.unlink()
     return {"deleted": safe}
 
 

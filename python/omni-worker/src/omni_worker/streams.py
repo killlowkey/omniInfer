@@ -15,27 +15,68 @@ from .engines import (
     IoUTracker,
     Registry,
     annotate_frame,
-    decode,
     encode,
     filter_detections,
+    validate_external_url,
 )
 from .schemas import Stream
 
+STATIC_IMAGE_EXTS: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+)
+LIVE_STREAM_SCHEMES: tuple[str, ...] = ("rtsp", "rtsps", "http", "https")
+
+
+def _sample_dirs() -> list[Path]:
+    candidates: list[Path] = []
+    env_dir = os.getenv("OMNI_SAMPLES_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.append(Path.cwd() / "web/public/samples")
+    resolved_file = Path(__file__).resolve()
+    if len(resolved_file.parents) > 4:
+        candidates.append(resolved_file.parents[4] / "web/public/samples")
+    if len(resolved_file.parents) > 3:
+        candidates.append(resolved_file.parents[3] / "web/public/samples")
+    return candidates
+
 
 def _resolve_sample_media(url: str) -> str:
-    if not url.startswith("sample://"):
-        return url
-    name = Path(url.removeprefix("sample://")).name
-    candidates = [
-        Path(os.getenv("OMNI_SAMPLES_DIR", "")),
-        Path.cwd() / "web/public/samples",
-        Path(__file__).resolve().parents[4] / "web/public/samples",
-        Path(__file__).resolve().parents[3] / "web/public/samples",
-    ]
-    for folder in candidates:
-        if folder and (folder / name).is_file():
-            return str(folder / name)
-    return url
+    raw_name = url.removeprefix("sample://").strip()
+    if (
+        not raw_name
+        or "/" in raw_name
+        or "\\" in raw_name
+        or ".." in raw_name
+        or "\x00" in raw_name
+    ):
+        raise ValueError("invalid sample media name")
+    for folder in _sample_dirs():
+        if not folder.is_dir():
+            continue
+        base = folder.resolve()
+        target = (base / raw_name).resolve()
+        if target.is_relative_to(base) and target.is_file():
+            return str(target)
+    raise ValueError(f"sample media not found: {raw_name}")
+
+
+def validate_stream_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("stream URL is required")
+    if cleaned == "synthetic":
+        return "synthetic"
+    if cleaned.startswith("sample://"):
+        return _resolve_sample_media(cleaned)
+    lower = cleaned.lower()
+    if lower.startswith(("rtsp://", "rtsps://", "http://", "https://")):
+        return validate_external_url(
+            cleaned,
+            allowed_schemes=LIVE_STREAM_SCHEMES,
+            reject_query_fragment=False,
+        )
+    raise ValueError("unsupported stream URL scheme")
 
 
 class Sampler:
@@ -44,11 +85,33 @@ class Sampler:
         self.count = 0
         self.cap: cv2.VideoCapture | None = None
         self.prev: np.ndarray | None = None
+        self._static_frame: np.ndarray | None = None
         self.lock = Lock()
         self.closed = False
-        self.resolved_url = _resolve_sample_media(s.url)
+        self.resolved_url = validate_stream_url(s.url)
+        self._is_live = self.resolved_url.lower().startswith(
+            ("rtsp://", "rtsps://", "http://", "https://")
+        )
+        self._is_static_image = (
+            self.resolved_url != "synthetic"
+            and not self._is_live
+            and Path(self.resolved_url).suffix.lower() in STATIC_IMAGE_EXTS
+        )
 
-    def read(self) -> str | None:
+    @staticmethod
+    def _resize_if_needed(frame: np.ndarray) -> np.ndarray:
+        h, w = frame.shape[:2]
+        max_side = max(h, w)
+        if max_side > 1280:
+            scale = 1280.0 / max_side
+            return cv2.resize(
+                frame,
+                (max(1, round(w * scale)), max(1, round(h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        return frame
+
+    def read_frame(self) -> tuple[np.ndarray, str] | None:
         with self.lock:
             if self.closed:
                 return None
@@ -72,12 +135,16 @@ class Sampler:
                     1,
                     cv2.LINE_AA,
                 )
+            elif self._is_static_image:
+                if self._static_frame is None:
+                    loaded = cv2.imread(url, cv2.IMREAD_COLOR)
+                    if loaded is None:
+                        raise OSError("no frame")
+                    self._static_frame = self._resize_if_needed(loaded)
+                frame = self._static_frame.copy()
             else:
                 if self.cap is None:
-                    is_live = url.lower().startswith(
-                        ("rtsp://", "rtmp://", "rtsps://", "http://", "https://")
-                    )
-                    if is_live:
+                    if self._is_live:
                         self.cap = cv2.VideoCapture(
                             url,
                             cv2.CAP_FFMPEG,
@@ -91,10 +158,7 @@ class Sampler:
                         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                     else:
                         self.cap = cv2.VideoCapture(url)
-                is_live = url.lower().startswith(
-                    ("rtsp://", "rtmp://", "rtsps://", "http://", "https://")
-                )
-                if not is_live:
+                if not self._is_live:
                     total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
                     fps_src = float(self.cap.get(cv2.CAP_PROP_FPS) or 15.0)
                     if total_frames > 1:
@@ -113,15 +177,7 @@ class Sampler:
                     self.cap = None
                     self.count = 0
                     raise OSError("no frame")
-                h, w = frame.shape[:2]
-                max_side = max(h, w)
-                if max_side > 1280:
-                    scale = 1280.0 / max_side
-                    frame = cv2.resize(
-                        frame,
-                        (max(1, round(w * scale)), max(1, round(h * scale))),
-                        interpolation=cv2.INTER_AREA,
-                    )
+                frame = self._resize_if_needed(frame)
             self.count += 1
             if self.stream.diff:
                 gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 48))
@@ -131,13 +187,19 @@ class Sampler:
                     and cv2.absdiff(gray, previous).mean() / 255 < self.stream.diff
                 ):
                     return None
-            return encode(frame)
+            return frame, encode(frame)
+
+    def read(self) -> str | None:
+        item = self.read_frame()
+        return None if item is None else item[1]
 
     def close(self) -> None:
         with self.lock:
             self.closed = True
+            self._static_frame = None
             if self.cap is not None:
                 self.cap.release()
+                self.cap = None
 
 
 def _is_multiplexed_stream(s: Stream) -> bool:
@@ -176,6 +238,7 @@ class Streams:
                 "id": s.id,
                 "running": True,
                 "mode": "multiplexed",
+                "simulated": True,
                 "image": None,
                 "detections": [],
                 "score": 0.0,
@@ -207,6 +270,8 @@ class Streams:
             await asyncio.gather(task, return_exceptions=True)
 
     async def start(self, s: Stream) -> None:
+        if not _is_multiplexed_stream(s):
+            validate_stream_url(s.url)
         async with self.lock:
             await self._stop(s.id)
             if _is_multiplexed_stream(s):
@@ -229,6 +294,9 @@ class Streams:
             self.tasks[s.id] = asyncio.create_task(self.sample(s))
 
     async def start_batch(self, items: list[Stream]) -> Data:
+        for s in items:
+            if not _is_multiplexed_stream(s):
+                validate_stream_url(s.url)
         async with self.lock:
             now_mono = time.monotonic()
             started_mux = 0
@@ -330,13 +398,14 @@ class Streams:
             while True:
                 start = asyncio.get_running_loop().time()
                 try:
-                    image = await asyncio.to_thread(sampler.read)
-                    if image is not None:
+                    captured = await asyncio.to_thread(sampler.read_frame)
+                    if captured is not None:
+                        frame, image = captured
                         frames_sampled += 1
                         self.realtime_frames += 1
-                        engine = await asyncio.to_thread(self.registry.get, s.algorithm)
                         result = await asyncio.to_thread(
-                            engine.infer,
+                            self.registry.infer,
+                            s.algorithm,
                             {
                                 "image": image,
                                 "roi": s.roi or s.algorithm.roi,
@@ -344,7 +413,6 @@ class Streams:
                             },
                         )
                         raw_dets = list(result.get("detections", []))
-                        frame = await asyncio.to_thread(decode, image)
                         h, w = frame.shape[:2]
                         filtered = filter_detections(
                             raw_dets,
@@ -353,7 +421,11 @@ class Streams:
                             classes=s.classes or s.algorithm.classes,
                             roi=s.roi or s.algorithm.roi,
                         )
-                        tracked = tracker.update(filtered)
+                        tracked = (
+                            tracker.update(filtered)
+                            if s.algorithm.tracker is not False
+                            else filtered
+                        )
                         score = max((float(d["score"]) for d in tracked), default=0.0)
                         display_image = image
                         if s.annotate:
@@ -387,9 +459,6 @@ class Streams:
                             "error": None,
                         }
                         if score >= s.threshold and start >= next_event:
-                            next_event = start + s.cooldown
-                            triggers += 1
-                            self.snapshots[s.id]["triggers"] = triggers
                             await self.send(
                                 "/internal/trigger",
                                 {
@@ -403,6 +472,10 @@ class Streams:
                                     },
                                 },
                             )
+                            next_event = start + s.cooldown
+                            triggers += 1
+                            if s.id in self.snapshots:
+                                self.snapshots[s.id]["triggers"] = triggers
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -417,4 +490,4 @@ class Streams:
                     max(0, start + 1 / s.fps - asyncio.get_running_loop().time())
                 )
         finally:
-            sampler.close()
+            await asyncio.shield(asyncio.to_thread(sampler.close))

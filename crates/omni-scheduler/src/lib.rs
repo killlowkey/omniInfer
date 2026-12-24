@@ -1,7 +1,8 @@
 use omni_hal::Device;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 pub trait SchedulerBackend {
@@ -40,19 +41,32 @@ impl SchedulerBackend for LocalPoolScheduler {
             {
                 continue;
             }
-            let Ok(devices) = serde_json::from_value::<Vec<Device>>(node["devices"].clone()) else {
-                continue;
+            let devices =
+                serde_json::from_value::<Vec<Device>>(node["devices"].clone()).unwrap_or_default();
+            let matched_mem = if devices.is_empty() {
+                (device == "auto" && min_mb == 0).then_some(0u64)
+            } else {
+                devices
+                    .iter()
+                    .filter(|d| (device == "auto" || device == d.kind) && d.free_mb >= min_mb)
+                    .map(|d| d.free_mb)
+                    .max()
             };
-            if let Some(mem) = devices
-                .iter()
-                .filter(|d| (device == "auto" || device == d.kind) && d.free_mb >= min_mb)
-                .map(|d| d.free_mb)
-                .max()
-            {
+            if let Some(mem) = matched_mem {
+                let engine_bias = spec["engine"]
+                    .as_str()
+                    .and_then(|eng| node["capabilities"]["engines"][eng].as_str())
+                    .map_or(0.0, |status| match status {
+                        "native" => -2.0,
+                        "onnx_compat" => -1.0,
+                        "unavailable" => 10.0,
+                        _ => 0.0,
+                    });
                 let load = node["load"].as_f64().unwrap_or(0.);
                 let active = node["active_streams"].as_f64().unwrap_or(0.);
                 let max_streams = node["max_streams"].as_f64().unwrap_or(10_000.).max(1.);
-                let score = load + (active / max_streams) * 0.6 - mem as f64 / 1_000_000.;
+                let score =
+                    engine_bias + load + (active / max_streams) * 0.6 - mem as f64 / 1_000_000.;
                 ranked.push((score, node.clone()));
             }
         }
@@ -86,8 +100,12 @@ pub struct ConsistentHashRing {
 impl ConsistentHashRing {
     pub fn build(weighted_nodes: &[(String, u32)]) -> Self {
         let mut ring = BTreeMap::new();
+        let mut seen = HashSet::with_capacity(weighted_nodes.len());
         let mut nodes = Vec::with_capacity(weighted_nodes.len());
         for (node_id, weight) in weighted_nodes {
+            if !seen.insert(node_id.as_str()) {
+                continue;
+            }
             let vnodes = (*weight).clamp(8, 256);
             nodes.push(node_id.clone());
             for v in 0..vnodes {
@@ -204,12 +222,33 @@ pub struct StreamPage {
 pub struct ClusterStreamStats {
     pub total_streams: usize,
     pub running_streams: usize,
+    pub real_streams: usize,
+    pub simulated_streams: usize,
+    pub real_running_streams: usize,
     pub realtime_streams: usize,
     pub multiplexed_streams: usize,
     pub aggregate_fps: f64,
     pub by_node: BTreeMap<String, usize>,
     pub by_region: BTreeMap<String, usize>,
     pub by_engine: BTreeMap<String, usize>,
+}
+
+struct ByIdMax(StreamEntry);
+impl PartialEq for ByIdMax {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id == other.0.id
+    }
+}
+impl Eq for ByIdMax {}
+impl PartialOrd for ByIdMax {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ByIdMax {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.id.cmp(&other.0.id)
+    }
 }
 
 impl ShardedStreamRegistry {
@@ -256,6 +295,32 @@ impl ShardedStreamRegistry {
         count
     }
 
+    pub fn batch_upsert_non_persisted(&self, entries: Vec<StreamEntry>) -> usize {
+        let mut grouped: Vec<Vec<StreamEntry>> = (0..SHARDS).map(|_| Vec::new()).collect();
+        for e in entries {
+            let idx = Self::shard_index(&e.id);
+            grouped[idx].push(e);
+        }
+        let mut inserted = 0usize;
+        for (idx, bucket) in grouped.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            if let Ok(mut map) = self.shards[idx].write() {
+                map.reserve(bucket.len());
+                for mut e in bucket {
+                    if map.get(&e.id).is_some_and(|existing| existing.persisted) {
+                        continue;
+                    }
+                    e.persisted = false;
+                    map.insert(e.id.clone(), e);
+                    inserted += 1;
+                }
+            }
+        }
+        inserted
+    }
+
     pub fn get(&self, id: &str) -> Option<StreamEntry> {
         let idx = Self::shard_index(id);
         self.shards[idx]
@@ -290,12 +355,17 @@ impl ShardedStreamRegistry {
         let mut affected = 0usize;
         if let Some(list) = ids {
             for id in list {
-                let assigned = if running {
-                    ring.assign(id).map(str::to_owned)
-                } else {
-                    None
-                };
-                if self.set_running(id, running, assigned) {
+                let idx = Self::shard_index(id);
+                if let Ok(mut map) = self.shards[idx].write()
+                    && let Some(entry) = map.get_mut(id)
+                    && !entry.persisted
+                {
+                    entry.running = running;
+                    entry.node_id = if running {
+                        ring.assign(id).map(str::to_owned)
+                    } else {
+                        None
+                    };
                     affected += 1;
                 }
             }
@@ -303,6 +373,9 @@ impl ShardedStreamRegistry {
             for shard in self.shards.iter() {
                 if let Ok(mut map) = shard.write() {
                     for (id, entry) in map.iter_mut() {
+                        if entry.persisted {
+                            continue;
+                        }
                         entry.running = running;
                         entry.node_id = if running {
                             ring.assign(id).map(str::to_owned)
@@ -329,7 +402,7 @@ impl ShardedStreamRegistry {
         removed
     }
 
-    /// Reassign running streams across active cluster nodes with minimal churn via consistent hashing.
+    /// Reassign running non-persisted cluster streams across active cluster nodes with minimal churn.
     pub fn rebalance(&self, ring: &ConsistentHashRing) -> (usize, usize) {
         if ring.is_empty() {
             return (0, 0);
@@ -339,7 +412,7 @@ impl ShardedStreamRegistry {
         for shard in self.shards.iter() {
             if let Ok(mut map) = shard.write() {
                 for (id, entry) in map.iter_mut() {
-                    if !entry.running {
+                    if !entry.running || entry.persisted {
                         continue;
                     }
                     total_running += 1;
@@ -357,6 +430,9 @@ impl ShardedStreamRegistry {
     pub fn stats(&self) -> ClusterStreamStats {
         let mut total_streams = 0usize;
         let mut running_streams = 0usize;
+        let mut real_streams = 0usize;
+        let mut simulated_streams = 0usize;
+        let mut real_running_streams = 0usize;
         let mut realtime_streams = 0usize;
         let mut multiplexed_streams = 0usize;
         let mut aggregate_fps = 0.0f64;
@@ -368,6 +444,11 @@ impl ShardedStreamRegistry {
             if let Ok(map) = shard.read() {
                 for e in map.values() {
                     total_streams += 1;
+                    if e.persisted {
+                        real_streams += 1;
+                    } else {
+                        simulated_streams += 1;
+                    }
                     if e.mode == "multiplexed" {
                         multiplexed_streams += 1;
                     } else {
@@ -377,6 +458,9 @@ impl ShardedStreamRegistry {
                     *by_engine.entry(e.engine.clone()).or_default() += 1;
                     if e.running {
                         running_streams += 1;
+                        if e.persisted {
+                            real_running_streams += 1;
+                        }
                         aggregate_fps += f64::from(e.fps);
                         let node = e.node_id.clone().unwrap_or_else(|| "unassigned".to_owned());
                         *by_node.entry(node).or_default() += 1;
@@ -387,6 +471,9 @@ impl ShardedStreamRegistry {
         ClusterStreamStats {
             total_streams,
             running_streams,
+            real_streams,
+            simulated_streams,
+            real_running_streams,
             realtime_streams,
             multiplexed_streams,
             aggregate_fps: (aggregate_fps * 10.0).round() / 10.0,
@@ -397,7 +484,7 @@ impl ShardedStreamRegistry {
     }
 
     pub fn page(&self, filter: &StreamFilter, page: usize, page_size: usize) -> StreamPage {
-        let page = page.max(1);
+        let page = page.clamp(1, 100_000);
         let page_size = page_size.clamp(1, 200);
         let q = filter
             .query
@@ -405,15 +492,15 @@ impl ShardedStreamRegistry {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
-        let mut matched: Vec<StreamEntry> = Vec::new();
         let mut total = 0usize;
         let mut running_total = 0usize;
-        let skip = (page - 1) * page_size;
-        let take_end = skip + page_size;
+        let skip = page.saturating_sub(1).saturating_mul(page_size);
+        let take_end = skip.saturating_add(page_size);
 
-        // First collect persisted (user-created real media) streams so they always appear on page 1
+        // First collect persisted (user-created real media) streams so they always appear first,
+        // and keep the top `take_end` non-persisted cluster streams deterministically sorted by id.
         let mut persisted_items: Vec<StreamEntry> = Vec::new();
-        let mut cluster_items: Vec<StreamEntry> = Vec::new();
+        let mut cluster_heap: BinaryHeap<ByIdMax> = BinaryHeap::new();
 
         for shard in self.shards.iter() {
             if let Ok(map) = shard.read() {
@@ -455,18 +542,25 @@ impl ShardedStreamRegistry {
                     }
                     if e.persisted {
                         persisted_items.push(e.clone());
-                    } else if cluster_items.len() < take_end {
-                        cluster_items.push(e.clone());
+                    } else if cluster_heap.len() < take_end {
+                        cluster_heap.push(ByIdMax(e.clone()));
+                    } else if let Some(top) = cluster_heap.peek()
+                        && e.id < top.0.id
+                    {
+                        cluster_heap.pop();
+                        cluster_heap.push(ByIdMax(e.clone()));
                     }
                 }
             }
         }
 
         persisted_items.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
-        matched.extend(persisted_items);
-        matched.extend(cluster_items);
-        let items = matched
+        let mut cluster_items: Vec<StreamEntry> = cluster_heap.into_iter().map(|w| w.0).collect();
+        cluster_items.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let items = persisted_items
             .into_iter()
+            .chain(cluster_items)
             .skip(skip)
             .take(page_size)
             .collect::<Vec<_>>();
@@ -521,6 +615,9 @@ pub fn node_distribution_json(stats: &ClusterStreamStats) -> Value {
     json!({
         "total_streams": stats.total_streams,
         "running_streams": stats.running_streams,
+        "real_streams": stats.real_streams,
+        "simulated_streams": stats.simulated_streams,
+        "real_running_streams": stats.real_running_streams,
         "realtime_streams": stats.realtime_streams,
         "multiplexed_streams": stats.multiplexed_streams,
         "aggregate_fps": stats.aggregate_fps,
@@ -627,5 +724,112 @@ mod tests {
             migrated > 4_000 && migrated < 9_000,
             "consistent hash churn should be ~1/16, got {migrated}"
         );
+    }
+
+    #[test]
+    fn page_overflow_batch_isolation_and_ring_dedup() {
+        let ring =
+            ConsistentHashRing::build(&[("n1".into(), 32), ("n1".into(), 32), ("n2".into(), 32)]);
+        assert_eq!(ring.node_count(), 2);
+
+        let reg = ShardedStreamRegistry::new();
+        reg.upsert(StreamEntry {
+            id: "real-cam".into(),
+            name: "Real".into(),
+            url: "rtsp://cam".into(),
+            algorithm_id: "yolo".into(),
+            pipeline_id: "security".into(),
+            engine: "onnx".into(),
+            region: "r1".into(),
+            mode: "realtime".into(),
+            fps: 2.0,
+            threshold: 0.5,
+            cooldown: 10.0,
+            running: true,
+            node_id: Some("real-worker".into()),
+            created: 100,
+            persisted: true,
+        });
+        // Non-persisted batch upsert must NOT overwrite persisted stream
+        let added = reg.batch_upsert_non_persisted(vec![
+            StreamEntry {
+                id: "real-cam".into(),
+                name: "Overwrite".into(),
+                url: "gb28181://fake".into(),
+                algorithm_id: "yolo".into(),
+                pipeline_id: "security".into(),
+                engine: "onnx".into(),
+                region: "r1".into(),
+                mode: "multiplexed".into(),
+                fps: 1.0,
+                threshold: 0.5,
+                cooldown: 10.0,
+                running: false,
+                node_id: None,
+                created: 200,
+                persisted: false,
+            },
+            StreamEntry {
+                id: "sim-1".into(),
+                name: "Sim 1".into(),
+                url: "gb28181://1".into(),
+                algorithm_id: "yolo".into(),
+                pipeline_id: "security".into(),
+                engine: "onnx".into(),
+                region: "r1".into(),
+                mode: "multiplexed".into(),
+                fps: 1.0,
+                threshold: 0.5,
+                cooldown: 10.0,
+                running: true,
+                node_id: Some("n1".into()),
+                created: 200,
+                persisted: false,
+            },
+        ]);
+        assert_eq!(added, 1);
+        assert_eq!(reg.get("real-cam").unwrap().name, "Real");
+
+        // Batch stop with None must ONLY stop non-persisted virtual streams
+        let affected = reg.batch_set_running(None, false, &ring);
+        assert_eq!(affected, 1);
+        assert!(reg.get("real-cam").unwrap().running);
+        assert!(!reg.get("sim-1").unwrap().running);
+
+        // Rebalance must NEVER reassign persisted real stream to virtual nodes
+        let (running, migrated) = reg.rebalance(&ring);
+        assert_eq!(running, 0);
+        assert_eq!(migrated, 0);
+        assert_eq!(
+            reg.get("real-cam").unwrap().node_id.as_deref(),
+            Some("real-worker")
+        );
+
+        // Page overflow must never panic
+        let huge = reg.page(&StreamFilter::default(), usize::MAX, usize::MAX);
+        assert_eq!(huge.page, 100_000);
+        assert_eq!(huge.page_size, 200);
+        assert!(huge.items.is_empty());
+
+        // Empty devices live worker should not be dropped for auto device + 0 min_free_mb
+        let empty_dev_node = json!({
+            "id": "w-empty",
+            "seen": 10,
+            "devices": [],
+            "capabilities": {"engines": {"onnx": "native"}}
+        });
+        let compat_node = json!({
+            "id": "w-compat",
+            "seen": 10,
+            "devices": [{"kind": "cpu", "name": "cpu", "free_mb": 0}],
+            "capabilities": {"engines": {"onnx": "onnx_compat"}}
+        });
+        let ranked = LocalPoolScheduler.rank(
+            &[compat_node, empty_dev_node],
+            &json!({"engine": "onnx"}),
+            10,
+        );
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0]["id"], "w-empty");
     }
 }

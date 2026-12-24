@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   AlertCircle,
@@ -23,7 +23,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react'
-import { eventStream, isLocalHost, load, setToken, token, type Data, type Log } from './api'
+import { ApiError, eventStream, isLocalHost, load, setToken, token, type Data, type Log } from './api'
 import {
   Console,
   Form,
@@ -92,11 +92,53 @@ function applyTheme(pref: ThemePref) {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
 }
 
+class ErrorBoundary extends Component<
+  { resetKey: string; children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null })
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <section className="surface stack-sm" role="alert">
+          <div className="row" style={{ gap: 8 }}>
+            <AlertCircle style={{ color: 'var(--danger)' }} />
+            <h2>页面渲染异常</h2>
+          </div>
+          <small className="mono">{this.state.error.message}</small>
+          <div className="row">
+            <button
+              type="button"
+              className="primary btn-sm"
+              onClick={() => this.setState({ error: null })}
+            >
+              重试
+            </button>
+          </div>
+        </section>
+      )
+    }
+    return this.props.children
+  }
+}
+
 function App() {
   const [route, setRoute] = useState(location.hash.slice(1))
   const page: PageId = PAGE_IDS.find((id) => id === route.split('/')[0]) ?? 'overview'
   const [data, setData] = useState<Data>()
   const [error, setError] = useState('')
+  const [authError, setAuthError] = useState(false)
   const [toast, setToast] = useState<Toast | null>(null)
   const [version, setVersion] = useState(0)
   const [pending, setPending] = useState(false)
@@ -166,32 +208,50 @@ function App() {
   useEffect(() => {
     if (!token) return
     const ctrl = new AbortController()
+    let interval: number | undefined
+    const stopPolling = () => {
+      if (interval !== undefined) {
+        clearInterval(interval)
+        interval = undefined
+      }
+    }
     const sync = async () => {
       try {
         const result = await load(ctrl.signal)
         if (!ctrl.signal.aborted) {
           setData(result)
           setError('')
+          setAuthError(false)
         }
       } catch (e) {
-        if (!ctrl.signal.aborted) setError(e instanceof Error ? e.message : String(e))
+        if (!ctrl.signal.aborted) {
+          const isAuth =
+            (e instanceof ApiError && e.status === 401) ||
+            (e instanceof Error && e.message.includes('认证失败'))
+          if (isAuth) {
+            setAuthError(true)
+            stopPolling()
+          }
+          setError(e instanceof Error ? e.message : String(e))
+        }
       } finally {
         if (!ctrl.signal.aborted) setPending(false)
       }
     }
     setPending(true)
+    setAuthError(false)
     void sync()
-    const interval = setInterval(() => {
+    interval = window.setInterval(() => {
       if (!document.hidden) void sync()
     }, 12000)
     return () => {
       ctrl.abort()
-      clearInterval(interval)
+      stopPolling()
     }
   }, [version])
 
   useEffect(() => {
-    if (!active) return
+    if (!active || authError) return
     const ctrl = new AbortController()
     let retry: number | undefined
     function receive(e: Log) {
@@ -284,12 +344,16 @@ function App() {
     if (id === 'models') return String(data.models.length)
     if (id === 'algorithms') return String(data.algorithms.length)
     if (id === 'knowledge') return String(data['knowledge-bases'].length)
-    if (id === 'nodes') return `${data.nodes.filter(isWorkerOnline).length}/${data.nodes.length}`
+    if (id === 'nodes') {
+      const real = data.nodes.filter((n) => !n.virtual)
+      return `${real.filter(isWorkerOnline).length}/${real.length}`
+    }
     return undefined
   }
 
   const meta = PAGE_META[page]
-  const onlineWorkers = data ? data.nodes.filter(isWorkerOnline).length : 0
+  const realNodes = data ? data.nodes.filter((n) => !n.virtual) : []
+  const onlineWorkers = realNodes.filter(isWorkerOnline).length
 
   return (
     <>
@@ -476,32 +540,34 @@ function App() {
 
             {data ? (
               <Console.Provider value={{ data, refresh, notice, live, navigate, theme, setTheme }}>
-                <Suspense
-                  fallback={
-                    <div className="surface row" style={{ justifyContent: 'center', padding: 48 }}>
-                      <LoaderCircle className="animate-spin" />
-                      <span>加载中…</span>
-                    </div>
-                  }
-                >
-                  {page === 'overview' ? (
-                    <Overview />
-                  ) : page === 'playground' ? (
-                    <Playground key={route} />
-                  ) : page === 'pipelines' ? (
-                    <Flows key={route} />
-                  ) : page === 'streams' ? (
-                    <Streams />
-                  ) : page === 'models' || page === 'algorithms' ? (
-                    <Catalog key={page} kind={page} />
-                  ) : page === 'knowledge' ? (
-                    <Knowledge />
-                  ) : page === 'platform' ? (
-                    <Platform />
-                  ) : (
-                    <Nodes />
-                  )}
-                </Suspense>
+                <ErrorBoundary resetKey={route}>
+                  <Suspense
+                    fallback={
+                      <div className="surface row" style={{ justifyContent: 'center', padding: 48 }}>
+                        <LoaderCircle className="animate-spin" />
+                        <span>加载中…</span>
+                      </div>
+                    }
+                  >
+                    {page === 'overview' ? (
+                      <Overview />
+                    ) : page === 'playground' ? (
+                      <Playground key={route} />
+                    ) : page === 'pipelines' ? (
+                      <Flows key={route} />
+                    ) : page === 'streams' ? (
+                      <Streams />
+                    ) : page === 'models' || page === 'algorithms' ? (
+                      <Catalog key={page} kind={page} />
+                    ) : page === 'knowledge' ? (
+                      <Knowledge />
+                    ) : page === 'platform' ? (
+                      <Platform />
+                    ) : (
+                      <Nodes />
+                    )}
+                  </Suspense>
+                </ErrorBoundary>
               </Console.Provider>
             ) : (
               !error && (
@@ -526,6 +592,7 @@ function App() {
               setToken(key)
               setData(undefined)
               setError('')
+              setAuthError(false)
               refresh()
               setAuthModal(false)
               notice('已更新管理密钥', 'success')

@@ -24,6 +24,7 @@ import {
   uploadWeight,
   type Algorithm,
   type Detection,
+  type EngineDescriptor,
   type Model,
   type WeightFile,
 } from './api'
@@ -48,10 +49,11 @@ import {
   Upload,
   useConsole,
 } from './ui'
-import { EngineMatrix, PluginStudio } from './EnginesAndPlugins'
+import { defaultModelForEngine, EngineMatrix, PluginStudio } from './EnginesAndPlugins'
 
 type Kind = 'models' | 'algorithms'
 type Item = Model | Algorithm
+type Prefill = Partial<Model> & Partial<Algorithm>
 
 const cvEngines = [
   'onnx',
@@ -224,13 +226,25 @@ function WeightsModal({ close }: { close: () => void }) {
   )
 }
 
-function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => void }) {
+function Editor({
+  kind,
+  item,
+  prefill,
+  close,
+}: {
+  kind: Kind
+  item?: Item
+  prefill?: Prefill
+  close: () => void
+}) {
   const { data, notice, refresh } = useConsole()
   const isModel = kind === 'models'
-  const m = item as Model | undefined
-  const a = item as Algorithm | undefined
-  const [engine, setEngine] = useState<string>(item?.engine ?? (isModel ? 'openai' : 'onnx'))
-  const [weightPath, setWeightPath] = useState<string>(item?.path ?? '')
+  const initial = (item ?? prefill) as Prefill | undefined
+  const m = initial as Partial<Model> | undefined
+  const a = initial as Partial<Algorithm> | undefined
+  const existingAlgo = !isModel ? (item as Algorithm | undefined) : undefined
+  const [engine, setEngine] = useState<string>(initial?.engine ?? (isModel ? 'openai' : 'onnx'))
+  const [weightPath, setWeightPath] = useState<string>(initial?.path ?? '')
   const [weights, setWeights] = useState<WeightFile[]>([])
   const [uploading, setUploading] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -256,8 +270,10 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
     try {
       const saved = await uploadWeight(file)
       setWeightPath(saved.path)
-      if (saved.format === 'onnx') setEngine('onnx')
-      else if (saved.format === 'pt') setEngine('ultralytics')
+      if (!cvEngines.includes(engine)) {
+        if (saved.format === 'onnx') setEngine('onnx')
+        else if (saved.format === 'pt') setEngine('ultralytics')
+      }
       setWeights((prev) => {
         const next = prev.filter((w) => w.name !== saved.name)
         return [...next, saved].sort((x, y) => x.name.localeCompare(y.name))
@@ -298,11 +314,24 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
             })
           } else {
             await save('algorithms', {
+              ...(existingAlgo
+                ? {
+                    annotate: existingAlgo.annotate,
+                    precision: existingAlgo.precision,
+                    iou_threshold: existingAlgo.iou_threshold,
+                    classes: existingAlgo.classes,
+                    max_det: existingAlgo.max_det,
+                    batch_size: existingAlgo.batch_size,
+                    tracker: existingAlgo.tracker,
+                    roi: existingAlgo.roi,
+                    params: existingAlgo.params,
+                  }
+                : {}),
               ...config,
               engine: engine as Algorithm['engine'],
               threshold: Number(f.get('threshold')),
-              plugin: str(f, 'plugin') || undefined,
-              url: str(f, 'url') || undefined,
+              plugin: engine === 'plugin' ? str(f, 'plugin') || undefined : undefined,
+              url: engine === 'http' || engine === 'triton' ? str(f, 'url') || undefined : undefined,
             })
           }
           close()
@@ -310,7 +339,11 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
           notice('已保存', 'success')
         }}
       >
-        <Identity item={item} idPlaceholder={isModel ? 'qwen-vl' : 'fire-detector'} />
+        <Identity
+          item={item}
+          defaults={prefill ? { id: prefill.id, name: prefill.name } : undefined}
+          idPlaceholder={isModel ? 'qwen-vl' : 'fire-detector'}
+        />
 
         <div className="pair">
           <label>
@@ -326,7 +359,7 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
           {isWeights && (
             <label>
               <span>设备</span>
-              <select name="device" defaultValue={item?.device ?? 'auto'}>
+              <select name="device" defaultValue={initial?.device ?? 'auto'}>
                 <option value="auto">Auto</option>
                 <option value="cpu">CPU</option>
                 <option value="cuda">NVIDIA CUDA</option>
@@ -392,8 +425,10 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
                       className={weightPath === w.path ? 'btn-sm primary' : 'btn-sm'}
                       onClick={() => {
                         setWeightPath(w.path)
-                        if (w.format === 'onnx') setEngine('onnx')
-                        else if (w.format === 'pt') setEngine('ultralytics')
+                        if (!cvEngines.includes(engine)) {
+                          if (w.format === 'onnx') setEngine('onnx')
+                          else if (w.format === 'pt') setEngine('ultralytics')
+                        }
                       }}
                     >
                       {w.name}
@@ -417,20 +452,20 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
               <input
                 name="labels"
                 placeholder="逗号分隔，留空自动识别"
-                defaultValue={item?.labels?.join(', ')}
+                defaultValue={initial?.labels?.join(', ')}
               />
             </label>
           </>
         )}
 
-        {isModel && !isWeights && engine !== 'mock' && (
+        {isModel && !isWeights && engine !== 'mock' && engine !== 'local_vision' && (
           <>
             <label>
               <span>模型标识</span>
               <input
                 name="model"
                 defaultValue={m?.model}
-                placeholder={engine === 'anthropic' ? 'claude-sonnet-4-20250514' : 'gpt-4o-mini'}
+                placeholder={defaultModelForEngine(engine) ?? 'gpt-4o-mini'}
                 required
               />
             </label>
@@ -480,14 +515,18 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
           </label>
         )}
 
-        {engine === 'http' && (
+        {(engine === 'http' || engine === 'triton') && (
           <label>
             <span>接口地址</span>
             <input
               type="url"
               name="url"
               defaultValue={a?.url}
-              placeholder="http://127.0.0.1:9000/detect"
+              placeholder={
+                engine === 'triton'
+                  ? 'http://127.0.0.1:8000/v2/models/yolo/infer'
+                  : 'http://127.0.0.1:9000/detect'
+              }
               required
             />
           </label>
@@ -633,7 +672,11 @@ function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () =>
 export default function Catalog({ kind }: { kind: Kind }) {
   const { data, refresh, notice } = useConsole()
   const [section, setSection] = useState<'list' | 'extra'>('list')
-  const [editor, setEditor] = useState<Item | null>()
+  const [editorState, setEditorState] = useState<{
+    kind: Kind
+    item?: Item
+    prefill?: Prefill
+  }>()
   const [test, setTest] = useState<Item>()
   const [weightsOpen, setWeightsOpen] = useState(false)
   const [filter, setFilter] = useState('')
@@ -642,6 +685,50 @@ export default function Catalog({ kind }: { kind: Kind }) {
   const isModel = kind === 'models'
   const label = isModel ? '模型' : '算法'
   const Icon = isModel ? Boxes : Cpu
+
+  function uniqueId(targetKind: Kind, base: string) {
+    const clean = base.replace(/[^a-zA-Z0-9_-]/g, '-')
+    const used = new Set(data[targetKind].map((x) => x.id))
+    if (!used.has(clean)) return clean
+    let n = 2
+    while (used.has(`${clean}-${n}`)) n += 1
+    return `${clean}-${n}`
+  }
+
+  function handleEngineQuickAdd(eng: EngineDescriptor) {
+    const isLlm = eng.category.startsWith('llm_')
+    const targetKind: Kind = isLlm || cvEngines.includes(eng.id) ? 'models' : 'algorithms'
+    const prefill: Prefill = isLlm
+      ? {
+          id: uniqueId('models', `model-${eng.id}`),
+          name: eng.name,
+          type: eng.id === 'local_vision' ? 'vlm' : 'llm',
+          engine: eng.id,
+          model: defaultModelForEngine(eng.id),
+          base_url: eng.default_base_url || undefined,
+          key_env: eng.default_key_env || undefined,
+        }
+      : {
+          id: uniqueId(targetKind, `${targetKind === 'models' ? 'model' : 'alg'}-${eng.id}`),
+          name: eng.name,
+          type: targetKind === 'models' ? 'cv' : undefined,
+          engine: eng.id,
+          device: eng.device_kinds?.[0] ?? 'auto',
+          path:
+            eng.id === 'plugin' || eng.id === 'http' || eng.id === 'triton'
+              ? undefined
+              : 'weights/yolov8n.onnx',
+          plugin: eng.id === 'plugin' ? 'intrusion' : undefined,
+          url:
+            eng.id === 'triton'
+              ? 'http://127.0.0.1:8000/v2/models/yolo/infer'
+              : eng.id === 'http'
+                ? 'http://127.0.0.1:9000/detect'
+                : undefined,
+          threshold: 0.25,
+        }
+    setEditorState({ kind: targetKind, prefill })
+  }
 
   const tabs = isModel
     ? [
@@ -653,6 +740,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
     : [
         ['all', '全部'],
         ['weights', '权重'],
+        ['triton', 'Triton'],
         ['plugin', '插件'],
         ['http', 'HTTP'],
         ['mock', '演示'],
@@ -723,7 +811,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
               重载插件
             </Action>
           )}
-          <button type="button" className="primary btn-sm" onClick={() => setEditor(null)}>
+          <button type="button" className="primary btn-sm" onClick={() => setEditorState({ kind })}>
             <Plus />
             接入{label}
           </button>
@@ -731,7 +819,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
       </div>
 
       {section === 'extra' ? (
-        isModel ? <EngineMatrix /> : <PluginStudio />
+        isModel ? <EngineMatrix onQuickAdd={handleEngineQuickAdd} /> : <PluginStudio />
       ) : (
         <section className="surface surface-tight">
           <div className="toolbar">
@@ -833,7 +921,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
                         className="btn-sm ghost"
                         disabled={locked}
                         title={locked ? '需先卸载' : '编辑'}
-                        onClick={() => setEditor(i)}
+                        onClick={() => setEditorState({ kind, item: i })}
                       >
                         <Pencil />
                         编辑
@@ -854,7 +942,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
               title={`暂无${label}`}
               action={
                 !filter && tab === 'all' ? (
-                  <button type="button" className="primary btn-sm" onClick={() => setEditor(null)}>
+                  <button type="button" className="primary btn-sm" onClick={() => setEditorState({ kind })}>
                     <Plus />
                     接入{label}
                   </button>
@@ -865,8 +953,13 @@ export default function Catalog({ kind }: { kind: Kind }) {
         </section>
       )}
 
-      {editor !== undefined && (
-        <Editor item={editor ?? undefined} kind={kind} close={() => setEditor(undefined)} />
+      {editorState && (
+        <Editor
+          item={editorState.item}
+          prefill={editorState.prefill}
+          kind={editorState.kind}
+          close={() => setEditorState(undefined)}
+        />
       )}
       {test && <TestBench item={test} kind={kind} close={() => setTest(undefined)} />}
       {weightsOpen && <WeightsModal close={() => setWeightsOpen(false)} />}

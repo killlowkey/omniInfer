@@ -4,41 +4,106 @@ use axum::Extension;
 use omni_kb::{Chunker, Paragraphs, SqliteHybridVectorStore, VectorStore};
 use omni_orchestrator::{Graph, NodeExecutor};
 
-fn parse_vlm_json(text: &str) -> anyhow::Result<Value> {
+fn strip_heavy_images(v: &Value) -> Value {
+    let mut out = v.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("image");
+        obj.remove("annotated_image");
+        if let Some(trace) = obj.get_mut("trace").and_then(Value::as_array_mut) {
+            for step in trace {
+                if let Some(step_out) = step.get_mut("output").and_then(Value::as_object_mut)
+                    && step_out.remove("annotated_image").is_some()
+                {
+                    step_out.insert("annotated_image_present".into(), json!(true));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_vlm_json(text: &str) -> anyhow::Result<Value> {
     let trimmed = text.trim();
-    let stripped = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```JSON"))
-        .or_else(|| trimmed.strip_prefix("```"))
-        .unwrap_or(trimmed)
-        .trim()
-        .strip_suffix("```")
-        .unwrap_or(trimmed)
-        .trim();
-    if let Ok(v) = serde_json::from_str::<Value>(stripped)
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
         && v.is_object()
     {
         return Ok(v);
     }
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
-        && start < end
-        && let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end])
-        && v.is_object()
-    {
-        return Ok(v);
+    // Extract fenced markdown code blocks cleanly without clobbering prose
+    let mut rest = trimmed;
+    while let Some(open) = rest.find("```") {
+        let after_ticks = &rest[open + 3..];
+        let body = match after_ticks.find('\n') {
+            Some(nl) => &after_ticks[nl + 1..],
+            None => after_ticks,
+        };
+        let candidate = match body.find("```") {
+            Some(close) => body[..close].trim(),
+            None => body.trim(),
+        };
+        if let Ok(v) = serde_json::from_str::<Value>(candidate)
+            && v.is_object()
+        {
+            return Ok(v);
+        }
+        match body.find("```") {
+            Some(close) => rest = &body[close + 3..],
+            None => break,
+        }
+    }
+    // Balanced `{...}` scan respecting JSON strings and escapes
+    let mut depth = 0usize;
+    let mut start = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in trimmed.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(s) = start.take()
+                    && let Ok(v) = serde_json::from_str::<Value>(&trimmed[s..=idx])
+                    && v.is_object()
+                {
+                    return Ok(v);
+                }
+            }
+            _ => {}
+        }
     }
     anyhow::bail!("VLM response did not contain valid JSON object")
 }
 
 impl App {
     pub fn emit(&self, name: &str, data: Value, target: Option<&str>) -> anyhow::Result<Value> {
-        let e = json!({"id":id(),"event":name,"created":now(),"data":data});
+        let clean = strip_heavy_images(&data);
+        let e = json!({"id":id(),"event":name,"created":now(),"data":clean});
         self.db.put("events", &e)?;
+        let _ = self.db.prune("events", 500);
         let _ = self.events.send(e.clone());
         if let Some(hook) = target {
             self.outbox.enqueue(hook, &e)?;
+            let _ = self.db.prune("deliveries", 500);
         } else if name != "alert.filtered" {
             self.outbox.publish(&e)?;
+            let _ = self.db.prune("deliveries", 500);
         }
         if name == "alert.confirmed" {
             self.db.count("alerts")?;
@@ -99,27 +164,30 @@ impl App {
                 obj.remove("image");
                 result["pipeline_id"] = json!(pipeline);
                 result["run_id"] = json!(run_id);
+                let persisted = strip_heavy_images(&result);
                 self.db.put(
                     "runs",
-                    &json!({"id":run_id,"created":now(),"result":result}),
+                    &json!({"id":run_id,"created":now(),"result":persisted}),
                 )?;
-                if result["filtered"] == true {
-                    self.emit("alert.filtered", result.clone(), None)?;
-                } else if result["confirmed"] == true
-                    && result["trace"]
+                let _ = self.db.prune("runs", 500);
+                if persisted["filtered"] == true {
+                    self.emit("alert.filtered", persisted.clone(), None)?;
+                } else if persisted["confirmed"] == true
+                    && persisted["trace"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|step| step["type"] == "vlm_analyze"))
                 {
-                    self.emit("alert.confirmed", result.clone(), None)?;
+                    self.emit("alert.confirmed", persisted.clone(), None)?;
                 }
-                if result["filtered"] != true {
-                    self.emit("pipeline.completed", result.clone(), None)?;
+                if persisted["filtered"] != true {
+                    self.emit("pipeline.completed", persisted, None)?;
                 }
                 Ok(result)
             }
             Err(e) => {
                 let fail = json!({"id":run_id,"pipeline_id":pipeline,"created":now(),"error":format!("{e:#}")});
                 self.db.put("runs", &fail)?;
+                let _ = self.db.prune("runs", 500);
                 self.emit("pipeline.failed", fail, None)?;
                 Err(e)
             }
@@ -151,7 +219,14 @@ impl NodeExecutor for Executor<'_> {
                 }
             }
             "roi_crop" => {
-                if state["image"].is_string() {
+                let valid_box = state["detections"]
+                    .get(0)
+                    .and_then(|d| d.get("box"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|b| {
+                        b.len() == 4 && b.iter().all(|n| n.as_f64().is_some_and(f64::is_finite))
+                    });
+                if state["image"].is_string() && valid_box {
                     let crop = app
                         .call(
                             &Value::Null,
@@ -216,8 +291,7 @@ impl NodeExecutor for Executor<'_> {
                 )
             }
             "webhook_push" => {
-                let mut data = state.clone();
-                data.as_object_mut().context("state")?.remove("image");
+                let mut data = strip_heavy_images(state);
                 data["run_id"] = json!(self.run_id);
                 app.emit(
                     node["event"].as_str().unwrap_or("pipeline.push"),
@@ -236,6 +310,7 @@ pub async fn documents(
     Json(v): Json<Value>,
 ) -> Api {
     let config = app.db.get("knowledge-bases", &kb)?;
+    let title = field(&v, "title")?;
     let chunks = Paragraphs {
         size: v["chunk_size"].as_u64().unwrap_or(512) as usize,
         overlap: v["overlap"].as_u64().unwrap_or(48) as usize,
@@ -245,7 +320,7 @@ pub async fn documents(
         .vectors(config["embedding_model"].as_str(), &chunks)
         .await?;
     let doc = id();
-    SqliteHybridVectorStore(app.db).add(&kb, &doc, field(&v, "title")?, &chunks, &vectors)?;
+    SqliteHybridVectorStore(app.db).add(&kb, &doc, title, &chunks, &vectors)?;
     Ok(Json(json!({"id":doc,"chunks":chunks.len()})))
 }
 pub async fn list_documents(State(app): State<App>, Path(kb): Path<String>) -> Api {
@@ -264,6 +339,7 @@ pub async fn delete_document(
     Ok(Json(json!({"ok": true, "removed_chunks": removed})))
 }
 pub async fn chunks(State(app): State<App>, Path(kb): Path<String>) -> Api {
+    app.db.get("knowledge-bases", &kb)?;
     Ok(Json(json!(SqliteHybridVectorStore(app.db).chunks(&kb)?)))
 }
 pub async fn search(
@@ -299,28 +375,38 @@ pub async fn job(
 ) -> Api {
     let pid = field(&v, "pipeline_id")?.to_owned();
     app.db.get("pipelines", &pid)?;
+    let permit = app.bg_semaphore.clone().try_acquire_owned().map_err(|_| {
+        Error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent background pipeline jobs".into(),
+        )
+    })?;
     let mut job =
         json!({"id":id(),"owner":user.id,"status":"pending","created":now(),"pipeline_id":pid});
     app.db.put("jobs", &job)?;
+    let _ = app.db.prune("jobs", 500);
     let response = job.clone();
     tokio::spawn(async move {
-        match app
+        let _permit = permit;
+        let event_name = match app
             .run(&pid, v.get("input").cloned().unwrap_or(json!({})), None)
             .await
         {
             Ok(result) => {
                 job["status"] = json!("completed");
-                job["result"] = result;
+                job["result"] = strip_heavy_images(&result);
+                "job.completed"
             }
             Err(e) => {
                 job["status"] = json!("failed");
                 job["error"] = json!(format!("{e:#}"));
+                "job.failed"
             }
-        }
+        };
         if let Err(e) = app
             .db
             .put("jobs", &job)
-            .and_then(|_| app.emit("job.completed", job, user.app["callback_id"].as_str()))
+            .and_then(|_| app.emit(event_name, job, user.app["callback_id"].as_str()))
         {
             eprintln!("job audit: {e}")
         }
@@ -343,11 +429,18 @@ pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
     if stream["running"] != true || stream["pipeline_id"] != v["pipeline_id"] {
         return Err(anyhow::anyhow!("stream inactive").into());
     }
+    let permit = app.bg_semaphore.clone().try_acquire_owned().map_err(|_| {
+        Error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent stream triggers".into(),
+        )
+    })?;
     let pid = field(&v, "pipeline_id")?.to_owned();
     let aid = field(&stream, "algorithm_id")?.to_owned();
     app.db.count("algorithm")?;
     app.emit("stream.triggered",json!({"stream_id":stream["id"],"pipeline_id":pid,"score":v["input"]["score"],"detections":v["input"]["detections"]}),None)?;
     tokio::spawn(async move {
+        let _permit = permit;
         if let Err(e) = app.run(&pid, v["input"].clone(), Some(aid)).await {
             eprintln!("stream pipeline: {e:#}")
         }
