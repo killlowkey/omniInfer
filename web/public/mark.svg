@@ -1,22 +1,18 @@
 <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <linearGradient id="omni-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1C1C1E" />
-      <stop offset="100%" stop-color="#0A0A0C" />
+    <linearGradient id="omni-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#090D16" />
     </linearGradient>
-    <linearGradient id="omni-ring" x1="16" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#5AC8FA" />
-      <stop offset="50%" stop-color="#0A84FF" />
-      <stop offset="100%" stop-color="#5E5CE6" />
-    </linearGradient>
-    <linearGradient id="omni-core" x1="24" y1="22" x2="40" y2="42" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" />
-      <stop offset="100%" stop-color="#A5D8FF" />
+    <linearGradient id="omni-accent" x1="16" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="55%" stop-color="#0F62FE" />
+      <stop offset="100%" stop-color="#6366F1" />
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#omni-bg)" />
-  <rect x="2.5" y="2.5" width="59" height="59" rx="15.5" stroke="white" stroke-opacity="0.14" />
-  <circle cx="32" cy="32" r="17" stroke="url(#omni-ring)" stroke-width="3.2" />
-  <path d="M32 15V24M32 40V49M17.3 23.5L25 28M39 36L46.7 40.5M46.7 23.5L39 28M25 36L17.3 40.5" stroke="white" stroke-opacity="0.34" stroke-width="1.8" stroke-linecap="round" />
-  <circle cx="32" cy="32" r="6.2" fill="url(#omni-core)" />
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#omni-bg)" />
+  <rect x="2.5" y="2.5" width="59" height="59" rx="13.5" stroke="#FFFFFF" stroke-opacity="0.12" />
+  <circle cx="32" cy="32" r="16.5" stroke="url(#omni-accent)" stroke-width="3.2" />
+  <path d="M32 15.5V23.5M32 40.5V48.5M17.8 23.8L24.8 27.8M39.2 36.2L46.2 40.2M46.2 23.8L39.2 27.8M24.8 36.2L17.8 40.2" stroke="#94A3B8" stroke-opacity="0.5" stroke-width="1.8" stroke-linecap="round" />
+  <circle cx="32" cy="32" r="5.5" fill="#F8FAFC" />
 </svg>

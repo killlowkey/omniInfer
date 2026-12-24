@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react'
 import {
   CheckCircle2,
   Copy,
@@ -8,6 +8,7 @@ import {
   Play,
   RotateCcw,
   Send,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -35,9 +36,9 @@ type UiMessage = {
 }
 
 const STARTERS = [
-  '帮我设计一套「昇腾 CANN 小模型初筛 + Qwen2.5-VL 复核 + 知识库 SOP 研判」的工业降误报方案。',
-  '10 万路视频流并发推理集群应该如何做一致性哈希分片与动态批处理调度？',
-  '当产线质检发现表面划痕缺陷时，建议按怎样的流程分级与复检？',
+  '设计一套小模型初筛 + VLM 复核 + 知识库研判的降误报方案',
+  '10 万路视频流并发推理如何做一致性哈希分片与调度？',
+  '产线发现表面划痕缺陷如何分级与复检？',
 ]
 
 function VisionCascadeLab() {
@@ -59,6 +60,7 @@ function VisionCascadeLab() {
       'demo',
   )
   const [running, setRunning] = useState(false)
+  const [dragging, setDragging] = useState(false)
   const [cvResult, setCvResult] = useState<InferResult>()
   const [vlmText, setVlmText] = useState('')
   const [vlmMs, setVlmMs] = useState<number>()
@@ -71,9 +73,8 @@ function VisionCascadeLab() {
     })
   }, [])
 
-  function onUpload(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]
-    if (!file) return
+  const applyFile = useCallback((file: File) => {
+    if (!file.type.startsWith('image/')) return
     const reader = new FileReader()
     reader.onload = () => {
       const dataUrl = String(reader.result)
@@ -82,10 +83,23 @@ function VisionCascadeLab() {
       setVlmText('')
     }
     reader.readAsDataURL(file)
+  }, [])
+
+  function onUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    if (file) applyFile(file)
     e.target.value = ''
   }
 
-  async function runCascade() {
+  function onDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault()
+    setDragging(false)
+    const file = e.dataTransfer.files?.[0]
+    if (file) applyFile(file)
+  }
+
+  const runCascade = useCallback(async () => {
+    if (running) return
     setRunning(true)
     setCvResult(undefined)
     setVlmText('')
@@ -93,22 +107,20 @@ function VisionCascadeLab() {
     try {
       const media = customImage ?? (activeSample ? await fetchSampleAsBase64(activeSample.url) : null)
       if (!media) {
-        notice('请先选择一张测试样本或上传本地图片', 'error')
+        notice('请先选择样本或上传图片', 'error')
         return
       }
-      // Step 1: Small Model Fast Detection (YOLO / Ascend CANN / RKNN / Custom Plugin)
       const cv = await request<InferResult>(`algorithms/${algoId}/test`, {
         image: media.base64,
         annotate: true,
       })
       setCvResult(cv)
 
-      // Step 2: Optional VLM Secondary Semantic Verification
       if (enableVlm && vlmModel) {
         const t0 = performance.now()
         const prompt =
           activeSample?.prompt ??
-          '请结合小模型检测结果复核画面中的目标与潜在工业/安防风险，并给出简洁可执行的处置建议。'
+          '请结合小模型检测结果复核画面目标与潜在风险，给出简洁可执行的处置建议。'
         const detSummary = cv.detections
           .slice(0, 12)
           .map((d) => `${d.label}(${((d.score ?? 0) * 100).toFixed(0)}%)`)
@@ -123,7 +135,7 @@ function VisionCascadeLab() {
               content: [
                 {
                   type: 'text',
-                  text: `${prompt}\n小模型初筛检出 ${cv.detections.length} 个目标：${detSummary || '无'}。`,
+                  text: `${prompt}\n初筛检出 ${cv.detections.length} 个目标：${detSummary || '无'}。`,
                 },
                 {
                   type: 'image_url',
@@ -143,78 +155,81 @@ function VisionCascadeLab() {
         setVlmMs(Math.round(performance.now() - t0))
       }
       refresh()
-      notice(`大小模型联动推理完成（检出 ${cv.detections.length} 个目标）`, 'success')
+      notice(`检出 ${cv.detections.length} 个目标`, 'success')
     } catch (e) {
       notice(e instanceof Error ? e.message : String(e), 'error')
     } finally {
       setRunning(false)
     }
-  }
+  }, [activeSample, algoId, customImage, enableVlm, notice, refresh, running, vlmModel])
+
+  useEffect(() => {
+    const onPaste = (e: globalThis.ClipboardEvent) => {
+      const item = Array.from(e.clipboardData?.items ?? []).find((x) => x.type.startsWith('image/'))
+      const file = item?.getAsFile()
+      if (file) {
+        applyFile(file)
+        notice('已粘贴图片', 'info')
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault()
+        void runCascade()
+      }
+    }
+    window.addEventListener('paste', onPaste)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('paste', onPaste)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [applyFile, notice, runCascade])
 
   const previewSrc = cvResult?.annotated_image
     ? `data:image/jpeg;base64,${cvResult.annotated_image}`
     : customImage?.dataUrl ?? activeSample?.url
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* Simple 1-row control bar */}
-      <section
-        className="surface surface-tight"
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 10,
-          flexWrap: 'wrap',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 220px' }}>
-          <Cpu size={15} style={{ color: 'var(--accent)' }} />
+    <div className="stack">
+      <section className="surface row" style={{ gap: 10 }}>
+        <div className="row" style={{ flex: '1 1 220px', flexWrap: 'nowrap' }}>
+          <Cpu style={{ color: 'var(--accent)' }} />
           <select
             value={algoId}
             onChange={(e) => setAlgoId(e.target.value)}
-            aria-label="选择视觉小模型引擎"
+            aria-label="检测算法"
             style={{ width: '100%' }}
           >
             {data.algorithms.map((a) => (
               <option key={a.id} value={a.id}>
-                小模型：{a.name}（{ENGINE_LABEL[a.engine] ?? a.engine}）
+                {a.name} · {ENGINE_LABEL[a.engine] ?? a.engine}
               </option>
             ))}
           </select>
         </div>
 
-        <label
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 6,
-            fontSize: 13,
-            cursor: 'pointer',
-            margin: 0,
-            flexDirection: 'row',
-          }}
-        >
+        <label className="row" style={{ gap: 6, fontSize: 13, cursor: 'pointer', flexWrap: 'nowrap' }}>
           <input
             type="checkbox"
             checked={enableVlm}
             onChange={(e) => setEnableVlm(e.target.checked)}
-            style={{ width: 'auto' }}
           />
-          <span>联动 VLM 大模型复核</span>
+          <span>VLM 复核</span>
         </label>
 
         {enableVlm && (
           <select
             value={vlmModel}
             onChange={(e) => setVlmModel(e.target.value)}
-            aria-label="选择复核大模型"
-            style={{ maxWidth: 230 }}
+            aria-label="复核模型"
+            style={{ maxWidth: 220 }}
           >
             {data.models
               .filter((m) => !m.type || m.type === 'vlm' || m.type === 'llm')
               .map((m) => (
                 <option key={m.id} value={m.id}>
-                  大模型：{m.name}（{ENGINE_LABEL[m.engine] ?? m.engine}）
+                  {m.name} · {ENGINE_LABEL[m.engine] ?? m.engine}
                 </option>
               ))}
           </select>
@@ -222,67 +237,71 @@ function VisionCascadeLab() {
 
         <input ref={fileRef} type="file" accept="image/*" hidden onChange={onUpload} />
         <button type="button" className="btn-sm" onClick={() => fileRef.current?.click()}>
-          <ImagePlus size={14} /> 上传图片
+          <ImagePlus /> 上传
         </button>
-        <button type="button" className="primary pill btn-sm" onClick={() => void runCascade()} disabled={running}>
-          <Play size={14} /> {running ? '推理中…' : '一键大小模型推理'}
+        <button
+          type="button"
+          className="primary btn-sm"
+          onClick={() => void runCascade()}
+          disabled={running}
+        >
+          <Play /> {running ? '推理中…' : '运行'}
         </button>
       </section>
 
-      {/* Real sample image strip */}
-      <div style={{ display: 'flex', gap: 10, overflowX: 'auto', paddingBottom: 4 }}>
-        {samples.map((s) => {
-          const on = !customImage && activeSample?.id === s.id
-          return (
-            <button
-              key={s.id}
-              type="button"
-              onClick={() => {
-                setCustomImage(undefined)
-                setActiveSample(s)
-                setCvResult(undefined)
-                setVlmText('')
-              }}
-              style={{
-                flex: '0 0 184px',
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'stretch',
-                gap: 4,
-                height: 'auto',
-                whiteSpace: 'normal',
-                padding: 8,
-                borderRadius: 12,
-                border: `1.5px solid ${on ? 'var(--accent)' : 'var(--sep)'}`,
-                background: on ? 'var(--accent-soft)' : 'var(--surface)',
-                cursor: 'pointer',
-                textAlign: 'left',
-              }}
-            >
-              <img
-                src={s.url}
-                alt={s.name}
-                style={{ width: '100%', height: 86, objectFit: 'cover', borderRadius: 8, display: 'block' }}
-              />
-              <div style={{ fontSize: 12, fontWeight: 600, marginTop: 6, color: 'var(--ink)' }}>{s.name}</div>
-              <div style={{ fontSize: 11, color: 'var(--muted)' }}>{s.scene}</div>
-            </button>
-          )
-        })}
-      </div>
+      {samples.length > 0 && (
+        <div className="sample-strip">
+          {samples.map((s) => {
+            const on = !customImage && activeSample?.id === s.id
+            return (
+              <button
+                key={s.id}
+                type="button"
+                className={`sample-tile ${on ? 'active' : ''}`}
+                onClick={() => {
+                  setCustomImage(undefined)
+                  setActiveSample(s)
+                  setCvResult(undefined)
+                  setVlmText('')
+                }}
+              >
+                <img src={s.url} alt={s.name} />
+                <strong>{s.name}</strong>
+              </button>
+            )
+          })}
+        </div>
+      )}
 
-      {/* Side-by-side result stage */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.35fr) minmax(0, 1fr)', gap: 16 }}>
-        <section className="surface surface-tight" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <strong style={{ fontSize: 14 }}>实时视觉标注画布</strong>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+      <div className="vision-grid">
+        <section className="surface stack-sm">
+          <div className="row-between">
+            <h2>标注画面</h2>
+            <div className="row" style={{ gap: 6 }}>
+              {customImage && (
+                <Badge tone="neutral">
+                  {customImage.name}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ minWidth: 16, minHeight: 16, padding: 0 }}
+                    aria-label="恢复样本"
+                    onClick={() => {
+                      setCustomImage(undefined)
+                      setCvResult(undefined)
+                      setVlmText('')
+                    }}
+                  >
+                    <X style={{ width: 11, height: 11 }} />
+                  </button>
+                </Badge>
+              )}
               {cvResult?.engine && (
                 <Badge tone="info">{ENGINE_LABEL[cvResult.engine] ?? cvResult.engine}</Badge>
               )}
               {cvResult?.runtime_mode && (
                 <Badge tone={cvResult.runtime_mode === 'native' ? 'success' : 'neutral'}>
-                  {cvResult.runtime_mode === 'native' ? '原生推理' : 'ONNX 兼容验证'}
+                  {cvResult.runtime_mode === 'native' ? '原生' : 'ONNX'}
                 </Badge>
               )}
               {cvResult?.latency_ms !== undefined && (
@@ -290,72 +309,50 @@ function VisionCascadeLab() {
               )}
             </div>
           </div>
+
           <div
-            style={{
-              background: '#111318',
-              borderRadius: 12,
-              minHeight: 340,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              overflow: 'hidden',
+            className={`vision-stage ${dragging ? 'dragging' : ''}`}
+            onDragOver={(e) => {
+              e.preventDefault()
+              setDragging(true)
             }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={onDrop}
           >
             {previewSrc ? (
-              <img
-                src={previewSrc}
-                alt="视觉推理预览"
-                style={{ width: '100%', maxHeight: 460, objectFit: 'contain', display: 'block' }}
-              />
+              <img src={previewSrc} alt="视觉推理画面" />
             ) : (
-              <span style={{ color: '#8e8e93', fontSize: 13 }}>选择上方真实样本或上传图片</span>
+              <small style={{ color: '#94a3b8' }}>选择样本或拖入图片</small>
             )}
           </div>
         </section>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <section className="surface surface-tight">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-              <strong style={{ fontSize: 14 }}>1. 小模型实时检测结果</strong>
+        <div className="stack">
+          <section className="surface stack-sm">
+            <div className="row-between">
+              <h2>视觉检测</h2>
               {cvResult && (
                 <Badge tone={cvResult.detections.length ? 'success' : 'neutral'}>
-                  <CheckCircle2 size={12} /> {cvResult.detections.length} 个目标
+                  <CheckCircle2 /> {cvResult.detections.length} 个目标
                 </Badge>
               )}
             </div>
             {cvResult ? (
               <DetectionList detections={cvResult.detections} score={cvResult.score} />
             ) : (
-              <div style={{ color: 'var(--muted)', fontSize: 13 }}>
-                点击「一键大小模型推理」，立即对画面执行实时目标检测、边界框标注与置信度分析。
-              </div>
+              <small>待运行</small>
             )}
           </section>
 
-          <section className="surface surface-tight" style={{ flex: 1 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-              <strong style={{ fontSize: 14 }}>2. 多模态大模型语义复核</strong>
-              {vlmMs !== undefined && <Badge tone="info">{vlmMs} ms</Badge>}
-            </div>
-            {vlmText ? (
-              <pre
-                style={{
-                  margin: 0,
-                  whiteSpace: 'pre-wrap',
-                  fontFamily: 'inherit',
-                  fontSize: 13.5,
-                  lineHeight: 1.65,
-                  color: 'var(--ink)',
-                }}
-              >
-                {vlmText}
-              </pre>
-            ) : (
-              <div style={{ color: 'var(--muted)', fontSize: 13 }}>
-                开启 VLM 复核后，系统自动将画面与小模型检测框送入内置视觉大模型或 Qwen-VL / GLM-4V / MindIE 进行二次降误报研判。
+          {enableVlm && (
+            <section className="surface stack-sm">
+              <div className="row-between">
+                <h2>语义复核</h2>
+                {vlmMs !== undefined && <Badge tone="info">{vlmMs} ms</Badge>}
               </div>
-            )}
-          </section>
+              {vlmText ? <pre className="prose-out">{vlmText}</pre> : <small>待运行</small>}
+            </section>
+          )}
         </div>
       </div>
     </div>
@@ -375,8 +372,9 @@ function ChatLab() {
 
   const [model, setModel] = useState(initialModel)
   const [protocol, setProtocol] = useState<'openai' | 'anthropic'>('openai')
+  const [showParams, setShowParams] = useState(false)
   const [systemPrompt, setSystemPrompt] = useState(
-    '你是 OmniInfer 工业多模态推理助手，回答简洁、结构清晰，直接给出可执行结论。',
+    '你是 OmniInfer 工业多模态推理助手，回答简洁直接。',
   )
   const [temperature, setTemperature] = useState(0.4)
   const [maxTokens, setMaxTokens] = useState(1024)
@@ -397,7 +395,7 @@ function ChatLab() {
 
   function loadImageFile(file: File) {
     if (file.size > 11 * 1024 * 1024) {
-      notice('请选择小于 11 MB 的图片', 'error')
+      notice('图片需小于 11 MB', 'error')
       return
     }
     const reader = new FileReader()
@@ -417,7 +415,7 @@ function ChatLab() {
     if (file) {
       e.preventDefault()
       loadImageFile(file)
-      notice('已从剪贴板粘贴图片', 'info')
+      notice('已粘贴图片', 'info')
     }
   }
 
@@ -482,7 +480,7 @@ function ChatLab() {
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId
-              ? { ...m, text: acc || '（已停止生成）', totalMs: Math.round(performance.now() - started) }
+              ? { ...m, text: acc || '（已停止）', totalMs: Math.round(performance.now() - started) }
               : m,
           ),
         )
@@ -517,14 +515,14 @@ function ChatLab() {
   }
 
   return (
-    <div className="playground-shell">
-      <div className="playground-main surface surface-tight">
-        <div className="row-between" style={{ paddingBottom: 12, borderBottom: '1px solid var(--sep)', gap: 8, flexWrap: 'wrap' }}>
+    <div className={`playground-shell ${showParams ? '' : 'no-side'}`}>
+      <div className="playground-main">
+        <div className="toolbar">
           <div className="row">
-            <select value={model} onChange={(e) => setModel(e.target.value)} aria-label="选择模型">
+            <select value={model} onChange={(e) => setModel(e.target.value)} aria-label="模型">
               {chatModels.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.name}（{ENGINE_LABEL[m.engine] ?? m.engine}）
+                  {m.name} · {ENGINE_LABEL[m.engine] ?? m.engine}
                 </option>
               ))}
             </select>
@@ -536,7 +534,7 @@ function ChatLab() {
                 aria-selected={protocol === 'openai'}
                 onClick={() => setProtocol('openai')}
               >
-                OpenAI 协议
+                OpenAI
               </button>
               <button
                 type="button"
@@ -545,7 +543,7 @@ function ChatLab() {
                 aria-selected={protocol === 'anthropic'}
                 onClick={() => setProtocol('anthropic')}
               >
-                Anthropic 协议
+                Anthropic
               </button>
             </div>
           </div>
@@ -559,7 +557,7 @@ function ChatLab() {
                 if (idx >= 0) void runCompletion(messages.slice(0, messages.length - idx))
               }}
             >
-              <RotateCcw size={14} /> 重试
+              <RotateCcw /> 重试
             </button>
             <button
               type="button"
@@ -567,26 +565,35 @@ function ChatLab() {
               disabled={!messages.length || streaming}
               onClick={() => setMessages([])}
             >
-              <Trash2 size={14} /> 清空
+              <Trash2 /> 清空
+            </button>
+            <button
+              type="button"
+              className="btn-sm"
+              aria-pressed={showParams}
+              onClick={() => setShowParams((v) => !v)}
+            >
+              <SlidersHorizontal /> 参数
             </button>
           </div>
         </div>
 
-        <div style={{ flex: 1, overflowY: 'auto', padding: '16px 4px', display: 'flex', flexDirection: 'column', gap: 12, minHeight: 320 }} ref={feedRef}>
+        <div className="chat-feed" ref={feedRef}>
           {!messages.length ? (
-            <div style={{ textAlign: 'center', padding: '32px 16px' }}>
-              <Sparkles size={28} style={{ color: 'var(--accent)', marginBottom: 8 }} />
-              <h3 style={{ margin: '0 0 6px' }}>大模型与多模态流式推理</h3>
-              <p style={{ color: 'var(--muted)', maxWidth: 520, margin: '0 auto 18px' }}>
-                统一 OpenAI / Anthropic 网关，无缝路由 DeepSeek、通义千问、智谱 GLM、昇腾 MindIE、vLLM 与内置离线视觉引擎。
-              </p>
-              <div style={{ display: 'grid', gap: 8, maxWidth: 560, margin: '0 auto' }}>
+            <div className="empty" style={{ margin: 'auto' }}>
+              <div className="stack-sm" style={{ maxWidth: 460, width: '100%' }}>
                 {STARTERS.map((q) => (
                   <button
                     key={q}
                     type="button"
                     className="btn-sm"
-                    style={{ justifyContent: 'flex-start', textAlign: 'left', padding: '10px 14px', height: 'auto' }}
+                    style={{
+                      justifyContent: 'flex-start',
+                      textAlign: 'left',
+                      padding: '9px 12px',
+                      height: 'auto',
+                      whiteSpace: 'normal',
+                    }}
                     onClick={() => send(q)}
                   >
                     {q}
@@ -596,49 +603,28 @@ function ChatLab() {
             </div>
           ) : (
             messages.map((m) => (
-              <div
-                key={m.id}
-                style={{
-                  display: 'flex',
-                  justifyContent: m.role === 'user' ? 'flex-end' : 'flex-start',
-                }}
-              >
-                <div
-                  style={{
-                    maxWidth: '82%',
-                    padding: '10px 14px',
-                    borderRadius: 14,
-                    background: m.role === 'user' ? 'var(--accent)' : 'var(--surface-2)',
-                    color: m.role === 'user' ? '#fff' : 'var(--ink)',
-                    border: m.role === 'user' ? 'none' : '1px solid var(--sep)',
-                  }}
-                >
-                  {m.image && (
-                    <img
-                      src={m.image}
-                      alt="附带图片"
-                      style={{ maxWidth: 260, maxHeight: 180, borderRadius: 8, display: 'block', marginBottom: 8 }}
-                    />
-                  )}
+              <div key={m.id} className={`chat-msg ${m.role}`}>
+                <div className="chat-bubble">
+                  {m.image && <img src={m.image} alt="附带图片" className="chat-img" />}
                   {m.error ? (
                     <div style={{ color: 'var(--danger)' }}>{m.error}</div>
                   ) : (
-                    <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>{m.text || '…'}</div>
+                    <div>{m.text || '…'}</div>
                   )}
                   {m.role === 'assistant' && !m.error && (m.ttftMs || m.totalMs) && (
                     <div className="row" style={{ marginTop: 8, gap: 6 }}>
-                      {m.ttftMs !== undefined && <Badge tone="neutral">首字 {m.ttftMs}ms</Badge>}
-                      {m.totalMs !== undefined && <Badge tone="neutral">总耗时 {m.totalMs}ms</Badge>}
+                      {m.ttftMs !== undefined && <Badge tone="neutral">TTFT {m.ttftMs}ms</Badge>}
+                      {m.totalMs !== undefined && <Badge tone="neutral">{m.totalMs}ms</Badge>}
                       <button
                         type="button"
                         className="icon-btn btn-sm"
-                        title="复制回复"
+                        title="复制"
                         onClick={() => {
                           void navigator.clipboard.writeText(m.text)
-                          notice('已复制回复内容', 'info')
+                          notice('已复制', 'info')
                         }}
                       >
-                        <Copy size={13} />
+                        <Copy />
                       </button>
                     </div>
                   )}
@@ -648,28 +634,28 @@ function ChatLab() {
           )}
         </div>
 
-        <div style={{ borderTop: '1px solid var(--sep)', paddingTop: 12 }}>
+        <div className="chat-composer">
           {attachedImage && (
-            <div className="row" style={{ marginBottom: 8 }}>
-              <img src={attachedImage} alt="待发送图片" style={{ height: 56, borderRadius: 8 }} />
+            <div className="row">
+              <img src={attachedImage} alt="待发送图片" style={{ height: 48, borderRadius: 6 }} />
               <button type="button" className="icon-btn btn-sm" onClick={() => setAttachedImage(undefined)}>
-                <X size={14} />
+                <X />
               </button>
             </div>
           )}
-          <div className="row" style={{ alignItems: 'flex-end', gap: 8 }}>
+          <div className="chat-composer-row">
             <input ref={fileRef} type="file" accept="image/*" hidden onChange={handleFile} />
             <button
               type="button"
               className="icon-btn"
-              title="上传图片（支持 Ctrl+V 粘贴）"
+              title="上传图片"
+              aria-label="上传图片"
               onClick={() => fileRef.current?.click()}
             >
-              <ImagePlus size={18} />
+              <ImagePlus />
             </button>
             <textarea
-              rows={2}
-              style={{ flex: 1 }}
+              rows={1}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onPaste={handlePaste}
@@ -679,63 +665,71 @@ function ChatLab() {
                   send()
                 }
               }}
-              placeholder="输入问题，或粘贴图片执行多模态问答（Enter 发送）…"
+              placeholder="输入消息，Enter 发送…"
             />
             {streaming ? (
               <button type="button" className="danger" onClick={() => abortRef.current?.abort()}>
-                <Square size={14} /> 停止
+                <Square /> 停止
               </button>
             ) : (
               <button type="button" className="primary" onClick={() => send()}>
-                <Send size={14} /> 发送
+                <Send /> 发送
               </button>
             )}
           </div>
         </div>
       </div>
 
-      <aside className="playground-side surface surface-tight form-stack">
-        <h4 style={{ margin: '0 0 8px', fontSize: 13 }}>推理参数</h4>
-        <label>
-          <span>系统提示词</span>
-          <textarea
-            rows={4}
-            value={systemPrompt}
-            onChange={(e) => setSystemPrompt(e.target.value)}
-          />
-        </label>
-        <label>
-          <span>温度 Temperature · {temperature.toFixed(1)}</span>
-          <input
-            type="range"
-            min={0}
-            max={1.5}
-            step={0.1}
-            value={temperature}
-            onChange={(e) => setTemperature(Number(e.target.value))}
-          />
-        </label>
-        <label>
-          <span>最大输出 Token · {maxTokens}</span>
-          <input
-            type="range"
-            min={128}
-            max={4096}
-            step={128}
-            value={maxTokens}
-            onChange={(e) => setMaxTokens(Number(e.target.value))}
-          />
-        </label>
-      </aside>
+      {showParams && (
+        <aside className="playground-side form-stack">
+          <div className="row-between">
+            <h3>参数</h3>
+            <button type="button" className="icon-btn btn-sm" onClick={() => setShowParams(false)}>
+              <X />
+            </button>
+          </div>
+          <label>
+            <span>System Prompt</span>
+            <textarea
+              rows={4}
+              value={systemPrompt}
+              onChange={(e) => setSystemPrompt(e.target.value)}
+            />
+          </label>
+          <label>
+            <span>Temperature · {temperature.toFixed(1)}</span>
+            <input
+              type="range"
+              min={0}
+              max={1.5}
+              step={0.1}
+              value={temperature}
+              onChange={(e) => setTemperature(Number(e.target.value))}
+            />
+          </label>
+          <label>
+            <span>Max Tokens · {maxTokens}</span>
+            <input
+              type="range"
+              min={128}
+              max={4096}
+              step={128}
+              value={maxTokens}
+              onChange={(e) => setMaxTokens(Number(e.target.value))}
+            />
+          </label>
+        </aside>
+      )}
     </div>
   )
 }
 
 export default function Playground() {
-  const [mode, setMode] = useState<'vision' | 'chat'>('vision')
+  const hashModel = location.hash.split('/')[1]
+  const [mode, setMode] = useState<'vision' | 'chat'>(hashModel ? 'chat' : 'vision')
   return (
     <div className="stack">
-      <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+      <div className="row">
         <div className="tabs" role="tablist">
           <button
             type="button"
@@ -744,8 +738,8 @@ export default function Playground() {
             aria-selected={mode === 'vision'}
             onClick={() => setMode('vision')}
           >
-            <Layers size={14} />
-            大小模型视觉联动
+            <Layers />
+            视觉联动
           </button>
           <button
             type="button"
@@ -754,15 +748,10 @@ export default function Playground() {
             aria-selected={mode === 'chat'}
             onClick={() => setMode('chat')}
           >
-            <Sparkles size={14} />
-            大模型流式对话
+            <Sparkles />
+            流式对话
           </button>
         </div>
-        <small style={{ color: 'var(--muted)' }}>
-          {mode === 'vision'
-            ? '选一张真实工业/交通素材，1 键体验小模型高速检测 + VLM 语义复核'
-            : '支持 OpenAI / Anthropic 双协议，打通 DeepSeek、Qwen、GLM、昇腾 MindIE 与 vLLM'}
-        </small>
       </div>
 
       {mode === 'vision' ? <VisionCascadeLab /> : <ChatLab />}

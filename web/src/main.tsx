@@ -2,7 +2,6 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react
 import { createRoot } from 'react-dom/client'
 import {
   AlertCircle,
-  ArrowUpRight,
   BookOpen,
   Boxes,
   Cable,
@@ -16,7 +15,6 @@ import {
   Menu,
   Monitor,
   Moon,
-  Network,
   RefreshCw,
   Search,
   Server,
@@ -60,17 +58,17 @@ type PageId =
 
 const PAGE_META: Record<
   PageId,
-  { title: string; subtitle: string; group: string; icon: typeof LayoutDashboard }
+  { title: string; group: string; icon: typeof LayoutDashboard }
 > = {
-  overview: { title: '总览', subtitle: '集群并发规模、大小模型吞吐与快速体验', group: '工作台', icon: LayoutDashboard },
-  playground: { title: '推理实验室', subtitle: '一键体验小模型视觉检测 + 多模态大模型复核与流式对话', group: '工作台', icon: Sparkles },
-  pipelines: { title: '流程编排', subtitle: '可视化 DAG 编排、拖拽连线与单步轨迹透视', group: '编排与视觉', icon: Workflow },
-  streams: { title: '视频流监控', subtitle: '实时标注预览、多目标追踪与 10万+ 并发流全景检索', group: '编排与视觉', icon: Cctv },
-  models: { title: '引擎与模型', subtitle: '国际与国产推理引擎生态、云端大模型与本地权重管理', group: '资产中心', icon: Boxes },
-  algorithms: { title: '算法与插件', subtitle: '视觉检测引擎、自定义 Python 插件在线编辑与热重载', group: '资产中心', icon: Cpu },
-  knowledge: { title: '知识库', subtitle: '文档切片管理、混合检索与带引用问答', group: '资产中心', icon: BookOpen },
-  platform: { title: '开放平台', subtitle: '应用密钥、签名 Webhook 与异步任务队列', group: '平台与算力', icon: Cable },
-  nodes: { title: '集群与算力', subtitle: '异构 GPU/国产 NPU 算力池、一致性哈希与 10万+ 流压测', group: '平台与算力', icon: Server },
+  overview: { title: '总览', group: '工作台', icon: LayoutDashboard },
+  playground: { title: '推理实验室', group: '工作台', icon: Sparkles },
+  pipelines: { title: '流程编排', group: '编排与视觉', icon: Workflow },
+  streams: { title: '视频流', group: '编排与视觉', icon: Cctv },
+  models: { title: '模型与引擎', group: '资产中心', icon: Boxes },
+  algorithms: { title: '算法与插件', group: '资产中心', icon: Cpu },
+  knowledge: { title: '知识库', group: '资产中心', icon: BookOpen },
+  platform: { title: '开放平台', group: '平台与算力', icon: Cable },
+  nodes: { title: '集群算力', group: '平台与算力', icon: Server },
 }
 
 const NAV_GROUPS: { label: string; items: PageId[] }[] = [
@@ -125,9 +123,14 @@ function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const typing = target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setSpotlightOpen((v) => !v)
+      } else if (!typing && e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault()
+        setSpotlightOpen(true)
       }
     }
     window.addEventListener('keydown', onKey)
@@ -156,7 +159,7 @@ function App() {
 
   useEffect(() => {
     if (!toast) return
-    const t = setTimeout(() => setToast(null), 3200)
+    const t = setTimeout(() => setToast(null), 2800)
     return () => clearTimeout(t)
   }, [toast])
 
@@ -221,40 +224,49 @@ function App() {
       id: `page:${id}`,
       label: PAGE_META[id].title,
       meta: PAGE_META[id].group,
-      keywords: `${id} ${PAGE_META[id].subtitle}`,
+      keywords: id,
       run: () => navigate('#' + id),
     }))
     list.push(
-      { id: 'theme:light', label: '切换至浅色外观', meta: '外观', keywords: 'light theme', run: () => setTheme('light') },
-      { id: 'theme:dark', label: '切换至深色外观', meta: '外观', keywords: 'dark theme', run: () => setTheme('dark') },
-      { id: 'theme:system', label: '外观跟随系统', meta: '外观', keywords: 'auto system theme', run: () => setTheme('system') },
-      { id: 'action:refresh', label: '立即刷新平台数据', meta: '操作', keywords: 'sync reload', run: refresh },
+      { id: 'theme:light', label: '浅色主题', meta: '外观', keywords: 'light', run: () => setTheme('light') },
+      { id: 'theme:dark', label: '深色主题', meta: '外观', keywords: 'dark', run: () => setTheme('dark') },
+      { id: 'theme:system', label: '跟随系统', meta: '外观', keywords: 'auto system', run: () => setTheme('system') },
+      { id: 'action:refresh', label: '刷新数据', meta: '操作', keywords: 'sync reload', run: refresh },
     )
     if (data) {
       for (const p of data.pipelines) {
         list.push({
           id: `pipe:${p.id}`,
-          label: `打开流程 · ${p.name}`,
-          meta: p.id,
-          keywords: 'pipeline flow',
+          label: p.name,
+          meta: '流程',
+          keywords: `${p.id} pipeline`,
           run: () => navigate('#pipelines/' + p.id),
         })
       }
       for (const m of data.models) {
         list.push({
           id: `model:${m.id}`,
-          label: `模型 · ${m.name}`,
+          label: m.name,
           meta: m.engine,
-          keywords: `${m.id} playground`,
+          keywords: `${m.id} model playground`,
           run: () => navigate('#playground/' + m.id),
+        })
+      }
+      for (const a of data.algorithms) {
+        list.push({
+          id: `algo:${a.id}`,
+          label: a.name,
+          meta: '算法',
+          keywords: `${a.id} ${a.engine}`,
+          run: () => navigate('#algorithms'),
         })
       }
       for (const kb of data['knowledge-bases']) {
         list.push({
           id: `kb:${kb.id}`,
-          label: `知识库 · ${kb.name}`,
-          meta: kb.id,
-          keywords: 'knowledge rag',
+          label: kb.name,
+          meta: '知识库',
+          keywords: `${kb.id} kb`,
           run: () => navigate('#knowledge'),
         })
       }
@@ -285,13 +297,11 @@ function App() {
       <aside className={`rail ${menu ? 'open' : ''}`} aria-label="主导航">
         <div className="rail-brand">
           <img src="/mark.svg" alt="OmniInfer" />
-          <div className="rail-brand-text">
-            <strong>OmniInfer</strong>
-            <small>Multimodal Console</small>
-          </div>
+          <strong>OmniInfer</strong>
           <button
             type="button"
             className="icon-btn rail-close"
+            style={{ marginLeft: 'auto' }}
             onClick={() => setMenu(false)}
             aria-label="关闭导航"
           >
@@ -344,25 +354,11 @@ function App() {
           </div>
 
           <div className="rail-status">
-            <span
-              className={`dot ${
-                error ? 'bad' : live === 'connected' ? 'pulse' : 'warn'
-              }`}
-            />
+            <span className={`dot ${error ? 'bad' : live === 'connected' ? 'pulse' : 'warn'}`} />
             <span>
-              {error
-                ? '控制面异常'
-                : live === 'connected'
-                  ? `实时推送 · ${onlineWorkers} 节点在线`
-                  : '正在连接实时推送'}
+              {error ? '连接异常' : live === 'connected' ? `${onlineWorkers} 节点在线` : '连接中'}
             </span>
           </div>
-
-          <a href="/openapi.json" target="_blank" rel="noreferrer" className="rail-link">
-            <Network />
-            <span>OpenAPI 3.1</span>
-            <ArrowUpRight style={{ marginLeft: 'auto', opacity: 0.55 }} />
-          </a>
         </div>
       </aside>
 
@@ -390,21 +386,17 @@ function App() {
               className="spotlight-trigger"
               onClick={() => setSpotlightOpen(true)}
             >
-              <Search style={{ width: 14, height: 14 }} />
-              <span className="hide-sm">搜索指令或资源</span>
+              <Search style={{ width: 13, height: 13 }} />
+              <span className="hide-sm">搜索</span>
               <span className="kbd hide-sm">⌘K</span>
             </button>
-            <span className="status-pill hide-sm">
-              <i className={`dot ${error ? 'bad' : data ? '' : 'warn'}`} />
-              {error ? '连接异常' : data ? '在线' : '连接中'}
-            </span>
             <button
               type="button"
               className="icon-btn btn-sm"
               disabled={pending || !token}
               onClick={refresh}
-              title="立即刷新"
-              aria-label="立即刷新"
+              title="刷新"
+              aria-label="刷新"
             >
               <RefreshCw className={pending ? 'animate-spin' : ''} />
             </button>
@@ -412,7 +404,7 @@ function App() {
               type="button"
               className="btn-sm"
               onClick={() => setAuthModal(true)}
-              aria-label="管理密钥"
+              aria-label="密钥"
             >
               <KeyRound />
               <span className="hide-sm">密钥</span>
@@ -425,11 +417,10 @@ function App() {
             <div className="auth-card">
               <div className="auth-hero">
                 <img src="/mark.svg" alt="OmniInfer" />
-                <h1 style={{ fontSize: 22 }}>连接 OmniInfer</h1>
-                <small>输入控制面管理密钥以进入多模态推理控制台</small>
+                <h1>OmniInfer</h1>
               </div>
               <Form
-                label="继续"
+                label="进入控制台"
                 submit={async (f) => {
                   const key = str(f, 'token')
                   if (!key) throw Error('请输入管理密钥')
@@ -446,7 +437,7 @@ function App() {
                     required
                     autoFocus
                     defaultValue={isLocalHost ? 'local-admin' : ''}
-                    placeholder={isLocalHost ? '默认 local-admin' : 'OMNI_ADMIN_KEY'}
+                    placeholder={isLocalHost ? 'local-admin' : 'OMNI_ADMIN_KEY'}
                   />
                 </label>
               </Form>
@@ -454,24 +445,21 @@ function App() {
           </div>
         ) : (
           <div className={`page-wrap ${page === 'pipelines' ? 'page-wide' : ''}`}>
-            <div className="page-head">
-              <div className="page-head-copy">
+            {page === 'overview' && (
+              <div className="page-head">
                 <h1>{meta.title}</h1>
-                <small>{meta.subtitle}</small>
-              </div>
-              {page === 'overview' && (
                 <div className="row">
-                  <a className="button pill" href="#playground">
+                  <a className="button btn-sm" href="#playground">
                     <Sparkles />
                     推理实验室
                   </a>
-                  <a className="button primary pill" href="#pipelines">
+                  <a className="button primary btn-sm" href="#pipelines">
                     <Workflow />
-                    打开编排画布
+                    编排画布
                   </a>
                 </div>
-              )}
-            </div>
+              </div>
+            )}
 
             {error && (
               <div className="inline-alert" role="alert">
@@ -490,9 +478,9 @@ function App() {
               <Console.Provider value={{ data, refresh, notice, live, navigate, theme, setTheme }}>
                 <Suspense
                   fallback={
-                    <div className="surface row" style={{ justifyContent: 'center', padding: 56 }}>
+                    <div className="surface row" style={{ justifyContent: 'center', padding: 48 }}>
                       <LoaderCircle className="animate-spin" />
-                      <span>正在加载编排工作区…</span>
+                      <span>加载中…</span>
                     </div>
                   }
                 >
@@ -517,9 +505,9 @@ function App() {
               </Console.Provider>
             ) : (
               !error && (
-                <div className="surface row" style={{ justifyContent: 'center', padding: 56 }}>
+                <div className="surface row" style={{ justifyContent: 'center', padding: 48 }}>
                   <LoaderCircle className="animate-spin" />
-                  <span>正在同步平台状态…</span>
+                  <span>连接中…</span>
                 </div>
               )
             )}
@@ -528,9 +516,9 @@ function App() {
       </div>
 
       {authModal && (
-        <Modal title="管理密钥" subtitle="保存在当前会话存储中" size="sm" close={() => setAuthModal(false)}>
+        <Modal title="管理密钥" size="sm" close={() => setAuthModal(false)}>
           <Form
-            label="保存并重连"
+            label="保存"
             cancel={() => setAuthModal(false)}
             submit={async (f) => {
               const key = str(f, 'token')
@@ -550,7 +538,7 @@ function App() {
                 name="token"
                 required
                 defaultValue={token}
-                placeholder={isLocalHost ? '默认 local-admin' : '输入管理密钥'}
+                placeholder={isLocalHost ? 'local-admin' : '输入管理密钥'}
               />
             </label>
           </Form>

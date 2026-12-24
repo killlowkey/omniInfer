@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   Activity,
   ArrowRight,
   Cctv,
   ChevronRight,
   Cpu,
+  Gauge,
   HardDrive,
+  Layers,
   Maximize2,
   Pencil,
   Play,
@@ -16,12 +18,15 @@ import {
   Server,
   Square,
   Workflow,
+  Zap,
 } from 'lucide-react'
 import {
+  getClusterOverview,
   getStreamSnapshot,
   pingNode,
   request,
   save,
+  type ClusterOverview,
   type Log,
   type PipelineRunResult,
   type Stream,
@@ -53,18 +58,18 @@ export const online = isWorkerOnline
 
 function summarizeEvent(e: Log, pipelines: { id: string; name: string }[]): string {
   const d = e.data
-  if (typeof d.error === 'string' && d.error) return `错误：${d.error}`
+  if (typeof d.error === 'string' && d.error) return d.error
   if (typeof d.answer === 'string' && d.answer) return d.answer.slice(0, 90)
   if (typeof d.description === 'string' && d.description) return d.description.slice(0, 90)
   if (typeof d.pipeline_id === 'string') {
     const pname = pipelines.find((p) => p.id === d.pipeline_id)?.name ?? d.pipeline_id
     if (typeof d.score === 'number') {
-      return `流程 ${pname} · 置信度 ${(d.score * 100).toFixed(1)}%`
+      return `${pname} · ${(d.score * 100).toFixed(1)}%`
     }
-    return `流程 ${pname}`
+    return pname
   }
   if (typeof d.algorithm_id === 'string' && typeof d.score === 'number') {
-    return `算法 ${d.algorithm_id} 检出 ${(d.score * 100).toFixed(1)}%`
+    return `${d.algorithm_id} · ${(d.score * 100).toFixed(1)}%`
   }
   return ''
 }
@@ -92,22 +97,21 @@ export function Logs({ short = false }: { short?: boolean }) {
     })
     .slice(0, short ? 6 : 120)
 
-  const liveLabel =
-    live === 'connected' ? '实时推送中' : live === 'reconnecting' ? '重连中' : '连接中'
+  const liveLabel = live === 'connected' ? '实时' : live === 'reconnecting' ? '重连' : '连接中'
 
   return (
     <section className="surface surface-tight">
       <div className="surface-head">
         <div className="row">
-          <h2>{short ? '实时事件流' : `告警与运行事件 (${data.events.length})`}</h2>
+          <h2>{short ? '实时事件' : `事件 (${data.events.length})`}</h2>
           <Badge tone={live === 'connected' ? 'success' : 'warning'}>
             <Radio />
             {liveLabel}
           </Badge>
         </div>
         {short && (
-          <a href="#streams" style={{ fontSize: 13 }}>
-            全部事件
+          <a href="#streams" style={{ fontSize: 12.5 }}>
+            全部
             <ChevronRight />
           </a>
         )}
@@ -119,10 +123,10 @@ export function Logs({ short = false }: { short?: boolean }) {
             {(
               [
                 ['all', '全部'],
-                ['alerts', '告警研判'],
-                ['pipelines', '流程结果'],
-                ['streams', '视频触发'],
-                ['errors', '异常失败'],
+                ['alerts', '告警'],
+                ['pipelines', '流程'],
+                ['streams', '视频'],
+                ['errors', '失败'],
               ] as const
             ).map(([k, label]) => (
               <button
@@ -141,7 +145,7 @@ export function Logs({ short = false }: { short?: boolean }) {
             <Search />
             <input
               type="search"
-              placeholder="搜索事件类型或内容"
+              placeholder="筛选事件"
               aria-label="筛选事件"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
@@ -169,7 +173,7 @@ export function Logs({ short = false }: { short?: boolean }) {
                   <span
                     className="grow"
                     style={{
-                      fontSize: 13,
+                      fontSize: 12.5,
                       color: 'var(--ink-2)',
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
@@ -179,7 +183,7 @@ export function Logs({ short = false }: { short?: boolean }) {
                     {summary}
                   </span>
                   <small title={time(e.created)}>{relativeTime(e.created)}</small>
-                  <ChevronRight style={{ color: 'var(--tertiary)' }} />
+                  <ChevronRight className="event-chevron" />
                 </summary>
                 <div className="event-detail">
                   {isRunPayload ? (
@@ -199,58 +203,112 @@ export function Logs({ short = false }: { short?: boolean }) {
 
 export function Nodes() {
   const { data, refresh, notice } = useConsole()
+  const [tab, setTab] = useState<'workers' | 'cluster'>('workers')
+  const [overview, setOverview] = useState<ClusterOverview>()
   const [latencies, setLatencies] = useState<Record<string, number>>({})
-  const onlineCount = data.nodes.filter(isWorkerOnline).length
-  const totalDevices = data.nodes.reduce((sum, n) => sum + n.devices.length, 0)
-  const uniquePlugins = [...new Set(data.nodes.flatMap((n) => n.plugins))]
+
+  const loadOverview = useCallback(async () => {
+    try {
+      setOverview(await getClusterOverview())
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadOverview()
+  }, [loadOverview, data.nodes.length])
+
+  const onlineWorkers = data.nodes.filter(isWorkerOnline).length
+  const totalOnline = overview?.online_nodes ?? onlineWorkers
+  const runningStreams = overview?.streams.running_streams ?? data.streams.filter((s) => s.running).length
+  const totalStreams = overview?.streams.total_streams ?? data.streams.length
+  const aggregateFps = overview?.streams.aggregate_fps ?? 0
+  const accelText =
+    Object.entries(overview?.accelerators ?? {})
+      .map(([k, v]) => `${k.toUpperCase()}×${v}`)
+      .join(' · ') || 'CPU'
 
   return (
     <div className="stack">
-      <ClusterScaleManager />
       <section className="kpi-grid">
         <div className="kpi-card">
           <div className="kpi-label">
             <span>在线节点</span>
             <Server />
           </div>
-          <div className="kpi-value">
-            {onlineCount} / {data.nodes.length}
-          </div>
+          <div className="kpi-value">{totalOnline}</div>
+          <div className="kpi-sub">容量 {(overview?.total_capacity ?? 0).toLocaleString()} 路</div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">
-            <span>算力设备</span>
-            <HardDrive />
+            <span>运行中视频流</span>
+            <Layers />
           </div>
-          <div className="kpi-value">{totalDevices}</div>
+          <div className="kpi-value">{runningStreams.toLocaleString()}</div>
+          <div className="kpi-sub">共 {totalStreams.toLocaleString()} 路</div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">
-            <span>已加载插件</span>
+            <span>聚合帧率</span>
+            <Gauge />
+          </div>
+          <div className="kpi-value">{aggregateFps.toLocaleString()}</div>
+          <div className="kpi-sub">FPS</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">
+            <span>算力分布</span>
             <Cpu />
           </div>
-          <div className="kpi-value">{uniquePlugins.length}</div>
-          {uniquePlugins.length > 0 && <div className="kpi-sub">{uniquePlugins.join('、')}</div>}
-        </div>
-        <div className="kpi-card" style={{ alignContent: 'center' }}>
-          <Action
-            variant="primary"
-            run={async () => {
-              const r = await request<{ plugins: string[] }>('algorithms/reload', {})
-              notice('已重载插件：' + (r.plugins.join('、') || '无'), 'success')
-              refresh()
-            }}
-            disabled={onlineCount === 0}
-          >
-            <RefreshCcw />
-            重载全部插件
-          </Action>
+          <div className="kpi-value">{Object.keys(overview?.accelerators ?? {}).length || 1}</div>
+          <div className="kpi-sub">{accelText}</div>
         </div>
       </section>
 
-      {!data.nodes.length ? (
+      <div className="row-between">
+        <div className="tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === 'workers'}
+            onClick={() => setTab('workers')}
+          >
+            <Server />
+            计算节点 ({data.nodes.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === 'cluster'}
+            onClick={() => setTab('cluster')}
+          >
+            <Zap />
+            压测与弹性池
+          </button>
+        </div>
+
+        <Action
+          size="sm"
+          run={async () => {
+            const r = await request<{ plugins: string[] }>('algorithms/reload', {})
+            notice('已重载：' + (r.plugins.join('、') || '无'), 'success')
+            refresh()
+          }}
+          disabled={onlineWorkers === 0}
+        >
+          <RefreshCcw />
+          重载插件
+        </Action>
+      </div>
+
+      {tab === 'cluster' ? (
+        <ClusterScaleManager overview={overview} onReload={loadOverview} />
+      ) : !data.nodes.length ? (
         <section className="surface">
-          <Empty title="暂无在线节点" description="运行 make run 或启动 omni-worker 后自动注册" />
+          <Empty title="暂无在线节点" />
         </section>
       ) : (
         <div className="stack">
@@ -267,7 +325,7 @@ export function Nodes() {
                       <Server />
                     </span>
                     <div>
-                      <div className="row" style={{ gap: 8 }}>
+                      <div className="row" style={{ gap: 6 }}>
                         <h2>{n.id}</h2>
                         <Badge tone={isUp ? 'success' : 'danger'}>
                           <i className={`dot ${isUp ? '' : 'bad'}`} />
@@ -276,14 +334,14 @@ export function Nodes() {
                         {latency !== undefined && <Badge tone="info">{latency} ms</Badge>}
                       </div>
                       <small className="mono">
-                        {n.url} · 心跳 {relativeTime(n.seen)}
+                        {n.url} · {relativeTime(n.seen)}
                       </small>
                     </div>
                   </div>
-                  <div className="row" style={{ gap: 16 }}>
-                    <div style={{ minWidth: 168 }}>
+                  <div className="row" style={{ gap: 14 }}>
+                    <div style={{ minWidth: 150 }}>
                       <div className="row-between" style={{ marginBottom: 4 }}>
-                        <small>CPU 负载</small>
+                        <small>负载</small>
                         <strong className="mono" style={{ fontSize: 12 }}>
                           {loadPct.toFixed(1)}%
                         </strong>
@@ -297,7 +355,7 @@ export function Nodes() {
                       run={async () => {
                         const res = await pingNode(n.id)
                         setLatencies((prev) => ({ ...prev, [n.id]: res.latency_ms }))
-                        notice(`节点 ${n.id} 响应正常（${res.latency_ms} ms）`, 'success')
+                        notice(`${n.id} · ${res.latency_ms} ms`, 'success')
                       }}
                     >
                       <Activity />
@@ -314,30 +372,27 @@ export function Nodes() {
                       </span>
                       <div className="grow">
                         <strong>{d.name}</strong>
-                        <small>设备类型 {d.kind.toUpperCase()}</small>
                       </div>
                       <Badge tone={d.kind.toLowerCase().includes('cuda') ? 'indigo' : 'neutral'}>
                         {d.kind.toUpperCase()}
                       </Badge>
-                      <span className="mono" style={{ fontSize: 13 }}>
-                        可用 {d.free_mb.toLocaleString()} MB
+                      <span className="mono" style={{ fontSize: 12.5 }}>
+                        {d.free_mb.toLocaleString()} MB
                       </span>
                     </div>
                   ))}
-                  <div className="list-row" style={{ background: 'var(--surface-2)' }}>
-                    <small style={{ fontWeight: 600, color: 'var(--ink-2)' }}>已加载插件</small>
-                    {n.plugins.length ? (
-                      <div className="row">
+                  {n.plugins.length > 0 && (
+                    <div className="list-row" style={{ background: 'var(--surface-2)' }}>
+                      <small style={{ fontWeight: 500 }}>插件</small>
+                      <div className="row" style={{ gap: 6 }}>
                         {n.plugins.map((p) => (
                           <Badge key={p} tone="info">
                             {p}
                           </Badge>
                         ))}
                       </div>
-                    ) : (
-                      <small>未发现自定义插件</small>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               </section>
             )
@@ -362,7 +417,7 @@ function StreamStage({
   const detections = snapshot?.detections ?? []
 
   return (
-    <div className="stream-stage" style={large ? { aspectRatio: '16 / 9', borderRadius: 14 } : undefined}>
+    <div className="stream-stage" style={large ? { aspectRatio: '16 / 9', borderRadius: 10 } : undefined}>
       {imgUrl ? (
         <div
           className="stream-frame-box"
@@ -406,10 +461,10 @@ function StreamStage({
             })}
         </div>
       ) : (
-        <div style={{ textAlign: 'center', color: '#8e8e93', display: 'grid', gap: 6, justifyItems: 'center' }}>
-          <Cctv style={{ width: 26, height: 26, opacity: 0.6 }} />
-          <small style={{ color: '#8e8e93' }}>
-            {stream.running ? '正在等待首帧画面…' : '视频流未启动'}
+        <div style={{ textAlign: 'center', color: '#64748b', display: 'grid', gap: 6, justifyItems: 'center' }}>
+          <Cctv style={{ width: 24, height: 24, opacity: 0.6 }} />
+          <small style={{ color: '#94a3b8' }}>
+            {stream.running ? '等待首帧…' : '已停止'}
           </small>
         </div>
       )}
@@ -417,13 +472,13 @@ function StreamStage({
       <div className="stream-hud-top">
         <span className="stream-hud-pill">
           <i className={`dot ${stream.running ? 'pulse' : 'muted'}`} />
-          {stream.running ? 'LIVE' : '已停止'}
+          {stream.running ? 'LIVE' : 'OFF'}
         </span>
         {stream.running && snapshot && (
           <span className="stream-hud-pill mono">
             {snapshot.error
-              ? `异常 ${snapshot.error}`
-              : `帧 ${snapshot.frames_sampled ?? 0} · 触发 ${snapshot.triggers ?? 0}`}
+              ? snapshot.error
+              : `${snapshot.frames_sampled ?? 0}f / ${snapshot.triggers ?? 0} trig`}
           </span>
         )}
       </div>
@@ -454,7 +509,7 @@ function StreamCard({
         const snap = await getStreamSnapshot(stream.id, ctrl.signal)
         if (!ctrl.signal.aborted) setSnapshot(snap)
       } catch {
-        // ignore transient poll errors
+        // ignore
       }
     }
     void pull()
@@ -475,22 +530,21 @@ function StreamCard({
       <StreamStage stream={stream} snapshot={snapshot} />
       <div className="stream-card-body">
         <div className="row-between">
-          <div>
-            <div className="row" style={{ gap: 8 }}>
+          <div style={{ minWidth: 0 }}>
+            <div className="row" style={{ gap: 6 }}>
               <strong>{stream.name}</strong>
               <span className="mono-pill">{stream.url}</span>
             </div>
             <small style={{ marginTop: 2 }}>
               {stream.fps} FPS · 阈值 {stream.threshold} · 冷却 {stream.cooldown}s
-              {stream.node_id ? ` · ${stream.node_id}` : ''}
             </small>
           </div>
           {stream.running && (
             <button
               type="button"
               className="icon-btn btn-sm"
-              title="放大画面"
-              aria-label="放大画面"
+              title="放大"
+              aria-label="放大"
               onClick={() => onExpand(stream, snapshot)}
             >
               <Maximize2 />
@@ -498,7 +552,7 @@ function StreamCard({
           )}
         </div>
 
-        <div className="row" style={{ gap: 6 }}>
+        <div className="row" style={{ gap: 5 }}>
           <span className="chain-chip">
             <Cpu />
             {algName}
@@ -510,28 +564,25 @@ function StreamCard({
           </a>
         </div>
 
-        <div className="row-between" style={{ paddingTop: 6, borderTop: '1px solid var(--sep)' }}>
+        <div className="row-between" style={{ paddingTop: 8, borderTop: '1px solid var(--sep)' }}>
           <Action
             size="sm"
             variant={stream.running ? 'default' : 'primary'}
             run={async () => {
               await request('streams/' + stream.id + (stream.running ? '/stop' : '/start'), {})
               refresh()
-              notice(
-                stream.running ? `已停止「${stream.name}」` : `已启动「${stream.name}」`,
-                'success',
-              )
+              notice(stream.running ? `已停止「${stream.name}」` : `已启动「${stream.name}」`, 'success')
             }}
           >
             {stream.running ? <Square style={{ width: 12, height: 12 }} /> : <Play style={{ width: 12, height: 12 }} />}
-            {stream.running ? '停止采样' : '启动采样'}
+            {stream.running ? '停止' : '启动'}
           </Action>
           <div className="row">
             <button
               type="button"
               className="btn-sm ghost"
               disabled={stream.running}
-              title={stream.running ? '请先停止再编辑' : '编辑'}
+              title={stream.running ? '需先停止' : '编辑'}
               onClick={() => onEdit(stream)}
             >
               <Pencil />
@@ -541,7 +592,7 @@ function StreamCard({
               kind="streams"
               item={stream}
               disabled={stream.running}
-              title={stream.running ? '请先停止再删除' : '删除 ' + stream.name}
+              title={stream.running ? '需先停止' : '删除'}
             />
           </div>
         </div>
@@ -552,6 +603,7 @@ function StreamCard({
 
 export function Streams() {
   const { data, refresh, notice } = useConsole()
+  const [tab, setTab] = useState<'live' | 'cluster' | 'events'>('live')
   const [item, edit] = useState<Stream | null>()
   const [urlDraft, setUrlDraft] = useState('synthetic')
   const [expanded, setExpanded] = useState<{ stream: Stream; snapshot?: StreamSnapshot }>()
@@ -561,50 +613,80 @@ export function Streams() {
     edit(target)
   }
 
+  const runningCount = data.streams.filter((s) => s.running).length
+
   return (
     <div className="stack">
       <div className="row-between">
-        <div className="row">
-          <h2>视频源 ({data.streams.length})</h2>
-          <Badge tone={data.streams.some((s) => s.running) ? 'success' : 'neutral'}>
-            运行中 {data.streams.filter((s) => s.running).length}
-          </Badge>
+        <div className="tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === 'live'}
+            onClick={() => setTab('live')}
+          >
+            <Cctv />
+            实时画面 ({runningCount}/{data.streams.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === 'cluster'}
+            onClick={() => setTab('cluster')}
+          >
+            <Layers />
+            集群通道
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === 'events'}
+            onClick={() => setTab('events')}
+          >
+            <Radio />
+            事件 ({data.events.length})
+          </button>
         </div>
-        <button type="button" className="primary pill btn-sm" onClick={() => openEditor(null)}>
+
+        <button type="button" className="primary btn-sm" onClick={() => openEditor(null)}>
           <Plus />
           新建视频流
         </button>
       </div>
 
-      {!data.streams.length ? (
-        <section className="surface">
-          <Empty
-            title="暂无视频流"
-            description="使用 synthetic 演示流或 RTSP 地址即可实时预览检测框与告警联动"
-            action={
-              <button type="button" className="primary pill" onClick={() => openEditor(null)}>
-                <Plus />
-                新建视频流
-              </button>
-            }
-          />
-        </section>
-      ) : (
-        <div className="stream-grid">
-          {data.streams.map((s) => (
-            <StreamCard
-              key={s.id}
-              stream={s}
-              onEdit={(target) => openEditor(target)}
-              onExpand={(stream, snapshot) => setExpanded({ stream, snapshot })}
+      {tab === 'live' ? (
+        !data.streams.length ? (
+          <section className="surface">
+            <Empty
+              title="暂无视频流"
+              action={
+                <button type="button" className="primary btn-sm" onClick={() => openEditor(null)}>
+                  <Plus />
+                  新建视频流
+                </button>
+              }
             />
-          ))}
-        </div>
+          </section>
+        ) : (
+          <div className="stream-grid">
+            {data.streams.map((s) => (
+              <StreamCard
+                key={s.id}
+                stream={s}
+                onEdit={(target) => openEditor(target)}
+                onExpand={(stream, snapshot) => setExpanded({ stream, snapshot })}
+              />
+            ))}
+          </div>
+        )
+      ) : tab === 'cluster' ? (
+        <ClusterStreamsExplorer />
+      ) : (
+        <Logs />
       )}
-
-      <ClusterStreamsExplorer />
-
-      <Logs />
 
       {expanded && (
         <Modal
@@ -620,7 +702,7 @@ export function Streams() {
       {item !== undefined && (
         <Modal title={item ? '编辑视频流' : '新建视频流'} close={() => edit(undefined)}>
           <Form
-            label="保存视频流"
+            label="保存"
             cancel={() => edit(undefined)}
             submit={async (f) => {
               await save('streams', {
@@ -635,34 +717,34 @@ export function Streams() {
               })
               refresh()
               edit(undefined)
-              notice('视频流配置已保存', 'success')
+              notice('已保存', 'success')
             }}
           >
-            <Identity item={item ?? undefined} idPlaceholder="如：gate-cam-01" />
+            <Identity item={item ?? undefined} idPlaceholder="gate-cam-01" />
             <label>
               <div className="row-between">
-                <span>视频流地址（支持 RTSP / GB28181 / 内置真实样本流）</span>
+                <span>视频流地址</span>
                 <div className="row" style={{ gap: 4 }}>
                   <button
                     type="button"
                     className="btn-sm ghost"
                     onClick={() => setUrlDraft('sample://cctv_pedestrians.mp4')}
                   >
-                    园区安防流
+                    安防样本
                   </button>
                   <button
                     type="button"
                     className="btn-sm ghost"
                     onClick={() => setUrlDraft('sample://worker_safety.mp4')}
                   >
-                    车间作业流
+                    车间样本
                   </button>
                   <button
                     type="button"
                     className="btn-sm ghost"
                     onClick={() => setUrlDraft('sample://factory_conveyor.mp4')}
                   >
-                    产线质检流
+                    产线样本
                   </button>
                   <button
                     type="button"
@@ -678,12 +760,12 @@ export function Streams() {
                 required
                 value={urlDraft}
                 onChange={(e) => setUrlDraft(e.target.value)}
-                placeholder="rtsp://... 或 sample://cctv_pedestrians.mp4 或 synthetic"
+                placeholder="rtsp://... 或 sample://..."
               />
             </label>
             <div className="pair">
               <label>
-                <span>初筛算法</span>
+                <span>检测算法</span>
                 <select name="algorithm" required defaultValue={item?.algorithm_id ?? 'detector'}>
                   <Options items={data.algorithms} />
                 </select>
@@ -695,7 +777,7 @@ export function Streams() {
                 </select>
               </label>
               <label>
-                <span>采样频率 (FPS)</span>
+                <span>FPS</span>
                 <input
                   name="fps"
                   type="number"
@@ -707,7 +789,7 @@ export function Streams() {
                 />
               </label>
               <label>
-                <span>告警冷却（秒）</span>
+                <span>冷却（秒）</span>
                 <input
                   name="cooldown"
                   type="number"
@@ -718,7 +800,7 @@ export function Streams() {
                 />
               </label>
               <label>
-                <span>检测触发阈值 (0~1)</span>
+                <span>触发阈值</span>
                 <input
                   name="threshold"
                   type="number"
@@ -730,7 +812,7 @@ export function Streams() {
                 />
               </label>
               <label>
-                <span>帧差变化阈值 (0 关闭)</span>
+                <span>帧差阈值</span>
                 <input
                   name="diff"
                   type="number"

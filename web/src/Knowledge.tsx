@@ -25,13 +25,13 @@ import {
 } from './ui'
 
 const QUICK_PROMPTS = [
-  '人员入侵后应如何处置？',
-  '发现烟火时的现场应急步骤是什么？',
-  '工业质检发现缺陷怎么分级与隔离？',
+  { label: '人员入侵处置', query: '人员入侵后应如何处置？' },
+  { label: '烟火应急步骤', query: '发现烟火时的现场应急步骤是什么？' },
+  { label: '缺陷分级隔离', query: '工业质检发现缺陷怎么分级与隔离？' },
 ]
 
 function ChunkList({ items, emptyText }: { items: Chunk[]; emptyText: string }) {
-  if (!items.length) return <Empty description={emptyText} />
+  if (!items.length) return <Empty title={emptyText} />
   return (
     <div>
       {items.map((c) => {
@@ -42,11 +42,11 @@ function ChunkList({ items, emptyText }: { items: Chunk[]; emptyText: string }) 
               <div className="row" style={{ gap: 6 }}>
                 <FileText style={{ color: 'var(--muted)' }} />
                 <strong>{c.title}</strong>
-                <Badge tone="neutral">片段 #{c.index + 1}</Badge>
+                <Badge tone="neutral">#{c.index + 1}</Badge>
               </div>
               {rel && (
-                <Badge tone="info" title={`RRF 混合得分 ${rel.raw}`}>
-                  匹配度 {rel.pct}
+                <Badge tone="info" title={`RRF ${rel.raw}`}>
+                  {rel.pct}
                 </Badge>
               )}
             </div>
@@ -67,7 +67,7 @@ function Documents({ base }: { base: Base }) {
   const [error, setError] = useState('')
   const [adding, setAdding] = useState(false)
   const [mode, setMode] = useState<'search' | 'ask'>('ask')
-  const [queryText, setQueryText] = useState(QUICK_PROMPTS[0])
+  const [queryText, setQueryText] = useState(QUICK_PROMPTS[0].query)
   const [chunkFilter, setChunkFilter] = useState('')
   const [answer, setAnswer] = useState<{ answer?: string; citations: Chunk[] }>()
   const [version, update] = useState(0)
@@ -107,7 +107,7 @@ function Documents({ base }: { base: Base }) {
   async function removeDoc(doc: KbDocument) {
     try {
       const res = await deleteKbDocument(base.id, doc.id)
-      notice(`已删除「${doc.title}」（${res.removed_chunks} 个片段）`, 'success')
+      notice(`已删除「${doc.title}」（${res.removed_chunks} 片段）`, 'success')
       if (selectedDoc === doc.id) setSelectedDoc('all')
       update((v) => v + 1)
     } catch (e) {
@@ -120,13 +120,13 @@ function Documents({ base }: { base: Base }) {
       <div className="stack">
         <section className="surface surface-tight">
           <div className="surface-head">
-            <div>
-              <h2>文档目录 ({docs.length})</h2>
-              <small>向量引擎：{base.embedding_model || '本地哈希混合检索'}</small>
+            <div className="row">
+              <h2>文档 ({docs.length})</h2>
+              {base.embedding_model && <Badge tone="neutral">{base.embedding_model}</Badge>}
             </div>
-            <button type="button" className="primary pill btn-sm" onClick={() => setAdding(true)}>
+            <button type="button" className="primary btn-sm" onClick={() => setAdding(true)}>
               <FilePlus />
-              导入文档
+              导入
             </button>
           </div>
 
@@ -136,11 +136,8 @@ function Documents({ base }: { base: Base }) {
                 className={`doc-item ${selectedDoc === 'all' ? 'active' : ''}`}
                 onClick={() => setSelectedDoc('all')}
               >
-                <div>
-                  <strong>全部文档</strong>
-                  <small>{items?.length ?? 0} 个知识片段</small>
-                </div>
-                <Badge tone="neutral">{docs.length} 篇</Badge>
+                <strong>全部文档</strong>
+                <Badge tone="neutral">{items?.length ?? 0} 片段</Badge>
               </div>
               {docs.map((doc) => (
                 <div
@@ -154,22 +151,12 @@ function Documents({ base }: { base: Base }) {
                       <Badge tone="neutral">{doc.chunks} 片段</Badge>
                       <small>{doc.chars} 字</small>
                     </div>
-                    <small
-                      style={{
-                        marginTop: 2,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {doc.preview}
-                    </small>
                   </div>
                   <button
                     type="button"
                     className="icon-btn danger-ghost btn-sm"
-                    title={`删除文档 ${doc.title}`}
-                    aria-label={`删除文档 ${doc.title}`}
+                    title="删除文档"
+                    aria-label={`删除 ${doc.title}`}
                     onClick={(e) => {
                       e.stopPropagation()
                       void removeDoc(doc)
@@ -181,23 +168,23 @@ function Documents({ base }: { base: Base }) {
               ))}
             </div>
           ) : (
-            <Empty description="暂无文档，点击右上角导入" />
+            <Empty title="暂无文档" />
           )}
         </section>
 
         <section className="surface surface-tight">
           <div className="toolbar">
-            <strong style={{ fontSize: 13.5 }}>
+            <strong style={{ fontSize: 13 }}>
               {selectedDoc === 'all'
-                ? `全部片段 (${filteredChunks.length})`
-                : `${docs.find((d) => d.id === selectedDoc)?.title ?? '文档'} (${filteredChunks.length})`}
+                ? `片段 (${filteredChunks.length})`
+                : `${docs.find((d) => d.id === selectedDoc)?.title ?? ''} (${filteredChunks.length})`}
             </strong>
             <div className="search-box">
               <Search />
               <input
                 type="search"
-                placeholder="筛选切片内容"
-                aria-label="筛选文档片段"
+                placeholder="筛选片段"
+                aria-label="筛选片段"
                 value={chunkFilter}
                 onChange={(e) => setChunkFilter(e.target.value)}
               />
@@ -205,7 +192,7 @@ function Documents({ base }: { base: Base }) {
           </div>
 
           {error && (
-            <div style={{ padding: 14 }}>
+            <div className="surface-body">
               <div className="inline-alert" role="alert">
                 {error}
               </div>
@@ -214,19 +201,17 @@ function Documents({ base }: { base: Base }) {
           {items ? (
             <ChunkList
               items={filteredChunks}
-              emptyText={chunkFilter ? '无匹配片段' : '暂无文档片段'}
+              emptyText={chunkFilter ? '无匹配片段' : '暂无片段'}
             />
           ) : (
-            <div style={{ padding: 28, textAlign: 'center' }}>
-              <small>正在加载文档片段…</small>
-            </div>
+            <Empty title="加载中…" />
           )}
         </section>
       </div>
 
       <section className="surface stack">
         <div className="row-between">
-          <h2>检索与问答</h2>
+          <h2>检索问答</h2>
           <div className="tabs" role="tablist">
             <button
               type="button"
@@ -239,7 +224,7 @@ function Documents({ base }: { base: Base }) {
               }}
             >
               <Sparkles />
-              知识问答
+              问答
             </button>
             <button
               type="button"
@@ -252,7 +237,7 @@ function Documents({ base }: { base: Base }) {
               }}
             >
               <Search />
-              混合检索
+              检索
             </button>
           </div>
         </div>
@@ -260,20 +245,19 @@ function Documents({ base }: { base: Base }) {
         <div className="row" style={{ gap: 6 }}>
           {QUICK_PROMPTS.map((q) => (
             <button
-              key={q}
+              key={q.label}
               type="button"
               className="btn-sm"
-              style={{ fontSize: 12 }}
-              onClick={() => setQueryText(q)}
+              onClick={() => setQueryText(q.query)}
             >
-              {q.slice(0, 12)}…
+              {q.label}
             </button>
           ))}
         </div>
 
         <Form
           key={mode}
-          label={mode === 'search' ? '执行混合检索' : '生成带引用回答'}
+          label={mode === 'search' ? '检索' : '提问'}
           submit={async (f) => {
             const body = {
               query: str(f, 'query'),
@@ -289,23 +273,28 @@ function Documents({ base }: { base: Base }) {
           }}
         >
           <label>
-            <span>测试问题</span>
+            <span>问题</span>
             <textarea
               name="query"
               value={queryText}
               onChange={(e) => setQueryText(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.currentTarget.form?.requestSubmit()
+                }
+              }}
               rows={3}
               required
             />
           </label>
           <div className={mode === 'ask' ? 'pair' : ''}>
             <label>
-              <span>召回片段数 (Top-K)</span>
+              <span>Top-K</span>
               <input name="k" type="number" min="1" max="50" defaultValue="3" required />
             </label>
             {mode === 'ask' && (
               <label>
-                <span>问答模型</span>
+                <span>模型</span>
                 <select name="model" required>
                   <Options items={chatModels} />
                 </select>
@@ -320,16 +309,16 @@ function Documents({ base }: { base: Base }) {
               <div className="result-block result-answer">
                 <div className="result-block-head">
                   <strong>回答</strong>
-                  <CopyButton text={answer.answer} label="复制" />
+                  <CopyButton text={answer.answer} />
                 </div>
                 <p className="whitespace-pre-wrap">{answer.answer}</p>
               </div>
             )}
             <div className="surface surface-tight">
               <div className="surface-head">
-                <h3>引用来源 ({answer.citations.length})</h3>
+                <h3>引用 ({answer.citations.length})</h3>
               </div>
-              <ChunkList items={answer.citations} emptyText="未检索到相关文档片段" />
+              <ChunkList items={answer.citations} emptyText="无匹配片段" />
             </div>
           </div>
         )}
@@ -338,7 +327,7 @@ function Documents({ base }: { base: Base }) {
       {adding && (
         <Modal title={`导入文档 · ${base.name}`} close={() => setAdding(false)}>
           <Form
-            label="导入并切片"
+            label="导入"
             cancel={() => setAdding(false)}
             submit={async (f) => {
               const file = f.get('file')
@@ -351,7 +340,7 @@ function Documents({ base }: { base: Base }) {
                 chunk_size: Number(f.get('size')),
                 overlap: Number(f.get('overlap')),
               })
-              notice(`已导入 ${r.chunks} 个片段`, 'success')
+              notice(`已导入 ${r.chunks} 片段`, 'success')
               setAdding(false)
               setError('')
               update((v) => v + 1)
@@ -362,20 +351,20 @@ function Documents({ base }: { base: Base }) {
               <input name="title" placeholder="留空使用文件名" />
             </label>
             <label>
-              <span>上传文件（.txt / .md / .json / .csv）</span>
+              <span>文件</span>
               <input type="file" name="file" accept=".txt,.md,.json,.csv" />
             </label>
             <label>
-              <span>或直接粘贴正文</span>
-              <textarea name="content" rows={5} placeholder="支持长文本自动按段落与句号切分…" />
+              <span>正文</span>
+              <textarea name="content" rows={5} placeholder="粘贴文本内容" />
             </label>
             <div className="pair">
               <label>
-                <span>分片长度</span>
+                <span>分片大小</span>
                 <input name="size" type="number" defaultValue="512" min="64" required />
               </label>
               <label>
-                <span>重叠长度</span>
+                <span>重叠</span>
                 <input name="overlap" type="number" defaultValue="48" min="0" required />
               </label>
             </div>
@@ -397,24 +386,21 @@ export default function Knowledge() {
     <div className="stack">
       <div className="row-between">
         <div className="kb-strip">
-          {bases.map((b) => {
-            const active = b.id === base?.id
-            return (
-              <button
-                key={b.id}
-                type="button"
-                className={`kb-pill ${active ? 'active' : ''}`}
-                onClick={() => setSelectedId(b.id)}
-              >
-                <span>{b.name}</span>
-              </button>
-            )
-          })}
+          {bases.map((b) => (
+            <button
+              key={b.id}
+              type="button"
+              className={`kb-pill ${b.id === base?.id ? 'active' : ''}`}
+              onClick={() => setSelectedId(b.id)}
+            >
+              {b.name}
+            </button>
+          ))}
         </div>
 
         <div className="row">
           {base && <Delete kind="knowledge-bases" item={base} />}
-          <button type="button" className="primary pill btn-sm" onClick={() => setCreateOpen(true)}>
+          <button type="button" className="primary btn-sm" onClick={() => setCreateOpen(true)}>
             <Plus />
             新建知识库
           </button>
@@ -428,7 +414,7 @@ export default function Knowledge() {
           <Empty
             title="暂无知识库"
             action={
-              <button type="button" className="primary pill" onClick={() => setCreateOpen(true)}>
+              <button type="button" className="primary btn-sm" onClick={() => setCreateOpen(true)}>
                 <Plus />
                 新建知识库
               </button>
@@ -453,11 +439,11 @@ export default function Knowledge() {
               notice(`已创建「${b.name}」`, 'success')
             }}
           >
-            <Identity idPlaceholder="如：factory-sop" />
+            <Identity idPlaceholder="factory-sop" />
             <label>
               <span>向量模型</span>
               <select name="model">
-                <option value="">本地哈希混合检索</option>
+                <option value="">本地混合检索</option>
                 <Options
                   items={data.models.filter((m) => m.type === 'embedding' || m.engine === 'mock')}
                 />

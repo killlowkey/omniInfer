@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type DragEvent,
   type ReactNode,
 } from 'react'
 import {
@@ -61,7 +62,6 @@ export function isWorkerOnline(n: Worker) {
   return now - n.seen <= 30 && (n.disabled_until ?? 0) <= now
 }
 
-// Convert RRF fusion score (~0.015–0.033) into an intuitive 0–100 relevance index
 export function formatRelevance(rrfScore?: number): { pct: string; raw: string } | null {
   if (rrfScore === undefined) return null
   const normalized = Math.min(99, Math.max(12, Math.round((rrfScore / 0.0328) * 100)))
@@ -72,7 +72,6 @@ export const STEP_META: Record<
   StepType,
   {
     label: string
-    desc: string
     group: 'trigger' | 'vision' | 'logic' | 'ai' | 'action'
     accent: string
     tint: string
@@ -80,67 +79,59 @@ export const STEP_META: Record<
   }
 > = {
   input: {
-    label: '流程入口',
-    desc: '接收文本问题、图像或视频抓帧',
+    label: '入口',
     group: 'trigger',
-    accent: '#0071e3',
-    tint: 'rgba(0, 113, 227, 0.12)',
+    accent: '#0f62fe',
+    tint: 'rgba(15, 98, 254, 0.12)',
     icon: Play,
   },
   algorithm: {
     label: '算法检测',
-    desc: '调用视觉权重、插件或远程接口',
     group: 'vision',
-    accent: '#0a84ff',
-    tint: 'rgba(10, 132, 255, 0.12)',
+    accent: '#0284c7',
+    tint: 'rgba(2, 132, 199, 0.12)',
     icon: ScanLine,
   },
   roi_crop: {
     label: '目标裁剪',
-    desc: '按主检测框裁切 ROI 区域供复核',
     group: 'vision',
-    accent: '#32ade6',
-    tint: 'rgba(50, 173, 230, 0.14)',
+    accent: '#0d9488',
+    tint: 'rgba(13, 148, 136, 0.13)',
     icon: Crop,
   },
   condition: {
     label: '条件分支',
-    desc: '按置信度或复核结论分流路径',
     group: 'logic',
-    accent: '#ff9500',
-    tint: 'rgba(255, 149, 0, 0.14)',
+    accent: '#d97706',
+    tint: 'rgba(217, 119, 6, 0.13)',
     icon: GitBranch,
   },
   kb_retrieve: {
     label: '知识检索',
-    desc: '混合检索 SOP 文档并注入上下文',
     group: 'ai',
-    accent: '#30b0c7',
-    tint: 'rgba(48, 176, 199, 0.14)',
+    accent: '#0891b2',
+    tint: 'rgba(8, 145, 178, 0.13)',
     icon: Database,
   },
   vlm_analyze: {
     label: '视觉复核',
-    desc: '多模态大模型研判画面并输出结论',
     group: 'ai',
-    accent: '#5856d6',
-    tint: 'rgba(88, 86, 214, 0.14)',
+    accent: '#4f46e5',
+    tint: 'rgba(79, 70, 229, 0.13)',
     icon: Eye,
   },
   llm_reason: {
     label: '大模型总结',
-    desc: '结合检测结果与制度文档给出建议',
     group: 'ai',
-    accent: '#af52de',
-    tint: 'rgba(175, 82, 222, 0.13)',
+    accent: '#7c3aed',
+    tint: 'rgba(124, 58, 237, 0.13)',
     icon: BrainCircuit,
   },
   webhook_push: {
     label: '回调推送',
-    desc: '签名推送至业务系统或 IM 机器人',
     group: 'action',
-    accent: '#34c759',
-    tint: 'rgba(52, 199, 89, 0.14)',
+    accent: '#059669',
+    tint: 'rgba(5, 150, 105, 0.13)',
     icon: Webhook,
   },
 }
@@ -204,24 +195,24 @@ export const ENGINE_LABEL: Record<string, string> = {
 export const MODEL_TYPE_LABEL: Record<string, string> = {
   llm: 'LLM',
   vlm: 'VLM',
-  cv: 'CV 视觉',
+  cv: 'CV',
   embedding: 'Embedding',
 }
 
 export const WEBHOOK_FORMAT_LABEL: Record<string, string> = {
-  json: '通用 JSON',
-  dingtalk: '钉钉机器人',
-  feishu: '飞书机器人',
+  json: 'JSON',
+  dingtalk: '钉钉',
+  feishu: '飞书',
   wecom: '企业微信',
 }
 
-export const SCOPE_META: Record<string, { label: string; desc: string }> = {
-  chat: { label: '对话推理', desc: '/v1/chat/completions 与 /v1/messages' },
-  embed: { label: '向量嵌入', desc: '/v1/embeddings' },
-  kb: { label: '知识检索', desc: '/open/v1/kb/{id}/search' },
-  infer: { label: '算法调用', desc: '/open/v1/algorithms/{id}/infer' },
-  run: { label: '同步流程', desc: '/open/v1/pipelines/{id}/run' },
-  jobs: { label: '异步任务', desc: '/open/v1/jobs 提交与查询' },
+export const SCOPE_META: Record<string, { label: string }> = {
+  chat: { label: '对话推理' },
+  embed: { label: '向量嵌入' },
+  kb: { label: '知识检索' },
+  infer: { label: '算法调用' },
+  run: { label: '同步流程' },
+  jobs: { label: '异步任务' },
 }
 
 export function eventLabel(name: string) {
@@ -232,9 +223,9 @@ export function relativeTime(sec: number) {
   if (!sec) return '—'
   const diff = Math.max(0, Math.floor(Date.now() / 1000 - sec))
   if (diff < 5) return '刚刚'
-  if (diff < 60) return `${diff} 秒前`
-  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`
-  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`
+  if (diff < 60) return `${diff}s 前`
+  if (diff < 3600) return `${Math.floor(diff / 60)}m 前`
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h 前`
   return time(sec)
 }
 
@@ -382,7 +373,7 @@ export function Spotlight({
           <input
             autoFocus
             value={query}
-            placeholder="搜索页面、模型、流程、知识库或切换主题…"
+            placeholder="跳转页面、模型、流程、算法或切换主题…"
             onChange={(e) => {
               setQuery(e.target.value)
               setIdx(0)
@@ -423,8 +414,8 @@ export function Spotlight({
               </button>
             ))
           ) : (
-            <div style={{ padding: '24px 12px', textAlign: 'center' }}>
-              <small>没有匹配的指令或资源</small>
+            <div style={{ padding: '20px 12px', textAlign: 'center' }}>
+              <small>无匹配结果</small>
             </div>
           )}
         </div>
@@ -553,7 +544,7 @@ export function Delete({
         type="button"
         className={`icon-btn danger-ghost ${size === 'sm' ? 'btn-sm' : ''}`}
         disabled={disabled}
-        title={title ?? '删除 ' + item.name}
+        title={title ?? '删除'}
         aria-label={'删除 ' + item.name}
         onClick={() => setOpen(true)}
       >
@@ -562,7 +553,7 @@ export function Delete({
       {open && (
         <Modal title="确认删除" size="sm" close={() => !pending && setOpen(false)}>
           <p className="confirm-text">
-            确定删除 <strong>{item.name}</strong>（<code>{item.id}</code>）？此操作不可撤销。
+            删除 <strong>{item.name}</strong>（<code>{item.id}</code>）？
           </p>
           <div className="form-actions">
             <button type="button" disabled={pending} onClick={() => setOpen(false)}>
@@ -634,7 +625,7 @@ export function Options({ items }: { items: Entity[] }) {
 
 export function Identity({
   item,
-  idPlaceholder = '留空自动生成',
+  idPlaceholder = '自动生成',
 }: {
   item?: Entity
   idPlaceholder?: string
@@ -643,10 +634,10 @@ export function Identity({
     <div className="pair">
       <label>
         <span>名称</span>
-        <input name="name" required defaultValue={item?.name} placeholder="如：厂区周界检测" />
+        <input name="name" required defaultValue={item?.name} placeholder="输入名称" />
       </label>
       <label>
-        <span>唯一标识 ID</span>
+        <span>ID</span>
         <input
           name="id"
           readOnly={!!item}
@@ -664,7 +655,7 @@ export function identity(f: FormData, items: Entity[], editing?: Entity) {
   const name = str(f, 'name')
   const id = str(f, 'id')
   if (!name) throw Error('请输入名称')
-  if (!editing && id && items.some((i) => i.id === id)) throw Error('该标识 ID 已存在')
+  if (!editing && id && items.some((i) => i.id === id)) throw Error('该 ID 已存在')
   return { name, id }
 }
 
@@ -688,7 +679,7 @@ export function CopyButton({ text, label = '复制' }: { text: string; label?: s
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(text)
-          notice('已复制到剪贴板', 'success')
+          notice('已复制', 'success')
         } catch {
           notice('复制失败', 'error')
         }
@@ -703,7 +694,7 @@ export function CopyButton({ text, label = '复制' }: { text: string; label?: s
 export function Json({
   value,
   collapsible = false,
-  label = '查看原始 JSON',
+  label = '原始 JSON',
 }: {
   value: unknown
   collapsible?: boolean
@@ -724,7 +715,7 @@ export function Json({
 }
 
 export function Upload({
-  label = '测试图片（可选）',
+  label = '图片',
   onPreview,
 }: {
   label?: string
@@ -732,10 +723,10 @@ export function Upload({
 }) {
   const [preview, setPreview] = useState<string>()
   const [fileName, setFileName] = useState('')
+  const [dragging, setDragging] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
-  function handleChange(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]
+  function applyFile(file?: File) {
     if (!file) {
       setPreview(undefined)
       setFileName('')
@@ -752,10 +743,42 @@ export function Upload({
     reader.readAsDataURL(file)
   }
 
+  function handleChange(e: ChangeEvent<HTMLInputElement>) {
+    applyFile(e.target.files?.[0])
+  }
+
+  function handleDrop(e: DragEvent<HTMLLabelElement>) {
+    e.preventDefault()
+    setDragging(false)
+    const file = e.dataTransfer.files?.[0]
+    if (!file || !file.type.startsWith('image/')) return
+    if (inputRef.current) {
+      const dt = new DataTransfer()
+      dt.items.add(file)
+      inputRef.current.files = dt.files
+    }
+    applyFile(file)
+  }
+
+  function clearImage(e: React.MouseEvent) {
+    e.preventDefault()
+    e.stopPropagation()
+    if (inputRef.current) inputRef.current.value = ''
+    applyFile(undefined)
+  }
+
   return (
     <div className="upload-field">
       <span className="field-label">{label}</span>
-      <label className="upload-drop">
+      <label
+        className={`upload-drop ${dragging ? 'dragging' : ''}`}
+        onDragOver={(e) => {
+          e.preventDefault()
+          setDragging(true)
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={handleDrop}
+      >
         <input
           ref={inputRef}
           type="file"
@@ -765,19 +788,24 @@ export function Upload({
         />
         {preview ? (
           <div className="upload-preview-row">
-            <img src={preview} alt="已选图片预览" className="upload-thumb" />
+            <img src={preview} alt="图片预览" className="upload-thumb" />
             <div className="grow">
-              <strong>{fileName}</strong>
-              <small>点击更换图片</small>
+              <strong style={{ fontSize: 12.5 }}>{fileName}</strong>
             </div>
+            <button
+              type="button"
+              className="icon-btn btn-sm"
+              title="清除图片"
+              aria-label="清除图片"
+              onClick={clearImage}
+            >
+              <X />
+            </button>
           </div>
         ) : (
           <div className="upload-placeholder">
             <ImagePlus />
-            <div>
-              <strong>选择图片</strong>
-              <small>JPG / PNG / WebP，最大 11 MB</small>
-            </div>
+            <strong style={{ fontSize: 12.5 }}>点击或拖入图片</strong>
           </div>
         )}
       </label>
@@ -788,7 +816,7 @@ export function Upload({
 export async function readImage(f: FormData, full = false) {
   const file = f.get('image')
   if (!(file instanceof File) || !file.size) return
-  if (file.size > 11 * 1024 * 1024) throw Error('请选择小于 11 MB 的图片')
+  if (file.size > 11 * 1024 * 1024) throw Error('图片需小于 11 MB')
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(full ? String(reader.result) : String(reader.result).split(',')[1])
@@ -813,15 +841,15 @@ export function DetectionList({
   return (
     <div className="result-block">
       <div className="result-block-head">
-        <strong>视觉检测</strong>
-        {score !== undefined && <Badge tone="info">最高置信度 {(score * 100).toFixed(1)}%</Badge>}
+        <strong>检测结果</strong>
+        {score !== undefined && <Badge tone="info">最高 {(score * 100).toFixed(1)}%</Badge>}
       </div>
       {previewUrl && (
         <div className="detect-canvas">
           <div className="detect-frame">
             <img
               src={previewUrl}
-              alt="检测结果预览"
+              alt="检测结果"
               onLoad={(e) =>
                 setImgSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })
               }
@@ -884,7 +912,7 @@ export function RunResultView({
     return (
       <div className="inline-alert" role="alert">
         <AlertCircle />
-        <span>执行失败：{error}</span>
+        <span>{error}</span>
       </div>
     )
   }
@@ -901,17 +929,17 @@ export function RunResultView({
       <div className="result-summary-bar">
         <div className="row">
           {result.filtered ? (
-            <Badge tone="neutral">规则已过滤</Badge>
+            <Badge tone="neutral">已过滤</Badge>
           ) : result.confirmed ? (
             <Badge tone="danger">
-              <ShieldAlert /> 已确认告警
+              <ShieldAlert /> 确认告警
             </Badge>
           ) : (
             <Badge tone="success">
-              <CheckCircle2 /> 执行完成
+              <CheckCircle2 /> 完成
             </Badge>
           )}
-          {totalMs > 0 && <Badge tone="neutral">耗时 {totalMs} ms</Badge>}
+          {totalMs > 0 && <Badge tone="neutral">{totalMs} ms</Badge>}
         </div>
         {result.run_id && <code className="muted-code">{result.run_id.slice(0, 12)}</code>}
       </div>
@@ -919,8 +947,8 @@ export function RunResultView({
       {result.answer && (
         <div className="result-block result-answer">
           <div className="result-block-head">
-            <strong>总结与建议</strong>
-            <CopyButton text={result.answer} label="复制" />
+            <strong>结论</strong>
+            <CopyButton text={result.answer} />
           </div>
           <p className="whitespace-pre-wrap">{result.answer}</p>
         </div>
@@ -931,7 +959,7 @@ export function RunResultView({
           <div className="result-block-head">
             <strong>视觉复核</strong>
             <Badge tone={result.confirmed ? 'danger' : 'neutral'}>
-              {result.confirmed ? '确认异常' : '未确认异常'}
+              {result.confirmed ? '确认异常' : '正常'}
             </Badge>
           </div>
           <p>{result.description}</p>
@@ -943,7 +971,7 @@ export function RunResultView({
       {citations.length > 0 && (
         <div className="result-block">
           <div className="result-block-head">
-            <strong>引用知识片段 ({citations.length})</strong>
+            <strong>引用 ({citations.length})</strong>
           </div>
           <div className="citation-list">
             {citations.map((c, idx) => {
@@ -954,7 +982,7 @@ export function RunResultView({
                     <strong>{c.title}</strong>
                     {rel && (
                       <span className="mono-pill" title={`RRF ${rel.raw}`}>
-                        匹配度 {rel.pct}
+                        {rel.pct}
                       </span>
                     )}
                   </div>
@@ -969,8 +997,7 @@ export function RunResultView({
       {trace.length > 0 && (
         <div className="result-block">
           <div className="result-block-head">
-            <strong>执行轨迹 ({trace.length} 步)</strong>
-            <small>点击节点查看产出</small>
+            <strong>轨迹 ({trace.length})</strong>
           </div>
           <div className="trace-strip">
             {trace.map((t, i) => {

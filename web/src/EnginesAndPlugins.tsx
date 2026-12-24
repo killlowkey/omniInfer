@@ -1,14 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type KeyboardEvent } from 'react'
 import {
   CheckCircle2,
-  Code2,
-  Cpu,
-  FlaskConical,
   Play,
   Plus,
   RefreshCw,
   Save,
-  Sparkles,
+  Search,
   Trash2,
 } from 'lucide-react'
 import {
@@ -42,13 +39,11 @@ from omni_worker.schemas import AlgorithmSpec
 
 
 class Plugin(AlgorithmPlugin):
-    """自定义工业检测算法插件"""
-
     name = "${name}"
-    description = "自定义目标过滤与告警逻辑"
+    description = ""
     version = "1.0.0"
     params_schema: ClassVar[dict[str, Any]] = {
-        "threshold": {"type": "number", "default": 0.3, "label": "置信度阈值"},
+        "threshold": {"type": "number", "default": 0.3, "label": "阈值"},
     }
 
     def infer(self, data: Data) -> Data:
@@ -78,23 +73,24 @@ class Plugin(AlgorithmPlugin):
         }
         if data.get("annotate") or self.spec.annotate:
             out["annotated_image"] = encode(
-                annotate_frame(frame, detections, hud_text=f"{self.name.upper()} | {len(detections)} objs")
+                annotate_frame(frame, detections, hud_text=f"{self.name.upper()} | {len(detections)}")
             )
         return out
 `
 
 const STATUS_LABEL: Record<string, { label: string; tone: 'success' | 'info' | 'warning' | 'neutral' }> = {
-  native: { label: '原生就绪', tone: 'success' },
-  onnx_compat: { label: 'ONNX 兼容就绪', tone: 'info' },
-  remote_ready: { label: 'API / 集群就绪', tone: 'info' },
-  sdk_ready: { label: 'SDK 适配就绪', tone: 'neutral' },
-  unavailable: { label: '未检测运行环境', tone: 'warning' },
+  native: { label: '原生', tone: 'success' },
+  onnx_compat: { label: 'ONNX 兼容', tone: 'info' },
+  remote_ready: { label: 'API 就绪', tone: 'info' },
+  sdk_ready: { label: 'SDK 就绪', tone: 'neutral' },
+  unavailable: { label: '未安装', tone: 'warning' },
 }
 
 export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescriptor) => void }) {
   const { refresh, notice } = useConsole()
   const [info, setInfo] = useState<EnginesResponse>()
   const [tab, setTab] = useState<'all' | 'domestic' | 'cv' | 'llm'>('all')
+  const [q, setQ] = useState('')
   const [busyId, setBusyId] = useState('')
 
   useEffect(() => {
@@ -106,10 +102,13 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
   }, [])
 
   const list = (info?.engines ?? []).filter((e) => {
-    if (tab === 'domestic') return e.domestic
-    if (tab === 'cv') return e.category === 'cv_general' || e.category === 'cv_domestic' || e.category === 'custom'
-    if (tab === 'llm') return e.category.startsWith('llm_')
-    return true
+    if (tab === 'domestic' && !e.domestic) return false
+    if (tab === 'cv' && !(e.category === 'cv_general' || e.category === 'cv_domestic' || e.category === 'custom'))
+      return false
+    if (tab === 'llm' && !e.category.startsWith('llm_')) return false
+    if (!q.trim()) return true
+    const needle = q.toLowerCase()
+    return `${e.name} ${e.id} ${e.vendor}`.toLowerCase().includes(needle)
   })
 
   async function quickCreate(eng: EngineDescriptor) {
@@ -130,11 +129,11 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
           base_url: eng.default_base_url || undefined,
           key_env: eng.default_key_env || undefined,
         })
-        notice(`已一键接入大模型引擎 ${eng.name}`, 'success')
+        notice(`已接入 ${eng.name}`, 'success')
       } else {
         await save('algorithms', {
           id: `alg-${eng.id}`.replace(/[^a-zA-Z0-9_-]/g, '-'),
-          name: `${eng.name} 检测`,
+          name: `${eng.name}`,
           engine: eng.id,
           path: eng.id === 'plugin' || eng.id === 'http' || eng.id === 'triton' ? undefined : 'weights/yolov8n.onnx',
           plugin: eng.id === 'plugin' ? 'intrusion' : undefined,
@@ -142,7 +141,7 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
           threshold: 0.28,
           annotate: true,
         })
-        notice(`已一键接入视觉引擎 ${eng.name}`, 'success')
+        notice(`已接入 ${eng.name}`, 'success')
       }
       refresh()
     } catch (e) {
@@ -154,83 +153,79 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
 
   return (
     <section className="surface surface-tight">
-      <div className="row-between" style={{ gap: 12, flexWrap: 'wrap', marginBottom: 14 }}>
-        <div>
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>全栈推理引擎生态（国际 + 国产算力）</h3>
-          <small style={{ color: 'var(--muted)' }}>
-            已打通 {info?.engines.length ?? 30}+ 款推理引擎 · 当前 Worker ORT 后端：
-            {(info?.ort_providers ?? ['CPUExecutionProvider']).join(' / ')}
-          </small>
+      <div className="toolbar">
+        <div className="row">
+          <div className="tabs" role="tablist">
+            {[
+              ['all', `全部 (${info?.engines.length ?? 0})`],
+              ['domestic', '国产'],
+              ['cv', '视觉'],
+              ['llm', '大模型'],
+            ].map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                role="tab"
+                className="tab-btn"
+                aria-selected={tab === k}
+                onClick={() => setTab(k as typeof tab)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="search-box">
+            <Search />
+            <input
+              type="search"
+              placeholder="筛选引擎"
+              aria-label="筛选引擎"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
+          </div>
         </div>
-        <div className="tabs" role="tablist">
-          {[
-            ['all', `全部 (${info?.engines.length ?? 0})`],
-            ['domestic', '国产算力与模型'],
-            ['cv', '视觉小模型引擎'],
-            ['llm', '大模型与 VLM 引擎'],
-          ].map(([k, label]) => (
-            <button
-              key={k}
-              type="button"
-              role="tab"
-              className="tab-btn"
-              aria-selected={tab === k}
-              onClick={() => setTab(k as typeof tab)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        {info?.ort_providers?.length ? (
+          <span className="mono-pill">{info.ort_providers.join(' / ')}</span>
+        ) : null}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 12 }}>
-        {list.map((eng) => {
-          const st = STATUS_LABEL[eng.runtime_status] ?? STATUS_LABEL.sdk_ready
-          return (
-            <div
-              key={eng.id}
-              style={{
-                border: '1px solid var(--sep)',
-                borderRadius: 12,
-                padding: 14,
-                background: 'var(--surface-2)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 14 }}>{eng.name}</div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>{eng.vendor}</div>
+      <div className="surface-body">
+        <div className="engine-grid">
+          {list.map((eng) => {
+            const st = STATUS_LABEL[eng.runtime_status] ?? STATUS_LABEL.sdk_ready
+            return (
+              <div key={eng.id} className="engine-card">
+                <div className="row-between" style={{ alignItems: 'flex-start' }}>
+                  <div style={{ minWidth: 0 }}>
+                    <strong style={{ fontSize: 13.5, display: 'block' }}>{eng.name}</strong>
+                    <small>{eng.vendor}</small>
+                  </div>
+                  <div className="row" style={{ gap: 4 }}>
+                    {eng.domestic && <Badge tone="warning">国产</Badge>}
+                    <Badge tone={st.tone}>{st.label}</Badge>
+                  </div>
                 </div>
-                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                  {eng.domestic && <Badge tone="warning">国产</Badge>}
-                  <Badge tone={st.tone}>{st.label}</Badge>
+                <div className="row-between" style={{ marginTop: 'auto' }}>
+                  <span className="muted-code">
+                    {eng.weight_exts?.length
+                      ? eng.weight_exts.slice(0, 3).join(' ')
+                      : eng.default_key_env || '本地'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    disabled={busyId === eng.id}
+                    onClick={() => void quickCreate(eng)}
+                  >
+                    <Plus />
+                    {busyId === eng.id ? '接入中' : '接入'}
+                  </button>
                 </div>
               </div>
-              <div style={{ fontSize: 12, color: 'var(--ink-2)', lineHeight: 1.5, flex: 1 }}>
-                {eng.description}
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, paddingTop: 4 }}>
-                <span style={{ fontSize: 11, color: 'var(--tertiary)' }}>
-                  {eng.weight_exts?.length
-                    ? eng.weight_exts.join(' ')
-                    : eng.default_key_env || '免密钥 / 本地'}
-                </span>
-                <button
-                  type="button"
-                  className="btn-sm"
-                  disabled={busyId === eng.id}
-                  onClick={() => void quickCreate(eng)}
-                >
-                  <Plus size={13} />
-                  {busyId === eng.id ? '接入中…' : '一键接入'}
-                </button>
-              </div>
-            </div>
-          )
-        })}
+            )
+          })}
+        </div>
       </div>
     </section>
   )
@@ -245,11 +240,12 @@ export function PluginStudio() {
   const [creating, setCreating] = useState(false)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const [samples, setSamples] = useState<SampleImage[]>([])
   const [sampleUrl, setSampleUrl] = useState('/samples/street_bus.jpg')
   const [testOut, setTestOut] = useState<InferResult>()
 
-  const loadAll = async () => {
+  const loadAll = useCallback(async () => {
     try {
       const list = await listPlugins()
       setPlugins(list)
@@ -258,9 +254,9 @@ export function PluginStudio() {
         setCode(list[0].code)
       }
     } catch {
-      // worker may be booting
+      // ignore
     }
-  }
+  }, [selected])
 
   useEffect(() => {
     void loadAll()
@@ -272,39 +268,40 @@ export function PluginStudio() {
 
   function pickPlugin(p: PluginInfo) {
     setCreating(false)
+    setConfirmDelete(false)
     setSelected(p.name)
     setCode(p.code)
     setTestOut(undefined)
   }
 
   function startCreate() {
-    const slug = 'my_custom_algo'
+    const slug = 'custom_algo'
     setCreating(true)
+    setConfirmDelete(false)
     setNewName(slug)
     setSelected(slug)
     setCode(PLUGIN_TEMPLATE(slug))
     setTestOut(undefined)
   }
 
-  async function onSave() {
+  const onSave = useCallback(async () => {
     const targetName = (creating ? newName : selected).trim()
     if (!targetName) {
-      notice('请填写插件标识（小写字母与下划线）', 'error')
+      notice('请输入插件标识', 'error')
       return
     }
     setSaving(true)
     try {
       await savePlugin(targetName, code)
-      // Also ensure an algorithm entry exists for effortless testing
       await save('algorithms', {
         id: `plugin-${targetName}`,
-        name: `自定义插件 · ${targetName}`,
+        name: targetName,
         engine: 'plugin',
         plugin: targetName,
         threshold: 0.25,
         annotate: true,
       })
-      notice(`插件 ${targetName} 已保存并热重载生效`, 'success')
+      notice(`${targetName} 已重载`, 'success')
       setCreating(false)
       setSelected(targetName)
       await loadAll()
@@ -314,12 +311,13 @@ export function PluginStudio() {
     } finally {
       setSaving(false)
     }
-  }
+  }, [code, creating, loadAll, newName, notice, refresh, selected])
 
   async function onDelete(name: string) {
     try {
       await deletePlugin(name)
-      notice(`已删除插件 ${name}`, 'success')
+      notice(`已删除 ${name}`, 'success')
+      setConfirmDelete(false)
       setSelected('')
       setCode('')
       await loadAll()
@@ -334,10 +332,9 @@ export function PluginStudio() {
     setTesting(true)
     setTestOut(undefined)
     try {
-      // Ensure plugin algorithm exists before test
       await save('algorithms', {
         id: `plugin-${selected}`,
-        name: `自定义插件 · ${selected}`,
+        name: selected,
         engine: 'plugin',
         plugin: selected,
         threshold: 0.25,
@@ -349,7 +346,7 @@ export function PluginStudio() {
         annotate: true,
       })
       setTestOut(res)
-      notice(`试跑完成：检出 ${res.detections.length} 个目标`, 'success')
+      notice(`检出 ${res.detections.length} 个目标`, 'success')
     } catch (e) {
       notice(e instanceof Error ? e.message : String(e), 'error')
     } finally {
@@ -357,128 +354,122 @@ export function PluginStudio() {
     }
   }
 
+  function handleEditorKey(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault()
+      void onSave()
+      return
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      const el = e.currentTarget
+      const start = el.selectionStart
+      const end = el.selectionEnd
+      const next = code.slice(0, start) + '    ' + code.slice(end)
+      setCode(next)
+      requestAnimationFrame(() => {
+        el.selectionStart = el.selectionEnd = start + 4
+      })
+    }
+  }
+
+  const builtin = ['intrusion', 'ppe_safety', 'fire_smoke', 'traffic_count', 'defect_inspect']
+
   return (
     <section className="surface surface-tight">
-      <div className="row-between" style={{ gap: 12, flexWrap: 'wrap', marginBottom: 14 }}>
-        <div>
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Code2 size={18} />
-            自定义算法插件工作台（在线编写 · 安全校验 · 零停机热重载）
-          </h3>
-          <small style={{ color: 'var(--muted)' }}>
-            内置安全帽劳保、烟火融合、区域入侵、交通车流、工业缺陷等插件，支持任意扩展 Python 前后处理逻辑
-          </small>
-        </div>
+      <div className="toolbar">
         <div className="row">
-          <button type="button" className="btn-sm" onClick={() => void loadAll()}>
-            <RefreshCw size={14} /> 刷新插件
+          {creating ? (
+            <input
+              value={newName}
+              onChange={(e) => {
+                const val = e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '')
+                setNewName(val)
+                setSelected(val)
+              }}
+              placeholder="插件标识 (snake_case)"
+              style={{ maxWidth: 200 }}
+            />
+          ) : (
+            <Badge tone="info">{selected || '未选择'}</Badge>
+          )}
+          <select
+            value={sampleUrl}
+            onChange={(e) => setSampleUrl(e.target.value)}
+            style={{ maxWidth: 180 }}
+            aria-label="测试样本"
+          >
+            {samples.map((s) => (
+              <option key={s.id} value={s.url}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="row">
+          <button type="button" className="btn-sm ghost" onClick={() => void loadAll()} title="刷新">
+            <RefreshCw />
           </button>
-          <button type="button" className="primary pill btn-sm" onClick={startCreate}>
-            <Plus size={14} /> 新建自定义插件
+          <button type="button" className="btn-sm" onClick={startCreate}>
+            <Plus /> 新建
           </button>
+          <button type="button" className="btn-sm" onClick={() => void onDryRun()} disabled={testing || !selected}>
+            <Play /> {testing ? '运行中…' : '试跑'}
+          </button>
+          <button type="button" className="primary btn-sm" onClick={() => void onSave()} disabled={saving}>
+            <Save /> {saving ? '重载中…' : '保存重载'}
+          </button>
+          {!creating && selected && !builtin.includes(selected) && (
+            confirmDelete ? (
+              <button type="button" className="danger btn-sm" onClick={() => void onDelete(selected)}>
+                确认删除
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="icon-btn danger-ghost btn-sm"
+                title="删除插件"
+                onClick={() => setConfirmDelete(true)}
+              >
+                <Trash2 />
+              </button>
+            )
+          )}
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '230px minmax(0, 1fr)', gap: 14 }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div className="surface-body plugin-grid">
+        <div className="stack-sm" style={{ gap: 6 }}>
           {plugins.map((p) => (
             <button
               key={p.name}
               type="button"
+              className={`plugin-item ${selected === p.name && !creating ? 'active' : ''}`}
               onClick={() => pickPlugin(p)}
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'stretch',
-                gap: 4,
-                width: '100%',
-                height: 'auto',
-                whiteSpace: 'normal',
-                textAlign: 'left',
-                padding: '10px 12px',
-                borderRadius: 10,
-                border: `1px solid ${selected === p.name && !creating ? 'var(--accent)' : 'var(--sep)'}`,
-                background: selected === p.name && !creating ? 'var(--accent-soft)' : 'var(--surface-2)',
-                color: 'var(--ink)',
-                cursor: 'pointer',
-              }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <strong style={{ fontSize: 13 }}>{p.name}</strong>
-                <span style={{ fontSize: 11, color: 'var(--muted)' }}>v{p.version}</span>
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
-                {p.description || 'Python 算法插件'}
-              </div>
+              <strong style={{ fontSize: 12.5 }}>{p.name}</strong>
+              <small>v{p.version}</small>
             </button>
           ))}
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            {creating ? (
-              <input
-                value={newName}
-                onChange={(e) => {
-                  const val = e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '')
-                  setNewName(val)
-                  setSelected(val)
-                }}
-                placeholder="插件标识（如 helmet_v2）"
-                style={{ maxWidth: 220 }}
-              />
-            ) : (
-              <Badge tone="info">插件：{selected || '未选择'}</Badge>
-            )}
-            <select
-              value={sampleUrl}
-              onChange={(e) => setSampleUrl(e.target.value)}
-              style={{ maxWidth: 210 }}
-              aria-label="选择测试样本"
-            >
-              {samples.map((s) => (
-                <option key={s.id} value={s.url}>
-                  测试图：{s.name}
-                </option>
-              ))}
-            </select>
-            <button type="button" className="primary btn-sm" onClick={() => void onSave()} disabled={saving}>
-              <Save size={14} /> {saving ? '重载中…' : '保存并热重载'}
-            </button>
-            <button type="button" className="btn-sm" onClick={() => void onDryRun()} disabled={testing || !selected}>
-              <Play size={14} /> {testing ? '推理中…' : '真实素材试跑'}
-            </button>
-            {!creating && selected && !['intrusion', 'ppe_safety', 'fire_smoke', 'traffic_count', 'defect_inspect'].includes(selected) && (
-              <button type="button" className="btn-sm ghost" onClick={() => void onDelete(selected)}>
-                <Trash2 size={14} /> 删除
-              </button>
-            )}
-          </div>
-
+        <div className="stack-sm">
           <textarea
+            className="code-editor"
             value={code}
             onChange={(e) => setCode(e.target.value)}
+            onKeyDown={handleEditorKey}
             spellCheck={false}
-            style={{
-              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-              fontSize: 12.5,
-              minHeight: 240,
-              background: 'var(--code-bg)',
-              color: 'var(--code-ink)',
-              borderRadius: 10,
-              padding: 12,
-              lineHeight: 1.5,
-            }}
           />
 
           {testOut && (
             <div
+              className="vision-grid"
               style={{
-                display: 'grid',
                 gridTemplateColumns: testOut.annotated_image ? 'minmax(0, 1.2fr) minmax(0, 1fr)' : '1fr',
-                gap: 12,
                 padding: 12,
-                borderRadius: 12,
+                borderRadius: 10,
                 background: 'var(--surface-2)',
                 border: '1px solid var(--sep)',
               }}
@@ -486,16 +477,16 @@ export function PluginStudio() {
               {testOut.annotated_image && (
                 <img
                   src={`data:image/jpeg;base64,${testOut.annotated_image}`}
-                  alt="插件试跑标注结果"
-                  style={{ width: '100%', borderRadius: 8, objectFit: 'contain', maxHeight: 300, background: '#111' }}
+                  alt="试跑结果"
+                  style={{ width: '100%', borderRadius: 8, objectFit: 'contain', maxHeight: 280, background: 'var(--stage-bg)' }}
                 />
               )}
-              <div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+              <div className="stack-sm">
+                <div className="row" style={{ gap: 6 }}>
                   <Badge tone="success">
-                    <CheckCircle2 size={12} /> 检出 {testOut.detections.length} 个目标
+                    <CheckCircle2 /> {testOut.detections.length} 目标
                   </Badge>
-                  <Badge tone="info">最高分 {(testOut.score * 100).toFixed(1)}%</Badge>
+                  <Badge tone="info">{(testOut.score * 100).toFixed(1)}%</Badge>
                   {testOut.engine && <Badge tone="neutral">{ENGINE_LABEL[testOut.engine] ?? testOut.engine}</Badge>}
                 </div>
                 <DetectionList detections={testOut.detections} score={testOut.score} />
@@ -507,5 +498,3 @@ export function PluginStudio() {
     </section>
   )
 }
-
-export { Cpu, FlaskConical, Sparkles }

@@ -3,8 +3,6 @@ import {
   Activity,
   BookOpen,
   ChevronRight,
-  Cpu,
-  Eye,
   Layers,
   PackageCheck,
   Play,
@@ -53,7 +51,7 @@ function QuickRunDrawer({ pipeline, close }: { pipeline: Pipeline; close: () => 
   return (
     <Drawer title={`试跑 · ${pipeline.name}`} subtitle={pipeline.id} close={close}>
       <Form
-        label="执行流程"
+        label="运行"
         cancel={close}
         submit={async (f) => {
           setResult(undefined)
@@ -63,14 +61,14 @@ function QuickRunDrawer({ pipeline, close }: { pipeline: Pipeline; close: () => 
           })
           setResult(out)
           refresh()
-          notice('流程执行完成', 'success')
+          notice('执行完成', 'success')
         }}
       >
         <label>
-          <span>输入内容</span>
+          <span>输入</span>
           <textarea name="query" defaultValue={defaultQuery} />
         </label>
-        {needsImage && <Upload label="输入图片" onPreview={setPreview} />}
+        {needsImage && <Upload label="图片" onPreview={setPreview} />}
       </Form>
       {result && <RunResultView result={result} previewUrl={preview} />}
     </Drawer>
@@ -116,10 +114,9 @@ export default function Overview() {
 
   const recentRuns = data.runs.slice(0, 6)
 
-  // Build 12-bucket recent activity spark chart from runs & events
   const activityBuckets = useMemo(() => {
     const nowSec = Math.floor(Date.now() / 1000)
-    const bucketSec = 300 // 5 min per bucket = last 60 min
+    const bucketSec = 300
     const counts = Array.from({ length: 12 }, (_, i) => {
       const end = nowSec - (11 - i) * bucketSec
       const start = end - bucketSec
@@ -139,103 +136,71 @@ export default function Overview() {
     <div className="stack">
       {onlineNodes === 0 && (
         <div className="warn-banner">
-          <span>当前没有在线的 Worker 计算节点，推理与视频流任务将无法调度</span>
+          <span>暂无在线计算节点</span>
           <a className="button btn-sm" href="#nodes">
-            查看计算节点
+            节点管理
           </a>
         </div>
       )}
 
-      <section className="kpi-grid" aria-label="核心运行指标">
+      <section className="kpi-grid" aria-label="运行指标">
         <a className="kpi-card" href="#streams">
           <div className="kpi-label">
-            <span>集群并发视频流</span>
+            <span>并发视频流</span>
             <Layers />
           </div>
           <div className="kpi-value">{runningStreams.toLocaleString()}</div>
           <div className="kpi-sub">
-            共 {totalStreams.toLocaleString()} 路 · 聚合 {aggregateFps.toLocaleString()} FPS
+            共 {totalStreams.toLocaleString()} 路 / {aggregateFps.toLocaleString()} FPS
           </div>
         </a>
 
         <a className="kpi-card" href="#nodes">
           <div className="kpi-label">
-            <span>在线算力集群</span>
+            <span>在线节点</span>
             <Server />
           </div>
           <div className="kpi-value">{onlineNodes}</div>
           <div className="kpi-sub">
-            容量 {(cluster?.total_capacity ?? 10000).toLocaleString()} 路 · 64 分片一致性哈希
+            容量 {(cluster?.total_capacity ?? 10000).toLocaleString()} 路
           </div>
         </a>
 
         <a className="kpi-card" href="#models">
           <div className="kpi-label">
-            <span>大小模型推理调用</span>
+            <span>推理调用</span>
             <Activity />
           </div>
           <div className="kpi-value">{totalCalls.toLocaleString()}</div>
           <div className="kpi-sub">
-            对话 {chatCalls} · 算法 {algoCalls} · 已打通 30+ 引擎
+            对话 {chatCalls} / 算法 {algoCalls}
           </div>
         </a>
 
         <a className="kpi-card" href="#platform">
           <div className="kpi-label">
-            <span>告警与回调送达</span>
+            <span>回调送达</span>
             <PackageCheck />
           </div>
           <div className="kpi-value">{deliveryRate}</div>
           <div className="kpi-sub">
-            确认告警 {(m.alerts ?? 0).toLocaleString()} · 已送达 {delivered}
+            告警 {(m.alerts ?? 0).toLocaleString()} / 送达 {delivered}
           </div>
         </a>
-      </section>
-
-      <section
-        className="surface surface-tight"
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: 14,
-          flexWrap: 'wrap',
-        }}
-      >
-        <div>
-          <strong style={{ fontSize: 15 }}>3 秒快速体验 OmniInfer 工业级推理能力</strong>
-          <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>
-            开箱内置 YOLOv8n / 华为昇腾 CANN / RKNN / 5 款工业插件、真实监控与产线素材、以及 10 万路并发集群压测验证
-          </div>
-        </div>
-        <div className="row" style={{ flexWrap: 'wrap' }}>
-          <a className="button primary pill btn-sm" href="#playground">
-            <Play size={14} /> 大小模型视觉联动
-          </a>
-          <a className="button btn-sm" href="#nodes">
-            <Server size={14} /> 10万路集群验证
-          </a>
-          <a className="button btn-sm" href="#algorithms">
-            <Cpu size={14} /> 自定义算法工作台
-          </a>
-        </div>
       </section>
 
       <div className="split-wide">
         <section className="surface">
           <div className="surface-head">
-            <div>
-              <h2>推理流程 ({orderedPipelines.length})</h2>
-              <small>点「试跑」立即在侧边验证，或进入画布编排</small>
-            </div>
-            <a href="#pipelines" className="row" style={{ fontSize: 13 }}>
-              全部流程
+            <h2>推理流程 ({orderedPipelines.length})</h2>
+            <a href="#pipelines" className="row" style={{ fontSize: 12.5 }}>
+              全部
               <ChevronRight />
             </a>
           </div>
           {orderedPipelines.length ? (
             <div className="scene-list">
-              {orderedPipelines.slice(0, 5).map((p) => {
+              {orderedPipelines.slice(0, 6).map((p) => {
                 const Icon = sceneIcon(p.id)
                 return (
                   <div className="scene-card" key={p.id}>
@@ -248,14 +213,14 @@ export default function Overview() {
                           <strong>{p.name}</strong>
                           <span className="mono-pill">{p.id}</span>
                         </div>
-                        <div className="pipeline-chain" style={{ marginTop: 6 }}>
+                        <div className="pipeline-chain" style={{ marginTop: 5 }}>
                           {p.nodes.slice(0, 4).map((n, idx) => {
                             const meta = STEP_META[n.type]
                             const Glyph = meta.icon
                             return (
                               <span key={n.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                 {idx > 0 && <ChevronRight className="chain-sep" />}
-                                <span className="chain-chip" title={meta.desc}>
+                                <span className="chain-chip">
                                   <Glyph />
                                   {meta.label}
                                 </span>
@@ -271,7 +236,7 @@ export default function Overview() {
                     <div className="row" style={{ flexWrap: 'nowrap' }}>
                       <button
                         type="button"
-                        className="btn-sm primary pill"
+                        className="btn-sm primary"
                         onClick={() => setRunningPipeline(p)}
                       >
                         <Play style={{ width: 12, height: 12 }} />
@@ -289,8 +254,8 @@ export default function Overview() {
             <Empty
               title="暂无流程"
               action={
-                <a className="button primary pill" href="#pipelines">
-                  创建流程
+                <a className="button primary btn-sm" href="#pipelines">
+                  新建流程
                 </a>
               }
             />
@@ -300,23 +265,21 @@ export default function Overview() {
         <div className="stack">
           <section className="surface">
             <div className="surface-head">
-              <div>
-                <h2>近一小时活跃度</h2>
-                <small>每 5 分钟事件与执行汇总 · 共 {activityBuckets.total} 次</small>
-              </div>
+              <h2>近 1 小时活跃</h2>
+              <Badge tone="neutral">{activityBuckets.total} 次</Badge>
             </div>
-            <div className="spark-bars" aria-label="近一小时活跃趋势">
+            <div className="spark-bars" aria-label="活跃趋势">
               {activityBuckets.counts.map((b, i) => (
-                <div className="spark-col" key={i} title={`${b.label} · ${b.count} 次事件`}>
+                <div className="spark-col" key={i} title={`${b.label} · ${b.count}`}>
                   <div
                     className={`spark-bar ${b.count === 0 ? 'is-zero' : ''}`}
-                    style={{ height: b.count === 0 ? '4px' : `${Math.max(14, (b.count / activityBuckets.max) * 100)}%` }}
+                    style={{ height: b.count === 0 ? '3px' : `${Math.max(14, (b.count / activityBuckets.max) * 100)}%` }}
                   />
                   {i % 3 === 2 && <span className="spark-label">{b.label}</span>}
                 </div>
               ))}
             </div>
-            <div style={{ marginTop: 18 }}>
+            <div style={{ marginTop: 14 }}>
               <div className="dist-bar" aria-label="调用占比">
                 {totalCalls > 0 && (
                   <>
@@ -343,15 +306,15 @@ export default function Overview() {
               </div>
               <div className="dist-legend">
                 {[
-                  { label: '语言 / 多模态推理', val: chatCalls, color: 'var(--accent)' },
-                  { label: '向量嵌入检索', val: embedCalls, color: 'var(--indigo)' },
-                  { label: '视觉与算法检测', val: algoCalls, color: 'var(--ok-dot)' },
+                  { label: '语言 / 多模态', val: chatCalls, color: 'var(--accent)' },
+                  { label: '向量嵌入', val: embedCalls, color: 'var(--indigo)' },
+                  { label: '视觉算法', val: algoCalls, color: 'var(--ok-dot)' },
                 ].map((item) => (
                   <div className="dist-row" key={item.label}>
                     <span className="dist-swatch" style={{ background: item.color }} />
                     <span className="grow">{item.label}</span>
                     <strong>{item.val.toLocaleString()}</strong>
-                    <small style={{ width: 42, textAlign: 'right' }}>
+                    <small style={{ width: 38, textAlign: 'right' }}>
                       {totalCalls ? `${Math.round((item.val / totalCalls) * 100)}%` : '0%'}
                     </small>
                   </div>
@@ -373,49 +336,56 @@ export default function Overview() {
                     r.error ??
                     r.result?.answer ??
                     r.result?.description ??
-                    (r.result?.filtered ? '条件分支未命中，已过滤' : '点击查看单步轨迹')
+                    ''
                   const statusBadge = r.error ? (
                     <Badge tone="danger">失败</Badge>
                   ) : r.result?.filtered ? (
                     <Badge tone="neutral">已过滤</Badge>
                   ) : r.result?.confirmed ? (
-                    <Badge tone="danger">确认告警</Badge>
+                    <Badge tone="danger">告警</Badge>
                   ) : (
                     <Badge tone="success">成功</Badge>
                   )
                   return (
-                    <div className="list-row" key={r.id}>
+                    <div
+                      className="list-row clickable"
+                      key={r.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setInspectRun(r)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          setInspectRun(r)
+                        }
+                      }}
+                    >
                       <div className="grow">
                         <div className="row" style={{ gap: 6 }}>
                           <strong>{pname}</strong>
                           {statusBadge}
                         </div>
-                        <small
-                          style={{
-                            marginTop: 3,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {summary}
-                        </small>
+                        {summary && (
+                          <small
+                            style={{
+                              marginTop: 2,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {summary}
+                          </small>
+                        )}
                       </div>
                       <small style={{ flex: 'none' }}>{relativeTime(r.created)}</small>
-                      <button
-                        type="button"
-                        className="btn-sm ghost"
-                        onClick={() => setInspectRun(r)}
-                      >
-                        <Eye />
-                        轨迹
-                      </button>
+                      <ChevronRight style={{ color: 'var(--tertiary)' }} />
                     </div>
                   )
                 })}
               </div>
             ) : (
-              <Empty description="运行一次推理流程后将展示在此处" />
+              <Empty title="暂无执行记录" />
             )}
           </section>
         </div>
