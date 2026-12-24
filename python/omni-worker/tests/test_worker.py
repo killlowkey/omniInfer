@@ -496,3 +496,35 @@ def test_security_guards_triton_v2_and_regressions(client, tmp_path, monkeypatch
     assert r_intr.status_code == 200
     assert r_intr.json()["intrusion"] is True
     assert len(r_intr.json()["detections"]) == 1
+
+
+def test_video_overlay_infer_and_raw_snapshot(client):
+    img_b64 = encode(np.zeros((180, 320, 3), np.uint8))
+    spec = {**MOCK, "annotate": True}
+
+    # Default respects spec.annotate=True and reports frame dimensions
+    res_ann = client.post(
+        "/infer", json={"algorithm": spec, "input": {"image": img_b64}}
+    ).json()
+    assert res_ann["frame_width"] == 320 and res_ann["frame_height"] == 180
+    assert res_ann.get("annotated_image")
+
+    # Explicit annotate=False overrides spec.annotate=True for fast vector video overlay
+    res_raw = client.post(
+        "/infer",
+        json={"algorithm": spec, "input": {"image": img_b64, "annotate": False}},
+    ).json()
+    assert res_raw["frame_width"] == 320 and res_raw["frame_height"] == 180
+    assert "annotated_image" not in res_raw
+
+    # Stream snapshot returns annotated frame by default and raw frame when raw=true
+    assert client.post("/streams/start", json=STREAM).is_success
+    assert client.event.wait(4)
+    snap_ann = client.get("/streams/camera/snapshot").json()
+    snap_raw = client.get("/streams/camera/snapshot", params={"raw": "true"}).json()
+    assert snap_ann["annotated"] is True
+    assert snap_raw["annotated"] is False
+    assert snap_raw["frame_width"] == 320 and snap_raw["frame_height"] == 240
+    assert snap_raw["image"] and snap_ann["image"] and snap_raw["image"] != snap_ann["image"]
+    assert client.post("/streams/stop", json={"id": "camera"}).is_success
+

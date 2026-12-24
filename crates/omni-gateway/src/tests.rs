@@ -575,3 +575,67 @@ async fn zombie_stream_stop_url_guard_annotated_strip_and_roi_crop_guard() {
     assert_eq!(parsed["confirmed"], true);
     assert_eq!(parsed["description"], "saw {box} alert");
 }
+
+#[tokio::test]
+async fn stream_snapshot_forwards_raw_query() {
+    use axum::extract::Query;
+
+    let worker = serve(Router::new().route(
+        "/streams/{key}/snapshot",
+        get(
+            |Path(key): Path<String>, Query(q): Query<HashMap<String, String>>| async move {
+                let is_raw = q.get("raw").map(String::as_str) == Some("true");
+                Json(json!({
+                    "id": key,
+                    "running": true,
+                    "annotated": !is_raw,
+                    "frame_width": 640,
+                    "frame_height": 360,
+                    "image": if is_raw { "RAW_IMG" } else { "ANN_IMG" },
+                    "detections": []
+                }))
+            },
+        ),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id":"w_snap","seen":now(),"url":worker,"devices":[{"name":"cpu","kind":"cpu","free_mb":0}]}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "streams",
+            &json!({"id":"cam_raw","name":"Cam","url":"synthetic","fps":2.0,"threshold":0.5,"cooldown":10.0,"algorithm_id":"detector","pipeline_id":"security","running":true,"node_id":"w_snap"}),
+        )
+        .unwrap();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    let default_snap: Value = client
+        .get(format!("{base}/api/v1/streams/cam_raw/snapshot"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default_snap["annotated"], true);
+    assert_eq!(default_snap["image"], "ANN_IMG");
+
+    let raw_snap: Value = client
+        .get(format!("{base}/api/v1/streams/cam_raw/snapshot?raw=1"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(raw_snap["annotated"], false);
+    assert_eq!(raw_snap["image"], "RAW_IMG");
+}

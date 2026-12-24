@@ -508,8 +508,11 @@ async def stream_stats():
 
 
 @app.get("/streams/{key}/snapshot")
-async def stream_snapshot(key: str):
-    snap = app.state.streams.snapshot(key)
+async def stream_snapshot(
+    key: str,
+    raw: Annotated[bool, Query()] = False,
+):
+    snap = app.state.streams.snapshot(key, raw=raw)
     if snap is None:
         return Response(status_code=404)
     return snap

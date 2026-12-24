@@ -222,6 +222,7 @@ class Streams:
         self.send = send
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.snapshots: dict[str, Data] = {}
+        self.raw_images: dict[str, str] = {}
         self.mux_streams: dict[str, Stream] = {}
         self.mux_heap: list[tuple[float, str]] = []
         self.mux_task: asyncio.Task[None] | None = None
@@ -229,9 +230,13 @@ class Streams:
         self.realtime_frames: int = 0
         self.lock = asyncio.Lock()
 
-    def snapshot(self, key: str) -> Data | None:
+    def snapshot(self, key: str, *, raw: bool = False) -> Data | None:
         if key in self.snapshots:
-            return self.snapshots[key]
+            snap = dict(self.snapshots[key])
+            if raw and key in self.raw_images:
+                snap["image"] = self.raw_images[key]
+                snap["annotated"] = False
+            return snap
         if key in self.mux_streams:
             s = self.mux_streams[key]
             return {
@@ -264,6 +269,7 @@ class Streams:
 
     async def _stop(self, key: str) -> None:
         self.snapshots.pop(key, None)
+        self.raw_images.pop(key, None)
         self.mux_streams.pop(key, None)
         if task := self.tasks.pop(key, None):
             task.cancel()
@@ -408,6 +414,7 @@ class Streams:
                             s.algorithm,
                             {
                                 "image": image,
+                                "annotate": False,
                                 "roi": s.roi or s.algorithm.roi,
                                 "classes": s.classes or s.algorithm.classes,
                             },
@@ -444,11 +451,15 @@ class Streams:
                             display_image = await asyncio.to_thread(
                                 encode, annotated, 82
                             )
+                        self.raw_images[s.id] = image
                         self.snapshots[s.id] = {
                             "id": s.id,
                             "running": True,
                             "mode": "realtime",
                             "image": display_image,
+                            "annotated": bool(s.annotate),
+                            "frame_width": w,
+                            "frame_height": h,
                             "detections": tracked,
                             "score": score,
                             "latency_ms": result.get("latency_ms"),

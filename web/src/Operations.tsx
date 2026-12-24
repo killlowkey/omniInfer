@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   ArrowRight,
@@ -55,6 +55,15 @@ import {
   useConsole,
 } from './ui'
 import { ClusterScaleManager, ClusterStreamsExplorer } from './ClusterPanel'
+import {
+  DEFAULT_OVERLAY_OPTIONS,
+  DetectionOverlay,
+  OverlayControls,
+  TargetInspectorList,
+  enrichDetections,
+  filterTrackedDetections,
+  type OverlayOptions,
+} from './DetectionOverlay'
 
 const FALLBACK_SAMPLE_VIDEOS: SampleVideo[] = [
   { id: 'cctv_pedestrians', name: '安防样本', scene: '安防', url: 'sample://cctv_pedestrians.mp4', preview: '' },
@@ -416,10 +425,14 @@ function StreamStage({
   stream,
   snapshot,
   large = false,
+  overlayOptions = DEFAULT_OVERLAY_OPTIONS,
+  highlightedKey,
 }: {
   stream: Stream
   snapshot?: StreamSnapshot
   large?: boolean
+  overlayOptions?: OverlayOptions
+  highlightedKey?: string | null
 }) {
   const [size, setSize] = useState<{ w: number; h: number }>()
   useEffect(() => {
@@ -427,56 +440,46 @@ function StreamStage({
   }, [stream.id])
 
   const imgUrl = snapshot?.image ? `data:image/jpeg;base64,${snapshot.image}` : undefined
-  const detections = snapshot?.detections ?? []
-  const hasValidSize = Boolean(size && size.w > 0 && size.h > 0)
-  const renderOverlayBoxes = stream.annotate === false && hasValidSize
+  const fw = snapshot?.frame_width || size?.w || 0
+  const fh = snapshot?.frame_height || size?.h || 0
+  const enriched = useMemo(
+    () => (fw > 0 && fh > 0 ? enrichDetections(snapshot?.detections ?? [], fw, fh) : []),
+    [snapshot?.detections, fw, fh],
+  )
+  const personCount = useMemo(
+    () => enriched.filter((d) => d.category === 'person' || d.category === 'alert').length,
+    [enriched],
+  )
+  const objectCount = useMemo(
+    () => enriched.filter((d) => d.category === 'object').length,
+    [enriched],
+  )
+  const renderVectorOverlay = snapshot?.annotated !== true && fw > 0 && fh > 0
 
   return (
     <div className="stream-stage" style={large ? { aspectRatio: '16 / 9', borderRadius: 10 } : undefined}>
       {imgUrl ? (
-        <div
-          className="stream-frame-box"
-          style={
-            hasValidSize && size
-              ? {
-                  aspectRatio: `${size.w} / ${size.h}`,
-                  ...(size.w / size.h >= (large ? 16 / 9 : 16 / 10)
-                    ? { width: '100%' }
-                    : { height: '100%' }),
-                }
-              : { width: '100%', height: '100%' }
-          }
-        >
+        <div className="stream-media-wrap">
           <img
             src={imgUrl}
             alt={stream.name}
             onLoad={(e) => {
               const w = e.currentTarget.naturalWidth
               const h = e.currentTarget.naturalHeight
-              if (w > 0 && h > 0) setSize({ w, h })
+              if (w > 0 && h > 0) setSize((prev) => (prev?.w === w && prev?.h === h ? prev : { w, h }))
             }}
           />
-          {renderOverlayBoxes &&
-            size &&
-            detections.map((d, idx) => {
-              if (!d.box || d.box.length < 4) return null
-              const [x1, y1, x2, y2] = d.box
-              const left = Math.max(0, Math.min(100, (x1 / size.w) * 100))
-              const top = Math.max(0, Math.min(100, (y1 / size.h) * 100))
-              const width = Math.max(1.5, Math.min(100 - left, ((x2 - x1) / size.w) * 100))
-              const height = Math.max(1.5, Math.min(100 - top, ((y2 - y1) / size.h) * 100))
-              return (
-                <div
-                  key={idx}
-                  className="detect-box"
-                  style={{ left: `${left}%`, top: `${top}%`, width: `${width}%`, height: `${height}%` }}
-                >
-                  <span>
-                    {d.label ?? 'target'} {d.score !== undefined ? `${(d.score * 100).toFixed(0)}%` : ''}
-                  </span>
-                </div>
-              )
-            })}
+          {renderVectorOverlay && (
+            <DetectionOverlay
+              detections={enriched}
+              frameWidth={fw}
+              frameHeight={fh}
+              options={overlayOptions}
+              roi={stream.roi}
+              highlightedKey={highlightedKey}
+              compact={!large}
+            />
+          )}
         </div>
       ) : (
         <div style={{ textAlign: 'center', color: '#64748b', display: 'grid', gap: 6, justifyItems: 'center' }}>
@@ -496,7 +499,7 @@ function StreamStage({
           <span className="stream-hud-pill mono">
             {snapshot.error
               ? snapshot.error
-              : `${snapshot.frames_sampled ?? 0}f / ${snapshot.triggers ?? 0} trig`}
+              : `人体 ${personCount} · 物体 ${objectCount}${snapshot.latency_ms !== undefined ? ` · ${snapshot.latency_ms}ms` : ''} · ${snapshot.frames_sampled ?? 0}f`}
           </span>
         )}
       </div>
@@ -522,23 +525,27 @@ function StreamCard({
       return
     }
     const ctrl = new AbortController()
-    const pull = async () => {
-      try {
-        const snap = await getStreamSnapshot(stream.id, ctrl.signal)
-        if (!ctrl.signal.aborted) setSnapshot(snap)
-      } catch {
-        // ignore
+    let timer: number | undefined
+    const delayMs = Math.max(180, Math.min(500, Math.round(1000 / Math.max(1, stream.fps || 2))))
+    const loop = async () => {
+      if (!document.hidden) {
+        try {
+          const snap = await getStreamSnapshot(stream.id, ctrl.signal, true)
+          if (!ctrl.signal.aborted) setSnapshot(snap)
+        } catch {
+          // ignore transient poll failures
+        }
+      }
+      if (!ctrl.signal.aborted) {
+        timer = window.setTimeout(() => void loop(), delayMs)
       }
     }
-    void pull()
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void pull()
-    }, 1200)
+    void loop()
     return () => {
       ctrl.abort()
-      clearInterval(timer)
+      if (timer !== undefined) clearTimeout(timer)
     }
-  }, [stream.id, stream.running])
+  }, [stream.id, stream.running, stream.fps])
 
   const algName = data.algorithms.find((a) => a.id === stream.algorithm_id)?.name ?? stream.algorithm_id
   const pipeName = data.pipelines.find((p) => p.id === stream.pipeline_id)?.name ?? stream.pipeline_id
@@ -621,6 +628,8 @@ function StreamCard({
 
 function ExpandedStreamModal({ stream, close }: { stream: Stream; close: () => void }) {
   const [snapshot, setSnapshot] = useState<StreamSnapshot>()
+  const [overlayOpts, setOverlayOpts] = useState<OverlayOptions>(DEFAULT_OVERLAY_OPTIONS)
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null)
 
   useEffect(() => {
     if (!stream.running) {
@@ -628,23 +637,38 @@ function ExpandedStreamModal({ stream, close }: { stream: Stream; close: () => v
       return
     }
     const ctrl = new AbortController()
-    const pull = async () => {
-      try {
-        const snap = await getStreamSnapshot(stream.id, ctrl.signal)
-        if (!ctrl.signal.aborted) setSnapshot(snap)
-      } catch {
-        // ignore
+    let timer: number | undefined
+    const delayMs = Math.max(100, Math.min(350, Math.round(1000 / Math.max(1, stream.fps || 2))))
+    const loop = async () => {
+      if (!document.hidden) {
+        try {
+          const snap = await getStreamSnapshot(stream.id, ctrl.signal, true)
+          if (!ctrl.signal.aborted) setSnapshot(snap)
+        } catch {
+          // ignore transient poll failures
+        }
+      }
+      if (!ctrl.signal.aborted) {
+        timer = window.setTimeout(() => void loop(), delayMs)
       }
     }
-    void pull()
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void pull()
-    }, 1200)
+    void loop()
     return () => {
       ctrl.abort()
-      clearInterval(timer)
+      if (timer !== undefined) clearTimeout(timer)
     }
-  }, [stream.id, stream.running])
+  }, [stream.id, stream.running, stream.fps])
+
+  const enriched = useMemo(() => {
+    const fw = snapshot?.frame_width || 1280
+    const fh = snapshot?.frame_height || 720
+    return enrichDetections(snapshot?.detections ?? [], fw, fh)
+  }, [snapshot])
+
+  const visible = useMemo(
+    () => filterTrackedDetections(enriched, overlayOpts.filterCategory),
+    [enriched, overlayOpts.filterCategory],
+  )
 
   return (
     <Modal
@@ -653,7 +677,30 @@ function ExpandedStreamModal({ stream, close }: { stream: Stream; close: () => v
       size="lg"
       close={close}
     >
-      <StreamStage stream={stream} snapshot={snapshot} large />
+      <div className="stack-sm">
+        <StreamStage
+          stream={stream}
+          snapshot={snapshot}
+          large
+          overlayOptions={overlayOpts}
+          highlightedKey={highlightedKey}
+        />
+        <OverlayControls options={overlayOpts} onChange={setOverlayOpts} />
+        <div className="stack-sm">
+          <div className="row-between">
+            <strong>实时检出目标 ({visible.length})</strong>
+            {snapshot?.latency_ms !== undefined && (
+              <Badge tone="success">{snapshot.latency_ms} ms</Badge>
+            )}
+          </div>
+          <TargetInspectorList
+            detections={visible}
+            highlightedKey={highlightedKey}
+            onHighlight={setHighlightedKey}
+            emptyText="等待目标检出…"
+          />
+        </div>
+      </div>
     </Modal>
   )
 }

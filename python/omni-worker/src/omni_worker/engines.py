@@ -473,6 +473,50 @@ def filter_detections(
     return out
 
 
+def _should_annotate(data: Data, spec: AlgorithmSpec) -> bool:
+    explicit = data.get("annotate")
+    if explicit is not None:
+        return bool(explicit)
+    return bool(spec.annotate)
+
+
+def _resolve_threshold(
+    data: Data, spec: AlgorithmSpec, default: float = 0.25
+) -> float:
+    raw = data.get("threshold")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return max(0.0, min(1.0, float(raw)))
+    return float(spec.threshold) if spec.threshold is not None else default
+
+
+PERSON_LABELS: frozenset[str] = frozenset(
+    {
+        "person",
+        "human",
+        "pedestrian",
+        "worker",
+        "people",
+        "helmet_ok",
+        "vest_ok",
+        "man",
+        "woman",
+        "child",
+    }
+)
+ALERT_LABELS: frozenset[str] = frozenset(
+    {"no_helmet", "no_vest", "fire", "smoke", "defect", "scratch", "surface_anomaly"}
+)
+
+
+def _box_color_rgb(label: str) -> tuple[int, int, int]:
+    low = label.strip().lower()
+    if low in ALERT_LABELS or low.startswith("no_"):
+        return (239, 68, 68)
+    if low in PERSON_LABELS or "person" in low or "worker" in low:
+        return (16, 185, 129)
+    return PALETTE[sum(ord(ch) for ch in label) % len(PALETTE)]
+
+
 def annotate_frame(
     frame: np.ndarray,
     detections: list[Data],
@@ -506,17 +550,34 @@ def annotate_frame(
     font_scale = max(0.45, min(0.7, min(h, w) / 960))
     for det in detections:
         x1, y1, x2, y2 = [round(float(v)) for v in det["box"]]
+        bw, bh = max(1, x2 - x1), max(1, y2 - y1)
         label = str(det["label"])
         score = float(det["score"])
-        color = PALETTE[sum(ord(ch) for ch in label) % len(PALETTE)]
+        color = _box_color_rgb(label)
         bgr = (color[2], color[1], color[0])
         cv2.rectangle(canvas, (x1, y1), (x2, y2), bgr, thickness, cv2.LINE_AA)
+        # Draw corner accent ticks for high visual clarity
+        tick = max(6, min(18, min(bw, bh) // 4))
+        tick_t = thickness + 1
+        for (px, py, dx, dy) in (
+            (x1, y1, tick, tick),
+            (x2, y1, -tick, tick),
+            (x1, y2, tick, -tick),
+            (x2, y2, -tick, -tick),
+        ):
+            cv2.line(canvas, (px, py), (px + dx, py), bgr, tick_t, cv2.LINE_AA)
+            cv2.line(canvas, (px, py), (px, py + dy), bgr, tick_t, cv2.LINE_AA)
         tid = det.get("track_id")
-        raw_caption = (
-            f"#{tid} {label} {score * 100:.0f}%"
-            if tid is not None
-            else f"{label} {score * 100:.0f}%"
-        )
+        dwell = det.get("dwell_sec")
+        parts: list[str] = []
+        if tid is not None:
+            parts.append(f"#{tid}")
+        parts.append(label)
+        parts.append(f"{score * 100:.0f}%")
+        if isinstance(dwell, (int, float)) and dwell > 0:
+            parts.append(f"{float(dwell):.1f}s")
+        parts.append(f"{bw}x{bh}")
+        raw_caption = " ".join(parts)
         caption = _ascii_hud(raw_caption) or f"{score * 100:.0f}%"
         (tw, th), baseline = cv2.getTextSize(
             caption, cv2.FONT_HERSHEY_SIMPLEX, font_scale, max(1, thickness - 1)
@@ -766,9 +827,14 @@ class OnnxEngine(InferenceEngine):
         want_annotate: bool,
         roi: list[Any] | None,
         classes: list[str] | None,
+        conf_override: float | None = None,
     ) -> Data:
         h, w = frame.shape[:2]
-        conf_thres = self.spec.threshold if self.spec.threshold is not None else 0.25
+        conf_thres = (
+            conf_override
+            if conf_override is not None
+            else (self.spec.threshold if self.spec.threshold is not None else 0.25)
+        )
         iou_thres = (
             self.spec.iou_threshold if self.spec.iou_threshold is not None else 0.45
         )
@@ -799,6 +865,8 @@ class OnnxEngine(InferenceEngine):
             if self.active_providers
             else "CPU",
             "latency_ms": round(latency_ms, 2),
+            "frame_width": w,
+            "frame_height": h,
         }
         if want_annotate:
             hud = f"{self.spec.engine.upper()} | {len(detections)} objs | {latency_ms:.1f}ms"
@@ -834,7 +902,8 @@ class OnnxEngine(InferenceEngine):
         latency_ms = (time.perf_counter() - t0) * 1000.0
         roi = data.get("roi") or self.spec.roi
         classes = data.get("classes") or self.spec.classes
-        want_annotate = bool(data.get("annotate") or self.spec.annotate)
+        want_annotate = _should_annotate(data, self.spec)
+        conf_override = _resolve_threshold(data, self.spec)
         return self._postprocess(
             np.asarray(raw_out),
             frame,
@@ -845,6 +914,7 @@ class OnnxEngine(InferenceEngine):
             want_annotate,
             roi,
             classes,
+            conf_override=conf_override,
         )
 
     def infer_batch(self, items: list[Data]) -> list[Data]:
@@ -887,9 +957,10 @@ class OnnxEngine(InferenceEngine):
                     pad_x,
                     pad_y,
                     per_ms,
-                    bool(item.get("annotate") or self.spec.annotate),
+                    _should_annotate(item, self.spec),
                     item.get("roi") or self.spec.roi,
                     item.get("classes") or self.spec.classes,
+                    conf_override=_resolve_threshold(item, self.spec),
                 )
             )
         return results
@@ -953,7 +1024,7 @@ class OpenCvDnnEngine(InferenceEngine):
             self.net.setInput(blob)
             raw_out = self.net.forward()
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        conf = self.spec.threshold if self.spec.threshold is not None else 0.25
+        conf = _resolve_threshold(data, self.spec)
         iou = self.spec.iou_threshold if self.spec.iou_threshold is not None else 0.45
         max_det = self.spec.max_det if self.spec.max_det is not None else 100
         decoded = _decode_yolo_outputs(np.asarray(raw_out), conf, iou, max_det)
@@ -980,8 +1051,10 @@ class OpenCvDnnEngine(InferenceEngine):
             "engine": "opencv_dnn",
             "runtime_mode": "native",
             "latency_ms": round(latency_ms, 2),
+            "frame_width": w,
+            "frame_height": h,
         }
-        if data.get("annotate") or self.spec.annotate:
+        if _should_annotate(data, self.spec):
             out["annotated_image"] = encode(
                 annotate_frame(
                     frame,
@@ -1097,7 +1170,7 @@ class UltralyticsEngine(InferenceEngine):
         t0 = time.perf_counter()
         frame = decode(data["image"])
         h, w = frame.shape[:2]
-        conf = self.spec.threshold if self.spec.threshold is not None else 0.25
+        conf = _resolve_threshold(data, self.spec)
         iou = self.spec.iou_threshold if self.spec.iou_threshold is not None else 0.45
         max_det = self.spec.max_det if self.spec.max_det is not None else 100
         with self.lock:
@@ -1134,8 +1207,10 @@ class UltralyticsEngine(InferenceEngine):
             "engine": "ultralytics",
             "runtime_mode": "native",
             "latency_ms": round(latency_ms, 2),
+            "frame_width": w,
+            "frame_height": h,
         }
-        if data.get("annotate") or self.spec.annotate:
+        if _should_annotate(data, self.spec):
             out["annotated_image"] = encode(
                 annotate_frame(
                     frame,
@@ -1229,7 +1304,7 @@ class TritonEngine(InferenceEngine):
                 "score": max((float(d["score"]) for d in detections), default=0.0),
                 "output_name": tensor.get("name"),
             }
-            if frame is not None and (data.get("annotate") or self.spec.annotate):
+            if frame is not None and _should_annotate(data, self.spec):
                 out["annotated_image"] = encode(
                     annotate_frame(
                         frame,
@@ -1314,7 +1389,8 @@ class HttpEngine(InferenceEngine):
 
 class MockEngine(InferenceEngine):
     def infer(self, data: Data) -> Data:
-        h, w = decode(data["image"]).shape[:2] if data.get("image") else (240, 320)
+        decoded = decode(data["image"]) if data.get("image") else None
+        h, w = decoded.shape[:2] if decoded is not None else (240, 320)
         detections: list[Data] = [
             {
                 "label": (self.spec.labels or ["person"])[0],
@@ -1322,12 +1398,16 @@ class MockEngine(InferenceEngine):
                 "box": [w // 4, h // 4, w * 3 // 4, h * 3 // 4],
             }
         ]
-        out: Data = {"detections": detections, "score": 0.95, "engine": "mock"}
-        if data.get("image") and (data.get("annotate") or self.spec.annotate):
+        out: Data = {
+            "detections": detections,
+            "score": 0.95,
+            "engine": "mock",
+            "frame_width": w,
+            "frame_height": h,
+        }
+        if decoded is not None and _should_annotate(data, self.spec):
             out["annotated_image"] = encode(
-                annotate_frame(
-                    decode(data["image"]), detections, hud_text="MOCK | 1 obj"
-                )
+                annotate_frame(decoded, detections, hud_text="MOCK | 1 obj")
             )
         return out
 

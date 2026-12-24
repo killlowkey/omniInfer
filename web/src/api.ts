@@ -111,6 +111,9 @@ export type StreamSnapshot = {
   running: boolean
   mode?: string
   image?: string | null
+  annotated?: boolean
+  frame_width?: number
+  frame_height?: number
   detections?: Detection[]
   score?: number
   latency_ms?: number
@@ -153,6 +156,8 @@ export type InferResult = {
   runtime_provider?: string
   precision?: string
   latency_ms?: number
+  frame_width?: number
+  frame_height?: number
   annotated_image?: string
   [key: string]: unknown
 }
@@ -438,8 +443,9 @@ export function remove(kind: keyof Resources, id: string) {
   return request(kind + '/' + id, undefined, undefined, 'DELETE')
 }
 
-export function getStreamSnapshot(id: string, signal?: AbortSignal) {
-  return request<StreamSnapshot>(`streams/${id}/snapshot`, undefined, signal)
+export function getStreamSnapshot(id: string, signal?: AbortSignal, raw = false) {
+  const suffix = raw ? '?raw=1' : ''
+  return request<StreamSnapshot>(`streams/${id}/snapshot${suffix}`, undefined, signal)
 }
 
 export function getEngines(signal?: AbortSignal) {

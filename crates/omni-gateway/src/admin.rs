@@ -553,7 +553,11 @@ pub async fn ping_node(State(app): State<App>, Path(key): Path<String>) -> Api {
         "latency_ms": started.elapsed().as_millis() as u64,
     })))
 }
-pub async fn stream_snapshot(State(app): State<App>, Path(key): Path<String>) -> Api {
+pub async fn stream_snapshot(
+    State(app): State<App>,
+    Path(key): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Api {
     let s = app.db.get("streams", &key)?;
     if s["running"] != true {
         return Ok(Json(json!({"id": key, "running": false})));
@@ -564,7 +568,13 @@ pub async fn stream_snapshot(State(app): State<App>, Path(key): Path<String>) ->
         ));
     };
     let node = app.db.get("nodes", node_id)?;
-    match app.get(&node, &format!("/streams/{key}/snapshot")).await {
+    let want_raw = matches!(q.get("raw").map(String::as_str), Some("1" | "true"));
+    let path = if want_raw {
+        format!("/streams/{key}/snapshot?raw=true")
+    } else {
+        format!("/streams/{key}/snapshot")
+    };
+    match app.get(&node, &path).await {
         Ok(resp) => Ok(Json(
             resp.json::<Value>().await.map_err(anyhow::Error::from)?,
         )),
