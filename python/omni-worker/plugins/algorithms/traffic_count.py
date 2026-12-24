@@ -11,6 +11,7 @@ from omni_worker.engines import (
     filter_detections,
     find_default_onnx_weight,
     resolve_weight_path,
+    should_annotate,
 )
 from omni_worker.schemas import AlgorithmSpec
 
@@ -71,9 +72,7 @@ class Plugin(AlgorithmPlugin):
 
     def close(self) -> None:
         with self._lock:
-            if self._detector is not None:
-                self._detector.close()
-                self._detector = None
+            self._detector = None
 
     def infer(self, data: Data) -> Data:
         if not data.get("image"):
@@ -123,7 +122,7 @@ class Plugin(AlgorithmPlugin):
             "congestion_code": ascii_level,
             "engine": "plugin:traffic_count",
         }
-        if data.get("annotate") or self.spec.annotate:
+        if should_annotate(data, self.spec):
             out["annotated_image"] = encode(
                 annotate_frame(
                     frame,

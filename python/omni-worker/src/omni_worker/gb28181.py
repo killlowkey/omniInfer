@@ -22,11 +22,12 @@ import struct
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 import cv2
 import numpy as np
@@ -39,7 +40,18 @@ _SIP_USER_RE = re.compile(r"sip:([^@>;:\s]+)@([^>;:\s]+)", re.IGNORECASE)
 _DIGEST_KV_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))')
 _TAG_RE = re.compile(r";\s*tag=([^;\s>]+)", re.IGNORECASE)
 _BRANCH_RE = re.compile(r";\s*branch=([^;\s]+)", re.IGNORECASE)
+_CONTACT_EXPIRES_RE = re.compile(r";\s*expires=(\d+)", re.IGNORECASE)
 _XML_ENC_RE = re.compile(rb'encoding=["\']([^"\']+)["\']', re.IGNORECASE)
+_SAFE_SIP_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_MAX_H264_FU_BYTES = 4 * 1024 * 1024
+_DIRECT_FRAME_STALE_SEC = 5.0
+
+
+def _validate_sip_token(value: str, label: str) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned or not _SAFE_SIP_ID_RE.match(cleaned):
+        raise ValueError(f"invalid GB28181 {label}")
+    return cleaned
 
 
 def _detect_local_ip() -> str:
@@ -315,8 +327,10 @@ class _H264Depacketizer:
             return b""
         nal_type = payload[0] & 0x1F
         if 1 <= nal_type <= 23:
+            self._fu_buf.clear()
             return b"\x00\x00\x00\x01" + payload
         if nal_type == 24:  # STAP-A
+            self._fu_buf.clear()
             out = bytearray()
             pos = 1
             while pos + 2 <= len(payload):
@@ -338,11 +352,16 @@ class _H264Depacketizer:
                 self._fu_buf.append(orig_nal_header)
                 self._fu_buf.extend(payload[2:])
             elif self._fu_buf:
+                if len(self._fu_buf) + len(payload) - 2 > _MAX_H264_FU_BYTES:
+                    self._fu_buf.clear()
+                    return b""
                 self._fu_buf.extend(payload[2:])
             if end and self._fu_buf:
                 res = bytes(self._fu_buf)
                 self._fu_buf.clear()
                 return res
+        else:
+            self._fu_buf.clear()
         return b""
 
 
@@ -359,14 +378,23 @@ class RtpStreamReceiver:
         self.bind_host = bind_host
         self.rtp_port = rtp_port
         self.ssrc = ssrc
+        self._expected_ssrc: int | None = None
+        if ssrc:
+            try:
+                self._expected_ssrc = int(ssrc) & 0xFFFFFFFF
+            except ValueError:
+                self._expected_ssrc = None
         self.packets = 0
         self.bytes_received = 0
         self.payload_type: int | None = None
         self.last_packet_at = 0.0
         self._closed = threading.Event()
-        self._chunk_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
+        self._media_ready = threading.Event()
+        self._queues_lock = threading.Lock()
+        self._client_queues: list[queue.Queue[bytes | None]] = []
         self._direct_lock = threading.Lock()
         self._direct_frame: np.ndarray | None = None
+        self._direct_at = 0.0
         self._direct_seq = 0
         self._h264 = _H264Depacketizer()
         self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -392,21 +420,36 @@ class RtpStreamReceiver:
                 return
 
             def do_GET(self) -> None:
+                q: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
+                with receiver._queues_lock:
+                    if receiver._closed.is_set():
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    receiver._client_queues.append(q)
+                content_type = (
+                    "video/H264" if receiver.payload_type == 98 else "video/MP2P"
+                )
                 self.send_response(200)
-                self.send_header("Content-Type", "video/MP2P")
+                self.send_header("Content-Type", content_type)
                 self.end_headers()
-                while not receiver._closed.is_set():
-                    try:
-                        chunk = receiver._chunk_queue.get(timeout=0.5)
-                    except queue.Empty:
-                        continue
-                    if chunk is None:
-                        break
-                    try:
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                    except OSError:
-                        break
+                try:
+                    while not receiver._closed.is_set():
+                        try:
+                            chunk = q.get(timeout=0.5)
+                        except queue.Empty:
+                            continue
+                        if chunk is None:
+                            break
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except OSError:
+                            break
+                finally:
+                    with receiver._queues_lock:
+                        if q in receiver._client_queues:
+                            receiver._client_queues.remove(q)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         threading.Thread(
@@ -419,17 +462,20 @@ class RtpStreamReceiver:
     def _enqueue_stream_bytes(self, data: bytes) -> None:
         if not data:
             return
-        try:
-            self._chunk_queue.put_nowait(data)
-        except queue.Full:
+        with self._queues_lock:
+            queues = list(self._client_queues)
+        for q in queues:
             try:
-                self._chunk_queue.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self._chunk_queue.put_nowait(data)
+                q.put_nowait(data)
             except queue.Full:
-                pass
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(data)
+                except queue.Full:
+                    pass
 
     def _recv_loop(self) -> None:
         while not self._closed.is_set():
@@ -442,40 +488,65 @@ class RtpStreamReceiver:
             parsed = parse_rtp_packet(packet)
             if parsed is None:
                 continue
-            pt, _seq, _ts, _ssrc, payload = parsed
+            pt, _seq, _ts, pkt_ssrc, payload = parsed
+            if self._expected_ssrc is not None and pkt_ssrc != self._expected_ssrc:
+                continue
             self.packets += 1
             self.bytes_received += len(payload)
             self.payload_type = pt
-            self.last_packet_at = time.time()
+            now_ts = time.time()
+            self.last_packet_at = now_ts
 
             if pt == 26:
                 # Direct JPEG payload (used by lightweight MJPEG/test devices)
+                if not payload:
+                    continue
                 arr = np.frombuffer(payload, np.uint8)
-                frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                try:
+                    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                except cv2.error:
+                    continue
                 if frame is not None:
                     with self._direct_lock:
                         self._direct_frame = frame
+                        self._direct_at = now_ts
                         self._direct_seq += 1
+                    self._media_ready.set()
             elif pt == 98:
+                self._media_ready.set()
                 annexb = self._h264.push(payload)
                 if annexb:
                     self._enqueue_stream_bytes(annexb)
             else:
                 # PT 96 MPEG-PS (GB/T 28181 mandatory default) or raw stream
+                self._media_ready.set()
                 self._enqueue_stream_bytes(payload)
 
-    def get_direct_frame(self) -> np.ndarray | None:
+    def wait_for_media(self, timeout: float = 1.5) -> bool:
+        return self._media_ready.wait(timeout=max(0.0, timeout))
+
+    def get_direct_frame(
+        self, max_age: float = _DIRECT_FRAME_STALE_SEC
+    ) -> np.ndarray | None:
         with self._direct_lock:
-            return None if self._direct_frame is None else self._direct_frame.copy()
+            if self._direct_frame is None:
+                return None
+            if max_age > 0 and (time.time() - self._direct_at) > max_age:
+                return None
+            return self._direct_frame.copy()
 
     def close(self) -> None:
         if self._closed.is_set():
             return
         self._closed.set()
-        try:
-            self._chunk_queue.put_nowait(None)
-        except queue.Full:
-            pass
+        self._media_ready.set()
+        with self._queues_lock:
+            queues = list(self._client_queues)
+        for q in queues:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
         try:
             self._udp_sock.close()
         except OSError:
@@ -590,6 +661,7 @@ class Gb28181PlaySession:
     stream_url: str = ""
     receiver: RtpStreamReceiver | None = None
     established: bool = False
+    ref_count: int = 1
     created_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> Data:
@@ -612,7 +684,7 @@ class _SipUdpProtocol(asyncio.DatagramProtocol):
         self.server = server
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        asyncio.create_task(self.server._handle_datagram(data, addr))
+        self.server._spawn_bg(self.server._handle_datagram(data, addr))
 
 
 class Gb28181Server:
@@ -631,10 +703,18 @@ class Gb28181Server:
         self._channel_sessions: dict[tuple[str, str], str] = {}
         self._nonces: dict[str, float] = {}
         self._pending_invites: dict[str, asyncio.Future[SipMessage]] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._sn = 1
         self._cseq = 1
         self._reaper_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self._play_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def _spawn_bg(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task: asyncio.Task[Any] = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     def _next_sn(self) -> int:
         self._sn = (self._sn % 999999) + 1
@@ -677,17 +757,28 @@ class Gb28181Server:
             )
 
     async def configure(self, cfg: Gb28181Config) -> Data:
+        prev_cfg = self.config
+        was_running = self.running
         same_binding = (
-            self.running
+            was_running
             and cfg.enabled
-            and cfg.listen_host == self.config.listen_host
-            and cfg.listen_port == self.config.listen_port
+            and cfg.listen_host == prev_cfg.listen_host
+            and cfg.listen_port == prev_cfg.listen_port
         )
         self.config = cfg
         if not cfg.enabled:
             await self.stop()
         elif not same_binding:
-            await self.start()
+            try:
+                await self.start()
+            except OSError:
+                self.config = prev_cfg
+                if was_running and prev_cfg.enabled:
+                    try:
+                        await self.start()
+                    except OSError:
+                        pass
+                raise
         return self.status()
 
     async def stop(self) -> None:
@@ -840,8 +931,13 @@ class Gb28181Server:
                 )
                 return
 
+        expires_hdr = msg.header("expires").strip()
+        if not expires_hdr:
+            m_exp = _CONTACT_EXPIRES_RE.search(msg.header("contact"))
+            if m_exp:
+                expires_hdr = m_exp.group(1)
         try:
-            expires = int(msg.header("expires", "3600").strip())
+            expires = max(0, int(expires_hdr or "3600"))
         except ValueError:
             expires = 3600
 
@@ -890,42 +986,39 @@ class Gb28181Server:
             {"protocol": "gb28181", "device": dev.to_dict()},
         )
         if is_new_or_reonline:
-            asyncio.create_task(self.query_catalog(device_id))
-            asyncio.create_task(self.query_device_info(device_id))
+            self._spawn_bg(self.query_catalog(device_id))
+            self._spawn_bg(self.query_device_info(device_id))
 
     async def _handle_message(self, msg: SipMessage, addr: tuple[str, int]) -> None:
-        self._send_raw(self._build_response(msg, 200, "OK"), addr)
+        sip_user = extract_sip_user(msg.header("from"))[0]
         xml_text = _strip_xml_decl(_decode_gb_xml(msg.body))
-        if not xml_text.strip():
-            return
-        try:
-            root = ET.fromstring(xml_text)
-        except ET.ParseError:
-            return
-        cmd_type = _xml_text(root, "CmdType")
-        device_id = (
-            _xml_text(root, "DeviceID") or extract_sip_user(msg.header("from"))[0]
-        )
+        root: ET.Element | None = None
+        if xml_text.strip():
+            try:
+                root = ET.fromstring(xml_text)
+            except ET.ParseError:
+                root = None
+        xml_dev_id = _xml_text(root, "DeviceID") if root is not None else ""
+        device_id = sip_user or xml_dev_id
         if not device_id:
+            self._send_raw(self._build_response(msg, 400, "Bad Request"), addr)
             return
 
-        now = time.time()
         dev = self.devices.get(device_id)
-        if dev is None:
-            dev = Gb28181Device(
-                device_id=device_id,
-                ip=addr[0],
-                port=addr[1],
-                registered_at=now,
-                last_seen=now,
-                status="online",
-            )
-            self.devices[device_id] = dev
-        else:
-            dev.ip = addr[0]
-            dev.port = addr[1]
-            dev.last_seen = now
-            dev.status = "online"
+        if dev is None and xml_dev_id and xml_dev_id in self.devices:
+            dev = self.devices[xml_dev_id]
+            device_id = xml_dev_id
+        if dev is None or dev.status != "online" or (dev.ip, dev.port) != addr:
+            self._send_raw(self._build_response(msg, 401, "Unauthorized"), addr)
+            return
+
+        self._send_raw(self._build_response(msg, 200, "OK"), addr)
+        if root is None:
+            return
+        cmd_type = _xml_text(root, "CmdType")
+        now = time.time()
+        dev.last_seen = now
+        dev.status = "online"
 
         if cmd_type == "Keepalive":
             return
@@ -984,6 +1077,30 @@ class Gb28181Server:
                 {"protocol": "gb28181", "device": dev.to_dict(), "alarm": alarm},
             )
 
+    def _send_ack(self, session: Gb28181PlaySession) -> None:
+        media_ip = self.advertised_ip()
+        sip_port = self.actual_port or self.config.listen_port
+        ack_branch = f"z9hG4bK{secrets.token_hex(8)}"
+        to_hdr = (
+            f"<sip:{session.channel_id}@{self.config.sip_domain}>;tag={session.to_tag}"
+            if session.to_tag
+            else f"<sip:{session.channel_id}@{self.config.sip_domain}>"
+        )
+        ack_lines = [
+            f"ACK sip:{session.channel_id}@{session.remote_ip}:{session.remote_port} SIP/2.0",
+            f"Via: SIP/2.0/UDP {media_ip}:{sip_port};rport;branch={ack_branch}",
+            f"From: <sip:{self.config.sip_id}@{self.config.sip_domain}>;tag={session.from_tag}",
+            f"To: {to_hdr}",
+            f"Call-ID: {session.call_id}",
+            f"CSeq: {session.cseq} ACK",
+            "Max-Forwards: 70",
+            "Content-Length: 0",
+        ]
+        self._send_raw(
+            ("\r\n".join(ack_lines) + "\r\n\r\n").encode("utf-8"),
+            (session.remote_ip, session.remote_port),
+        )
+
     async def _handle_response(self, msg: SipMessage) -> None:
         call_id = msg.header("call-id")
         if not call_id:
@@ -993,6 +1110,9 @@ class Gb28181Server:
             if msg.status_code < 200:
                 return  # Ignore 100 Trying / 180 Ringing
             fut.set_result(msg)
+            return
+        if msg.status_code == 200 and call_id in self.sessions:
+            self._send_ack(self.sessions[call_id])
 
     def _send_sip_message_xml(self, dev: Gb28181Device, xml_body: str) -> None:
         body_bytes = xml_body.encode("utf-8")
@@ -1016,6 +1136,7 @@ class Gb28181Server:
         self._send_raw(raw, (dev.ip, dev.port))
 
     async def query_catalog(self, device_id: str) -> Data:
+        device_id = _validate_sip_token(device_id, "device_id")
         dev = self.devices.get(device_id)
         if dev is None:
             raise ValueError(f"GB28181 device not registered: {device_id}")
@@ -1024,13 +1145,14 @@ class Gb28181Server:
             "<Query>\r\n"
             "<CmdType>Catalog</CmdType>\r\n"
             f"<SN>{self._next_sn()}</SN>\r\n"
-            f"<DeviceID>{device_id}</DeviceID>\r\n"
+            f"<DeviceID>{xml_escape(device_id)}</DeviceID>\r\n"
             "</Query>\r\n"
         )
         self._send_sip_message_xml(dev, xml)
         return {"ok": True, "device_id": device_id, "sent": "Catalog"}
 
     async def query_device_info(self, device_id: str) -> Data:
+        device_id = _validate_sip_token(device_id, "device_id")
         dev = self.devices.get(device_id)
         if dev is None:
             raise ValueError(f"GB28181 device not registered: {device_id}")
@@ -1039,7 +1161,7 @@ class Gb28181Server:
             "<Query>\r\n"
             "<CmdType>DeviceInfo</CmdType>\r\n"
             f"<SN>{self._next_sn()}</SN>\r\n"
-            f"<DeviceID>{device_id}</DeviceID>\r\n"
+            f"<DeviceID>{xml_escape(device_id)}</DeviceID>\r\n"
             "</Query>\r\n"
         )
         self._send_sip_message_xml(dev, xml)
@@ -1054,6 +1176,8 @@ class Gb28181Server:
         speed: float = 0.5,
         preset_num: int = 1,
     ) -> Data:
+        device_id = _validate_sip_token(device_id, "device_id")
+        target_ch = _validate_sip_token(channel_id or device_id, "channel_id")
         dev = self.devices.get(device_id)
         if dev is None:
             raise ValueError(f"GB28181 device not registered: {device_id}")
@@ -1063,7 +1187,7 @@ class Gb28181Server:
             "<Control>\r\n"
             "<CmdType>DeviceControl</CmdType>\r\n"
             f"<SN>{self._next_sn()}</SN>\r\n"
-            f"<DeviceID>{channel_id or device_id}</DeviceID>\r\n"
+            f"<DeviceID>{xml_escape(target_ch)}</DeviceID>\r\n"
             f"<PTZCmd>{ptz_hex}</PTZCmd>\r\n"
             "</Control>\r\n"
         )
@@ -1071,7 +1195,7 @@ class Gb28181Server:
         return {
             "ok": True,
             "device_id": device_id,
-            "channel_id": channel_id or device_id,
+            "channel_id": target_ch,
             "action": action,
             "ptz_cmd": ptz_hex,
         }
@@ -1102,128 +1226,131 @@ class Gb28181Server:
         *,
         timeout: float = 8.0,
     ) -> Gb28181PlaySession:
-        channel_id = channel_id or device_id
-        existing_cid = self._channel_sessions.get((device_id, channel_id))
-        if existing_cid and existing_cid in self.sessions:
-            return self.sessions[existing_cid]
+        device_id = _validate_sip_token(device_id, "device_id")
+        channel_id = _validate_sip_token(channel_id or device_id, "channel_id")
+        ch_key = (device_id, channel_id)
+        play_lock = self._play_locks.setdefault(ch_key, asyncio.Lock())
+        async with play_lock:
+            existing_cid = self._channel_sessions.get(ch_key)
+            if existing_cid and existing_cid in self.sessions:
+                session = self.sessions[existing_cid]
+                session.ref_count += 1
+                return session
 
-        dev = self.devices.get(device_id)
-        if dev is None:
-            raise ValueError(f"GB28181 device not registered: {device_id}")
-        if not self.running:
-            raise ValueError("GB28181 SIP server is not running")
+            dev = self.devices.get(device_id)
+            if dev is None:
+                raise ValueError(f"GB28181 device not registered: {device_id}")
+            if not self.running:
+                raise ValueError("GB28181 SIP server is not running")
 
-        ssrc = "0" + f"{secrets.randbelow(900_000_000) + 100_000_000:09d}"
-        receiver = self._allocate_rtp_receiver(ssrc)
-        call_id = f"play-{secrets.token_hex(10)}@{self.advertised_ip()}"
-        from_tag = secrets.token_hex(6)
-        cseq = self._next_cseq()
-        media_ip = self.advertised_ip()
-        sip_port = self.actual_port or self.config.listen_port
+            ssrc = "0" + f"{secrets.randbelow(900_000_000) + 100_000_000:09d}"
+            receiver = await asyncio.to_thread(self._allocate_rtp_receiver, ssrc)
+            call_id = f"play-{secrets.token_hex(10)}@{self.advertised_ip()}"
+            from_tag = secrets.token_hex(6)
+            cseq = self._next_cseq()
+            media_ip = self.advertised_ip()
+            sip_port = self.actual_port or self.config.listen_port
 
-        sdp = (
-            "v=0\r\n"
-            f"o={channel_id} 0 0 IN IP4 {media_ip}\r\n"
-            "s=Play\r\n"
-            f"c=IN IP4 {media_ip}\r\n"
-            "t=0 0\r\n"
-            f"m=video {receiver.rtp_port} RTP/AVP 96 98 97 26\r\n"
-            "a=recvonly\r\n"
-            "a=rtpmap:96 PS/90000\r\n"
-            "a=rtpmap:98 H264/90000\r\n"
-            "a=rtpmap:97 MPEG4/90000\r\n"
-            "a=rtpmap:26 JPEG/90000\r\n"
-            f"y={ssrc}\r\n"
-        ).encode()
+            try:
+                sdp = (
+                    "v=0\r\n"
+                    f"o={channel_id} 0 0 IN IP4 {media_ip}\r\n"
+                    "s=Play\r\n"
+                    f"c=IN IP4 {media_ip}\r\n"
+                    "t=0 0\r\n"
+                    f"m=video {receiver.rtp_port} RTP/AVP 96 98 97 26\r\n"
+                    "a=recvonly\r\n"
+                    "a=rtpmap:96 PS/90000\r\n"
+                    "a=rtpmap:98 H264/90000\r\n"
+                    "a=rtpmap:97 MPEG4/90000\r\n"
+                    "a=rtpmap:26 JPEG/90000\r\n"
+                    f"y={ssrc}\r\n"
+                ).encode()
 
-        branch = f"z9hG4bK{secrets.token_hex(8)}"
-        invite_lines = [
-            f"INVITE sip:{channel_id}@{dev.ip}:{dev.port} SIP/2.0",
-            f"Via: SIP/2.0/UDP {media_ip}:{sip_port};rport;branch={branch}",
-            f"From: <sip:{self.config.sip_id}@{self.config.sip_domain}>;tag={from_tag}",
-            f"To: <sip:{channel_id}@{self.config.sip_domain}>",
-            f"Call-ID: {call_id}",
-            f"CSeq: {cseq} INVITE",
-            f"Contact: <sip:{self.config.sip_id}@{media_ip}:{sip_port}>",
-            "Max-Forwards: 70",
-            f"Subject: {channel_id}:{ssrc},{self.config.sip_id}:0",
-            "Content-Type: APPLICATION/SDP",
-            f"Content-Length: {len(sdp)}",
-        ]
-        invite_raw = ("\r\n".join(invite_lines) + "\r\n\r\n").encode("utf-8") + sdp
+                branch = f"z9hG4bK{secrets.token_hex(8)}"
+                invite_lines = [
+                    f"INVITE sip:{channel_id}@{dev.ip}:{dev.port} SIP/2.0",
+                    f"Via: SIP/2.0/UDP {media_ip}:{sip_port};rport;branch={branch}",
+                    f"From: <sip:{self.config.sip_id}@{self.config.sip_domain}>;tag={from_tag}",
+                    f"To: <sip:{channel_id}@{self.config.sip_domain}>",
+                    f"Call-ID: {call_id}",
+                    f"CSeq: {cseq} INVITE",
+                    f"Contact: <sip:{self.config.sip_id}@{media_ip}:{sip_port}>",
+                    "Max-Forwards: 70",
+                    f"Subject: {channel_id}:{ssrc},{self.config.sip_id}:0",
+                    "Content-Type: APPLICATION/SDP",
+                    f"Content-Length: {len(sdp)}",
+                ]
+                invite_raw = ("\r\n".join(invite_lines) + "\r\n\r\n").encode(
+                    "utf-8"
+                ) + sdp
 
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[SipMessage] = loop.create_future()
-        self._pending_invites[call_id] = fut
-        self._send_raw(invite_raw, (dev.ip, dev.port))
+                loop = asyncio.get_running_loop()
+                fut: asyncio.Future[SipMessage] = loop.create_future()
+                self._pending_invites[call_id] = fut
+                self._send_raw(invite_raw, (dev.ip, dev.port))
 
-        try:
-            resp = await asyncio.wait_for(fut, timeout=timeout)
-        except TimeoutError as exc:
-            receiver.close()
-            raise ValueError(
-                f"GB28181 INVITE timeout waiting for {device_id}/{channel_id}"
-            ) from exc
-        finally:
-            self._pending_invites.pop(call_id, None)
+                try:
+                    resp = await asyncio.wait_for(fut, timeout=timeout)
+                except TimeoutError as exc:
+                    raise ValueError(
+                        f"GB28181 INVITE timeout waiting for {device_id}/{channel_id}"
+                    ) from exc
+                finally:
+                    self._pending_invites.pop(call_id, None)
 
-        if resp.status_code != 200:
-            receiver.close()
-            raise ValueError(
-                f"GB28181 INVITE rejected ({resp.status_code} {resp.reason})"
-            )
+                if resp.status_code != 200:
+                    raise ValueError(
+                        f"GB28181 INVITE rejected ({resp.status_code} {resp.reason})"
+                    )
 
-        to_tag_match = _TAG_RE.search(resp.header("to"))
-        to_tag = to_tag_match.group(1) if to_tag_match else ""
-        ack_branch = f"z9hG4bK{secrets.token_hex(8)}"
-        to_hdr = (
-            f"<sip:{channel_id}@{self.config.sip_domain}>;tag={to_tag}"
-            if to_tag
-            else f"<sip:{channel_id}@{self.config.sip_domain}>"
-        )
-        ack_lines = [
-            f"ACK sip:{channel_id}@{dev.ip}:{dev.port} SIP/2.0",
-            f"Via: SIP/2.0/UDP {media_ip}:{sip_port};rport;branch={ack_branch}",
-            f"From: <sip:{self.config.sip_id}@{self.config.sip_domain}>;tag={from_tag}",
-            f"To: {to_hdr}",
-            f"Call-ID: {call_id}",
-            f"CSeq: {cseq} ACK",
-            "Max-Forwards: 70",
-            "Content-Length: 0",
-        ]
-        self._send_raw(
-            ("\r\n".join(ack_lines) + "\r\n\r\n").encode("utf-8"), (dev.ip, dev.port)
-        )
+                to_tag_match = _TAG_RE.search(resp.header("to"))
+                to_tag = to_tag_match.group(1) if to_tag_match else ""
 
-        stream_url = receiver.local_stream_url
-        if self.config.media_server_rtsp_template:
-            stream_url = self.config.media_server_rtsp_template.format(
-                device_id=device_id,
-                channel_id=channel_id,
-                ssrc=ssrc,
-                stream_id=f"{device_id}_{channel_id}",
-            )
+                stream_url = receiver.local_stream_url
+                if self.config.media_server_rtsp_template:
+                    try:
+                        stream_url = self.config.media_server_rtsp_template.format(
+                            device_id=device_id,
+                            channel_id=channel_id,
+                            ssrc=ssrc,
+                            stream_id=f"{device_id}_{channel_id}",
+                        )
+                    except (KeyError, ValueError, IndexError) as exc:
+                        raise ValueError(
+                            f"invalid media_server_rtsp_template: {exc}"
+                        ) from exc
 
-        session = Gb28181PlaySession(
-            call_id=call_id,
-            device_id=device_id,
-            channel_id=channel_id,
-            ssrc=ssrc,
-            rtp_port=receiver.rtp_port,
-            from_tag=from_tag,
-            to_tag=to_tag,
-            cseq=cseq,
-            remote_ip=dev.ip,
-            remote_port=dev.port,
-            stream_url=stream_url,
-            receiver=receiver,
-            established=True,
-        )
-        self.sessions[call_id] = session
-        self._channel_sessions[(device_id, channel_id)] = call_id
-        return session
+                session = Gb28181PlaySession(
+                    call_id=call_id,
+                    device_id=device_id,
+                    channel_id=channel_id,
+                    ssrc=ssrc,
+                    rtp_port=receiver.rtp_port,
+                    from_tag=from_tag,
+                    to_tag=to_tag,
+                    cseq=cseq,
+                    remote_ip=dev.ip,
+                    remote_port=dev.port,
+                    stream_url=stream_url,
+                    receiver=receiver,
+                    established=True,
+                )
+                self._send_ack(session)
+                self.sessions[call_id] = session
+                self._channel_sessions[ch_key] = call_id
+                return session
+            except BaseException:
+                await asyncio.shield(asyncio.to_thread(receiver.close))
+                raise
 
     async def stop_play(self, call_id: str) -> None:
+        session = self.sessions.get(call_id)
+        if session is None:
+            return
+        if session.ref_count > 1:
+            session.ref_count -= 1
+            return
         await self._close_session(call_id, send_bye=True)
 
     async def stop_play_by_channel(self, device_id: str, channel_id: str) -> None:
@@ -1237,7 +1364,7 @@ class Gb28181Server:
             return
         self._channel_sessions.pop((session.device_id, session.channel_id), None)
         if session.receiver is not None:
-            session.receiver.close()
+            await asyncio.to_thread(session.receiver.close)
         if send_bye and session.remote_ip and session.remote_port:
             media_ip = self.advertised_ip()
             sip_port = self.actual_port or self.config.listen_port

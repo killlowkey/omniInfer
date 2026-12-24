@@ -35,6 +35,7 @@ use std::{
 use tokio::sync::{Semaphore, broadcast};
 
 type Api = Result<Json<Value>, Error>;
+type AppCache = Arc<RwLock<(u64, Option<HashMap<String, Value>>)>>;
 #[derive(Debug)]
 struct Error(StatusCode, String);
 impl Error {
@@ -44,11 +45,14 @@ impl Error {
 }
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
+        let is_no_worker = e.downcast_ref::<dispatch::NoWorkerError>().is_some();
         let is_upstream = e.downcast_ref::<dispatch::WorkerHttpError>().is_some()
             || e.downcast_ref::<reqwest::Error>().is_some();
         let msg = format!("{e:#}");
         Self(
-            if is_upstream {
+            if is_no_worker {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else if is_upstream {
                 StatusCode::BAD_GATEWAY
             } else if msg.ends_with("not found") {
                 StatusCode::NOT_FOUND
@@ -79,7 +83,7 @@ pub struct App {
     outbox_started: Arc<AtomicBool>,
     events: broadcast::Sender<Value>,
     buckets: Arc<Mutex<HashMap<String, auth::Bucket>>>,
-    app_cache: Arc<RwLock<Option<HashMap<String, Value>>>>,
+    app_cache: AppCache,
     stream_lock: Arc<tokio::sync::Mutex<()>>,
     bg_semaphore: Arc<Semaphore>,
     streams: ShardedStreamRegistry,
@@ -109,7 +113,7 @@ impl App {
                 .build()?,
             events: broadcast::channel(256).0,
             buckets: Default::default(),
-            app_cache: Arc::new(RwLock::new(None)),
+            app_cache: Arc::new(RwLock::new((0, None))),
             stream_lock: Default::default(),
             bg_semaphore: Arc::new(Semaphore::new(32)),
             streams: ShardedStreamRegistry::new(),
@@ -120,7 +124,8 @@ impl App {
     }
     pub(crate) fn invalidate_app_cache(&self) {
         if let Ok(mut cache) = self.app_cache.write() {
-            *cache = None;
+            cache.0 = cache.0.wrapping_add(1);
+            cache.1 = None;
         }
     }
     fn hydrate_streams(&self) -> anyhow::Result<()> {

@@ -28,10 +28,17 @@ impl Sqlite {
     }
     pub fn prune(&self, kind: &str, keep: usize) -> Result<usize> {
         self.with(|db| {
-            let removed = db.execute(
-                "DELETE FROM resources WHERE kind=?1 AND rowid NOT IN (SELECT rowid FROM resources WHERE kind=?1 ORDER BY rowid DESC LIMIT ?2)",
-                params![kind, keep as i64],
-            )?;
+            let removed = if matches!(kind, "deliveries" | "jobs") {
+                db.execute(
+                    "DELETE FROM resources WHERE kind=?1 AND COALESCE(json_extract(body,'$.status'),'') != 'pending' AND rowid NOT IN (SELECT rowid FROM resources WHERE kind=?1 ORDER BY rowid DESC LIMIT ?2)",
+                    params![kind, keep as i64],
+                )?
+            } else {
+                db.execute(
+                    "DELETE FROM resources WHERE kind=?1 AND rowid NOT IN (SELECT rowid FROM resources WHERE kind=?1 ORDER BY rowid DESC LIMIT ?2)",
+                    params![kind, keep as i64],
+                )?
+            };
             Ok(removed)
         })
     }

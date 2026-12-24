@@ -77,17 +77,17 @@ fn allow_private_urls() -> bool {
     )
 }
 fn is_blocked_v4(ip: std::net::Ipv4Addr, allow_private: bool) -> bool {
-    if ip.is_unspecified() || ip.is_link_local() {
+    let oct = ip.octets();
+    let is_alibaba_imds = oct == [100, 100, 100, 200];
+    if ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() || is_alibaba_imds {
         return true;
     }
     if !allow_private {
-        let oct = ip.octets();
         let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
         if ip.is_loopback()
             || ip.is_private()
             || ip.is_broadcast()
             || ip.is_documentation()
-            || ip.is_multicast()
             || is_cgnat
         {
             return true;
@@ -95,10 +95,43 @@ fn is_blocked_v4(ip: std::net::Ipv4Addr, allow_private: bool) -> bool {
     }
     false
 }
-pub(crate) fn validate_url(s: &str) -> anyhow::Result<()> {
+fn check_ip_addr(ip: std::net::IpAddr, allow_private: bool) -> anyhow::Result<()> {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            ensure!(
+                !is_blocked_v4(v4, allow_private),
+                "endpoint address forbidden"
+            );
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_aws_v6_imds = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            if v6.is_unspecified() || is_link_local || v6.is_multicast() || is_aws_v6_imds {
+                anyhow::bail!("endpoint address forbidden");
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                ensure!(
+                    !is_blocked_v4(v4, allow_private),
+                    "endpoint address forbidden"
+                );
+            } else if !allow_private && (v6.is_loopback() || is_ula) {
+                anyhow::bail!("endpoint address forbidden");
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn validate_url_opts(
+    s: &str,
+    allowed_schemes: &[&str],
+    allow_private: bool,
+) -> anyhow::Result<()> {
     let u = reqwest::Url::parse(s)?;
     ensure!(
-        matches!(u.scheme(), "http" | "https")
+        allowed_schemes.contains(&u.scheme())
             && u.host().is_some()
             && u.username().is_empty()
             && u.password().is_none(),
@@ -111,35 +144,14 @@ pub(crate) fn validate_url(s: &str) -> anyhow::Result<()> {
         .trim_end_matches('.')
         .to_ascii_lowercase();
     ensure!(
-        clean_host != "metadata.google.internal",
+        !matches!(
+            clean_host.as_str(),
+            "metadata.google.internal" | "metadata.goog" | "instance-data"
+        ),
         "metadata endpoint forbidden"
     );
-    let allow_private = allow_private_urls();
     if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                ensure!(
-                    !is_blocked_v4(v4, allow_private),
-                    "endpoint address forbidden"
-                );
-            }
-            std::net::IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
-                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                let is_ula = (seg0 & 0xfe00) == 0xfc00;
-                if v6.is_unspecified() || is_link_local {
-                    anyhow::bail!("endpoint address forbidden");
-                }
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    ensure!(
-                        !is_blocked_v4(v4, allow_private),
-                        "endpoint address forbidden"
-                    );
-                } else if !allow_private && (v6.is_loopback() || is_ula || v6.is_multicast()) {
-                    anyhow::bail!("endpoint address forbidden");
-                }
-            }
-        }
+        check_ip_addr(ip, allow_private)?;
     } else if !allow_private
         && (clean_host == "localhost"
             || clean_host.ends_with(".localhost")
@@ -148,6 +160,9 @@ pub(crate) fn validate_url(s: &str) -> anyhow::Result<()> {
         anyhow::bail!("private hostname forbidden");
     }
     Ok(())
+}
+pub(crate) fn validate_url(s: &str) -> anyhow::Result<()> {
+    validate_url_opts(s, &["http", "https"], allow_private_urls())
 }
 fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
     field(v, "name")?;
@@ -167,7 +182,11 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
                 "invalid qps"
             );
             if let Some(hook) = v["callback_id"].as_str() {
-                app.db.get("webhooks", hook)?;
+                if hook.trim().is_empty() {
+                    v["callback_id"] = Value::Null;
+                } else {
+                    app.db.get("webhooks", hook)?;
+                }
             }
         }
         "webhooks" => {
@@ -241,8 +260,12 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
             }
         }
         "knowledge-bases" => {
-            if let Some(model) = v["embedding_model"].as_str().filter(|s| !s.is_empty()) {
-                app.db.get("models", model)?;
+            if let Some(model) = v["embedding_model"].as_str() {
+                if model.trim().is_empty() {
+                    v["embedding_model"] = Value::Null;
+                } else {
+                    app.db.get("models", model)?;
+                }
             }
         }
         "streams" => {
@@ -300,12 +323,23 @@ pub async fn upsert(
     v["id"] = json!(key);
     validate(&app, &kind, &mut v)?;
     v["created"] = json!(now());
+    let _stream_guard = if kind == "streams" {
+        Some(app.stream_lock.lock().await)
+    } else {
+        None
+    };
     let mut is_new_app = true;
     if let Ok(old) = app.db.get(&kind, &key) {
         if kind == "streams" && old["running"] == true {
             return Err(anyhow::anyhow!("stop before editing").into());
         }
-        if kind == "knowledge-bases" && old["embedding_model"] != v["embedding_model"] {
+        let old_emb = old["embedding_model"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty());
+        let new_emb = v["embedding_model"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty());
+        if kind == "knowledge-bases" && old_emb != new_emb {
             return Err(
                 anyhow::anyhow!("create a new knowledge base to change embedding model").into(),
             );
@@ -316,7 +350,10 @@ pub async fn upsert(
         if kind == "models" && !old["deployed_on"].is_null() {
             v["deployed_on"] = old["deployed_on"].clone();
         }
-        if kind == "webhooks" && v["secret"].is_null() {
+        if kind == "webhooks"
+            && (v["secret"].is_null()
+                || (v["secret"].as_str() == Some("") && v["clear_secret"] != true))
+        {
             v["secret"] = old["secret"].clone();
         }
         if kind == "apps" {
@@ -326,6 +363,11 @@ pub async fn upsert(
             }
             is_new_app = false;
         }
+    }
+    if kind == "webhooks"
+        && let Some(obj) = v.as_object_mut()
+    {
+        obj.remove("clear_secret");
     }
     let api_key = format!("omni-{}", id());
     if kind == "apps" && is_new_app {
@@ -347,6 +389,11 @@ pub async fn upsert(
 }
 pub async fn remove(State(app): State<App>, Path((kind, key)): Path<(String, String)>) -> Api {
     check_kind(&kind)?;
+    let _stream_guard = if kind == "streams" {
+        Some(app.stream_lock.lock().await)
+    } else {
+        None
+    };
     if kind == "streams" && app.db.get(&kind, &key)?["running"] == true {
         return Err(anyhow::anyhow!("stop before deleting").into());
     }
@@ -371,14 +418,14 @@ pub async fn remove(State(app): State<App>, Path((kind, key)): Path<(String, Str
 pub async fn heartbeat(State(app): State<App>, Json(mut node): Json<Value>) -> Api {
     let key = field(&node, "id")?;
     validate_slug(key)?;
-    validate_url(field(&node, "url")?)?;
+    // Internal worker heartbeats are authenticated by OMNI_WORKER_TOKEN and commonly use private/pod IPs.
+    validate_url_opts(field(&node, "url")?, &["http", "https"], true)?;
     if let Ok(old) = app.db.get("nodes", key) {
         node["disabled_until"] = old["disabled_until"].clone();
     }
     node["seen"] = json!(now());
     app.db.put("nodes", &node)?;
-    let gb_cfg = devices::get_gb_config_raw(&app);
-    if gb_cfg["enabled"] == true {
+    if let Ok(gb_cfg) = app.db.get("meta", "gb28181_config") {
         return Ok(Json(json!({"gb28181_config": gb_cfg})));
     }
     Ok(Json(json!({})))
@@ -386,7 +433,7 @@ pub async fn heartbeat(State(app): State<App>, Json(mut node): Json<Value>) -> A
 pub async fn reload(State(app): State<App>) -> Api {
     let mut plugins = std::collections::BTreeSet::new();
     let mut found = false;
-    for mut node in omni_scheduler::SchedulerBackend::rank(
+    for node in omni_scheduler::SchedulerBackend::rank(
         &omni_scheduler::LocalPoolScheduler,
         &app.db.list("nodes")?,
         &Value::Null,
@@ -401,8 +448,11 @@ pub async fn reload(State(app): State<App>) -> Api {
         for name in r["plugins"].as_array().context("plugin list")? {
             plugins.insert(name.as_str().context("name")?.to_owned());
         }
-        node["plugins"] = r["plugins"].clone();
-        app.db.put("nodes", &node)?;
+        if let Some(nid) = node["id"].as_str() {
+            let mut latest = app.db.get("nodes", nid).unwrap_or_else(|_| node.clone());
+            latest["plugins"] = r["plugins"].clone();
+            app.db.put("nodes", &latest)?;
+        }
         found = true;
     }
     if !found {
@@ -452,9 +502,13 @@ pub async fn deploy(
                 anyhow::anyhow!("model engine '{engine}' is not a loadable CV runtime").into(),
             );
         }
-        let node = if let Some(n) = spec["deployed_on"].as_str() {
-            app.db.get("nodes", n)?
+        let live = live_workers(&app)?;
+        let node = if let Some(n) = spec["deployed_on"].as_str().filter(|s| !s.is_empty())
+            && let Some(found) = live.into_iter().find(|w| w["id"].as_str() == Some(n))
+        {
+            found
         } else {
+            spec["deployed_on"] = Value::Null;
             app.worker_for(&spec)?
         };
         app.post(&node, "/load", &json!({"model": spec}))

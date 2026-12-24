@@ -98,6 +98,7 @@ class BatchInfer(BaseModel):
 
 
 class Crop(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
     image: str
     box: tuple[float, float, float, float]
 

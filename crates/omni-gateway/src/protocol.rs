@@ -43,7 +43,7 @@ pub async fn chat(
 ) -> Result<Response, Error> {
     let anth = uri.path() == "/v1/messages";
     let req = UnifiedChatRequest::parse(&v)?;
-    let response = app.chat(json!(req)).await.map_err(Error::upstream)?;
+    let response = app.chat(json!(req)).await?;
     let mid = format!("{}{}", if anth { "msg_" } else { "chatcmpl-" }, id());
     let model = req.model;
     if !req.stream {

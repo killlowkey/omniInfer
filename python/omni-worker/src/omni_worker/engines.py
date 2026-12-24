@@ -28,6 +28,45 @@ Data = dict[str, Any]
 SAFE_PLUGIN_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
+ALLOWED_PLUGIN_MODULES: frozenset[str] = frozenset(
+    {
+        "math",
+        "typing",
+        "collections",
+        "dataclasses",
+        "enum",
+        "functools",
+        "itertools",
+        "json",
+        "re",
+        "statistics",
+        "threading",
+        "time",
+        "cv2",
+        "numpy",
+        "scipy",
+        "PIL",
+    }
+)
+ALLOWED_OMNI_ENGINE_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "AlgorithmPlugin",
+        "Data",
+        "IoUTracker",
+        "OnnxEngine",
+        "PALETTE",
+        "annotate_frame",
+        "decode",
+        "encode",
+        "filter_detections",
+        "find_default_onnx_weight",
+        "resolve_weight_path",
+        "should_annotate",
+    }
+)
+ALLOWED_OMNI_SCHEMA_SYMBOLS: frozenset[str] = frozenset(
+    {"AlgorithmSpec", "Detection", "Result"}
+)
 FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
     {
         "os",
@@ -48,17 +87,35 @@ FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
     }
 )
 FORBIDDEN_CALLS: frozenset[str] = frozenset(
-    {"__import__", "eval", "exec", "compile", "open"}
-)
-FORBIDDEN_ATTRS: frozenset[str] = FORBIDDEN_CALLS | frozenset(
     {
-        "__builtins__",
-        "__subclasses__",
-        "__globals__",
-        "__code__",
-        "__loader__",
-        "__spec__",
+        "__import__",
+        "eval",
+        "exec",
+        "compile",
+        "open",
+        "getattr",
+        "setattr",
+        "delattr",
+        "vars",
+        "globals",
+        "locals",
+        "breakpoint",
+        "input",
     }
+)
+FORBIDDEN_ATTRS: frozenset[str] = (
+    FORBIDDEN_CALLS
+    | FORBIDDEN_IMPORTS
+    | frozenset(
+        {
+            "__builtins__",
+            "__subclasses__",
+            "__globals__",
+            "__code__",
+            "__loader__",
+            "__spec__",
+        }
+    )
 )
 
 ALLOWED_KEY_ENVS: frozenset[str] = frozenset(
@@ -127,15 +184,32 @@ def validate_key_env(name: str) -> str:
     raise ValueError(f"disallowed key_env: {cleaned}")
 
 
+BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = (
+    frozenset(
+        {
+            ipaddress.ip_address("169.254.169.254"),
+            ipaddress.ip_address("100.100.100.200"),
+            ipaddress.ip_address("fd00:ec2::254"),
+        }
+    )
+)
+
+
 def _check_ip_allowed(
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address, allow_private: bool
 ) -> None:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    if ip.is_link_local or ip.is_unspecified:
-        raise ValueError("blocked link-local or unspecified IP address")
-    if not allow_private and (ip.is_loopback or ip.is_private):
-        raise ValueError("blocked private or loopback IP address")
+    if (
+        ip in BLOCKED_METADATA_IPS
+        or ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_multicast
+        or ip.is_reserved
+    ):
+        raise ValueError("blocked link-local, metadata, or reserved IP address")
+    if not allow_private and not ip.is_global:
+        raise ValueError("blocked non-global IP address")
 
 
 def validate_external_url(
@@ -351,8 +425,18 @@ def _nms_xyxy(
 
 
 def decode(image: str) -> np.ndarray:
-    raw = base64.b64decode(image.split(",")[-1], validate=True)
-    frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if not isinstance(image, str) or not image.strip():
+        raise ValueError("image is required")
+    payload = image.split(",")[-1].strip()
+    if not payload:
+        raise ValueError("empty image payload")
+    raw = base64.b64decode(payload, validate=True)
+    if not raw:
+        raise ValueError("empty image payload")
+    try:
+        frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error as exc:
+        raise ValueError("invalid image") from exc
     if frame is None:
         raise ValueError("invalid JPEG")
     return frame
@@ -446,7 +530,13 @@ def filter_detections(
     bbox_roi: tuple[float, float, float, float] | None = None
     if roi:
         if len(roi) == 4 and all(isinstance(v, (int, float)) for v in roi):
-            bbox_roi = (float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3]))
+            rx1, ry1, rx2, ry2 = (
+                float(roi[0]),
+                float(roi[1]),
+                float(roi[2]),
+                float(roi[3]),
+            )
+            bbox_roi = (min(rx1, rx2), min(ry1, ry2), max(rx1, rx2), max(ry1, ry2))
         elif len(roi) >= 3 and all(
             isinstance(pt, (list, tuple)) and len(pt) == 2 for pt in roi
         ):
@@ -473,11 +563,14 @@ def filter_detections(
     return out
 
 
-def _should_annotate(data: Data, spec: AlgorithmSpec) -> bool:
+def should_annotate(data: Data, spec: AlgorithmSpec) -> bool:
     explicit = data.get("annotate")
     if explicit is not None:
         return bool(explicit)
     return bool(spec.annotate)
+
+
+_should_annotate = should_annotate
 
 
 def _resolve_threshold(data: Data, spec: AlgorithmSpec, default: float = 0.25) -> float:
@@ -790,6 +883,7 @@ class OnnxEngine(InferenceEngine):
         meta_map = self.session.get_modelmeta().custom_metadata_map
         self.embedded_names = _parse_embedded_names(meta_map.get("names"))
         inp_type = str(getattr(self.session.get_inputs()[0], "type", "")).lower()
+        self._input_type = inp_type
         if "float16" in inp_type:
             self.actual_precision = "fp16"
         elif "int8" in inp_type or "uint8" in inp_type:
@@ -799,8 +893,18 @@ class OnnxEngine(InferenceEngine):
         self.lock = RLock()
 
     def close(self) -> None:
-        with self.lock:
-            self.session = None
+        # Let garbage collection release ORT session once all in-flight infer() calls finish
+        return None
+
+    def _prepare_tensor(self, rgb: np.ndarray) -> np.ndarray:
+        chw = rgb.transpose(2, 0, 1)
+        if "uint8" in self._input_type:
+            return np.ascontiguousarray(chw, dtype=np.uint8)
+        if "float16" in self._input_type:
+            return (np.ascontiguousarray(chw, dtype=np.float32) / 255.0).astype(
+                np.float16
+            )
+        return np.ascontiguousarray(chw, dtype=np.float32) / 255.0
 
     def _require_session(self) -> Any:
         if self.session is None:
@@ -885,17 +989,17 @@ class OnnxEngine(InferenceEngine):
 
     def infer(self, data: Data) -> Data:
         t0 = time.perf_counter()
-        frame = decode(data["image"])
+        image = data.get("image")
+        if not isinstance(image, str) or not image.strip():
+            raise ValueError("image is required")
+        frame = decode(image)
         with self.lock:
             sess = self._require_session()
             meta = sess.get_inputs()[0]
             ih, iw = self._input_hw(meta)
             padded, scale, pad_x, pad_y = _letterbox(frame, iw, ih)
             rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-            batch = (
-                np.ascontiguousarray(rgb.transpose(2, 0, 1)[None], dtype=np.float32)
-                / 255.0
-            )
+            batch = self._prepare_tensor(rgb)[None]
             raw_out = sess.run(None, {meta.name: batch})[0]
         latency_ms = (time.perf_counter() - t0) * 1000.0
         roi = data.get("roi") or self.spec.roi
@@ -932,15 +1036,15 @@ class OnnxEngine(InferenceEngine):
             transforms: list[tuple[float, int, int]] = []
             tensors: list[np.ndarray] = []
             for item in items:
-                frame = decode(item["image"])
+                img = item.get("image")
+                if not isinstance(img, str) or not img.strip():
+                    raise ValueError("image is required")
+                frame = decode(img)
                 padded, scale, pad_x, pad_y = _letterbox(frame, iw, ih)
                 rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
                 frames.append(frame)
                 transforms.append((scale, pad_x, pad_y))
-                tensors.append(
-                    np.ascontiguousarray(rgb.transpose(2, 0, 1), dtype=np.float32)
-                    / 255.0
-                )
+                tensors.append(self._prepare_tensor(rgb))
             batch = np.stack(tensors, axis=0)
             raw_out = np.asarray(sess.run(None, {meta.name: batch})[0])
         per_ms = ((time.perf_counter() - t0) * 1000.0) / len(items)
@@ -998,8 +1102,7 @@ class OpenCvDnnEngine(InferenceEngine):
             logging.getLogger(__name__).debug("opencv_dnn metadata skipped: %s", exc)
 
     def close(self) -> None:
-        with self.lock:
-            self.net = None
+        return None
 
     def _label(self, class_id: int) -> str:
         if self.spec.labels and 0 <= class_id < len(self.spec.labels):
@@ -1010,7 +1113,10 @@ class OpenCvDnnEngine(InferenceEngine):
 
     def infer(self, data: Data) -> Data:
         t0 = time.perf_counter()
-        frame = decode(data["image"])
+        image = data.get("image")
+        if not isinstance(image, str) or not image.strip():
+            raise ValueError("image is required")
+        frame = decode(image)
         h, w = frame.shape[:2]
         padded, scale, pad_x, pad_y = _letterbox(frame, self.input_w, self.input_h)
         blob = cv2.dnn.blobFromImage(
@@ -1099,7 +1205,12 @@ class DomesticAndNativeEngine(InferenceEngine):
                 if sibling.is_file():
                     return sibling
             except ValueError as exc:
-                if "outside weights directory" in str(exc) or not allow_fallback:
+                msg = str(exc)
+                if (
+                    "outside weights directory" in msg
+                    or "escapes weights directory" in msg
+                    or not allow_fallback
+                ):
                     raise
             if not allow_fallback:
                 raise ValueError(
@@ -1161,12 +1272,14 @@ class UltralyticsEngine(InferenceEngine):
         self.lock = RLock()
 
     def close(self) -> None:
-        with self.lock:
-            self.model = None
+        return None
 
     def infer(self, data: Data) -> Data:
         t0 = time.perf_counter()
-        frame = decode(data["image"])
+        image = data.get("image")
+        if not isinstance(image, str) or not image.strip():
+            raise ValueError("image is required")
+        frame = decode(image)
         h, w = frame.shape[:2]
         conf = _resolve_threshold(data, self.spec)
         iou = self.spec.iou_threshold if self.spec.iou_threshold is not None else 0.45
@@ -1242,7 +1355,7 @@ class TritonEngine(InferenceEngine):
     def _decode_v2_outputs(
         self, outputs: list[dict[str, Any]], data: Data
     ) -> Data | None:
-        conf_thres = self.spec.threshold if self.spec.threshold is not None else 0.25
+        conf_thres = _resolve_threshold(data, self.spec)
         iou_thres = (
             self.spec.iou_threshold if self.spec.iou_threshold is not None else 0.45
         )
@@ -1340,6 +1453,28 @@ class TritonEngine(InferenceEngine):
         body = r.json()
         if isinstance(body, dict) and "detections" in body:
             out = Result.model_validate(body).model_dump()
+            frame = decode(data["image"]) if data.get("image") else None
+            roi = data.get("roi") or self.spec.roi
+            classes = data.get("classes") or self.spec.classes
+            dets = list(out.get("detections", []))
+            if frame is not None:
+                h, w = frame.shape[:2]
+                dets = filter_detections(dets, w, h, classes=classes, roi=roi)
+                out["detections"] = dets
+                out["score"] = max((float(d["score"]) for d in dets), default=0.0)
+                if _should_annotate(data, self.spec):
+                    out["annotated_image"] = encode(
+                        annotate_frame(
+                            frame,
+                            dets,
+                            roi=roi,
+                            hud_text=f"TRITON | {len(dets)} objs",
+                        )
+                    )
+            elif classes:
+                dets = filter_detections(dets, 1, 1, classes=classes)
+                out["detections"] = dets
+                out["score"] = max((float(d["score"]) for d in dets), default=0.0)
         elif isinstance(body, dict) and isinstance(body.get("outputs"), list):
             parsed = self._decode_v2_outputs(body["outputs"], data)
             out = (
@@ -1423,24 +1558,48 @@ def validate_plugin_code(name: str, code: str) -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root_mod = alias.name.split(".")[0]
-                if root_mod in FORBIDDEN_IMPORTS:
-                    raise ValueError(f"forbidden import in custom plugin: {root_mod}")
+                if root_mod not in ALLOWED_PLUGIN_MODULES:
+                    raise ValueError(f"forbidden import in custom plugin: {alias.name}")
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                root_mod = node.module.split(".")[0]
-                if root_mod in FORBIDDEN_IMPORTS:
-                    raise ValueError(f"forbidden import in custom plugin: {root_mod}")
-            for alias in node.names:
-                if alias.name in FORBIDDEN_CALLS or alias.name in FORBIDDEN_IMPORTS:
-                    raise ValueError(
-                        f"forbidden import symbol in custom plugin: {alias.name}"
-                    )
+            mod = node.module or ""
+            if node.level or not mod:
+                raise ValueError("relative imports are forbidden in custom plugins")
+            if mod == "omni_worker.engines":
+                for alias in node.names:
+                    if alias.name not in ALLOWED_OMNI_ENGINE_SYMBOLS:
+                        raise ValueError(
+                            f"forbidden import symbol in custom plugin: {alias.name}"
+                        )
+            elif mod == "omni_worker.schemas":
+                for alias in node.names:
+                    if alias.name not in ALLOWED_OMNI_SCHEMA_SYMBOLS:
+                        raise ValueError(
+                            f"forbidden import symbol in custom plugin: {alias.name}"
+                        )
+            else:
+                root_mod = mod.split(".")[0]
+                if root_mod not in ALLOWED_PLUGIN_MODULES:
+                    raise ValueError(f"forbidden import in custom plugin: {mod}")
+                for alias in node.names:
+                    if (
+                        alias.name == "*"
+                        or alias.name in FORBIDDEN_CALLS
+                        or alias.name in FORBIDDEN_IMPORTS
+                    ):
+                        raise ValueError(
+                            f"forbidden import symbol in custom plugin: {alias.name}"
+                        )
         elif isinstance(node, ast.Name):
             if node.id in FORBIDDEN_CALLS or node.id == "__builtins__":
                 raise ValueError(f"forbidden builtin in custom plugin: {node.id}")
         elif isinstance(node, ast.Attribute):
-            if node.attr in FORBIDDEN_ATTRS:
-                raise ValueError(f"forbidden attribute in custom plugin: {node.attr}")
+            attr = node.attr
+            if attr in FORBIDDEN_ATTRS or (
+                attr.startswith("__")
+                and attr.endswith("__")
+                and attr not in ("__doc__", "__name__", "__init__")
+            ):
+                raise ValueError(f"forbidden attribute in custom plugin: {attr}")
         elif isinstance(node, ast.ClassDef) and node.name == "Plugin":
             has_plugin = True
     if not has_plugin:
@@ -1484,10 +1643,12 @@ class Registry:
                             "plugin %s skipped: %s", file.name, exc
                         )
                         continue
-            for _, eng in self.cache.values():
-                eng.close()
+            to_close = [eng for _, eng in self.cache.values()]
             self.cache.clear()
-            return sorted(self.plugins)
+            loaded = sorted(self.plugins)
+        for eng in to_close:
+            eng.close()
+        return loaded
 
     def list_plugins(self) -> list[Data]:
         with self.lock:
@@ -1605,22 +1766,31 @@ class Registry:
         return self.get(spec)
 
     @staticmethod
-    def _validate_result(spec: AlgorithmSpec, raw: Data) -> Data:
+    def _validate_result(spec: AlgorithmSpec, data: Data, raw: Data) -> Data:
         result = Result.model_validate(raw)
-        if spec.threshold is not None:
-            result.detections = [
-                d for d in result.detections if d.score >= spec.threshold
-            ]
-            if result.score < spec.threshold:
+        has_req_threshold = isinstance(
+            data.get("threshold"), (int, float)
+        ) and not isinstance(data.get("threshold"), bool)
+        if has_req_threshold or spec.threshold is not None:
+            effective = _resolve_threshold(data, spec)
+            before = len(result.detections)
+            result.detections = [d for d in result.detections if d.score >= effective]
+            if result.score < effective:
                 result.score = 0.0
+            elif len(result.detections) != before:
+                max_remaining = max((d.score for d in result.detections), default=0.0)
+                result.score = min(result.score, max_remaining)
         return result.model_dump(mode="json")
 
     def infer(self, spec: AlgorithmSpec, data: Data) -> Data:
-        return self._validate_result(spec, self.get(spec).infer(data))
+        return self._validate_result(spec, data, self.get(spec).infer(data))
 
     def infer_batch(self, spec: AlgorithmSpec, items: list[Data]) -> list[Data]:
         raw_results = self.get(spec).infer_batch(items)
-        return [self._validate_result(spec, raw) for raw in raw_results]
+        return [
+            self._validate_result(spec, item, raw)
+            for item, raw in zip(items, raw_results, strict=True)
+        ]
 
     def unload(self, key: str) -> None:
         old_eng: InferenceEngine | None = None

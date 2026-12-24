@@ -36,6 +36,7 @@ from omni_worker.engines import (
     decode,
     encode,
     find_default_onnx_weight,
+    should_annotate,
 )
 from omni_worker.schemas import AlgorithmSpec
 
@@ -73,7 +74,7 @@ class Plugin(AlgorithmPlugin):
             "engine": f"plugin:{self.name}",
             "custom_count": len(detections),
         }
-        if data.get("annotate") or self.spec.annotate:
+        if should_annotate(data, self.spec):
             out["annotated_image"] = encode(
                 annotate_frame(frame, detections, hud_text=f"{self.name.upper()} | {len(detections)}")
             )
@@ -86,6 +87,7 @@ const STATUS_LABEL: Record<string, { label: string; tone: 'success' | 'info' | '
   remote_ready: { label: 'API 就绪', tone: 'info' },
   sdk_ready: { label: 'SDK 就绪', tone: 'neutral' },
   unavailable: { label: '未安装', tone: 'warning' },
+  offline: { label: '离线', tone: 'warning' },
 }
 
 const DEFAULT_MODEL_BY_ENGINE: Record<string, string | undefined> = {
@@ -351,14 +353,17 @@ export function PluginStudio() {
     setSaving(true)
     try {
       await savePlugin(targetName, code)
-      await save('algorithms', {
-        id: `plugin-${targetName}`,
-        name: targetName,
-        engine: 'plugin',
-        plugin: targetName,
-        threshold: 0.25,
-        annotate: true,
-      })
+      const algId = `plugin-${targetName}`
+      if (!data.algorithms.some((a) => a.id === algId)) {
+        await save('algorithms', {
+          id: algId,
+          name: targetName,
+          engine: 'plugin',
+          plugin: targetName,
+          threshold: 0.25,
+          annotate: true,
+        })
+      }
       notice(`${targetName} 已重载`, 'success')
       setCreating(false)
       setSelected(targetName)
@@ -370,7 +375,7 @@ export function PluginStudio() {
     } finally {
       setSaving(false)
     }
-  }, [code, creating, formatPluginError, loadAll, newName, notice, refresh, selected])
+  }, [code, creating, data.algorithms, formatPluginError, loadAll, newName, notice, refresh, selected])
 
   async function onDelete(name: string) {
     try {
@@ -478,8 +483,15 @@ export function PluginStudio() {
               value={newName}
               onChange={(e) => {
                 const val = e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '')
+                const prevName = newName
                 setNewName(val)
                 setSelected(val)
+                setCode((prev) =>
+                  prev.replace(
+                    new RegExp(`^(\\s*name\\s*=\\s*["'])${prevName}(["'])`, 'm'),
+                    `$1${val}$2`,
+                  ),
+                )
               }}
               placeholder="插件标识 (snake_case)"
               style={{ maxWidth: 200 }}

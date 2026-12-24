@@ -15,8 +15,10 @@ build:
     cargo build --workspace --release
     uv sync --directory python/omni-worker --python 3.12
 
+python := if os_family() == "windows" { "python" } else { "python3" }
+
 dev:
-    python scripts/dev.py
+    {{python}} scripts/dev.py dev
 
 smoke:
-    python scripts/smoke.py
+    {{python}} scripts/dev.py smoke

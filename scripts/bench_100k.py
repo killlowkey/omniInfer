@@ -67,10 +67,19 @@ def wait_health(url: str, timeout: float = 20.0) -> None:
     raise RuntimeError(f"service failed to become healthy: {url}")
 
 
-def _stop_proc(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
+def _stop_proc(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None or proc.poll() is not None:
         return
     try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            proc.wait(timeout=5)
+            return
         proc.terminate()
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -114,13 +123,15 @@ def main() -> int:
             "OMNI_ALLOW_PRIVATE_URLS": "1",
         }
 
-        srv = subprocess.Popen([str(server_bin)], cwd=ROOT, env=env_s)
-        wrk = subprocess.Popen(
-            ["uv", "run", "--directory", str(WORKER), "omni-worker"],
-            cwd=WORKER,
-            env=env_w,
-        )
+        srv: subprocess.Popen[bytes] | None = None
+        wrk: subprocess.Popen[bytes] | None = None
         try:
+            srv = subprocess.Popen([str(server_bin)], cwd=ROOT, env=env_s)
+            wrk = subprocess.Popen(
+                ["uv", "run", "--directory", str(WORKER), "omni-worker"],
+                cwd=WORKER,
+                env=env_w,
+            )
             wait_health(f"{base}/health")
             wait_health(f"{w_url}/health")
             # Wait for worker heartbeat registration and fail fast if it never registers

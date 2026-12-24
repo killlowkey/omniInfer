@@ -89,15 +89,8 @@ fn sanitize_slug_part(raw: &str) -> String {
 }
 
 fn validate_media_relay_url(s: &str) -> anyhow::Result<()> {
-    let u = reqwest::Url::parse(s)?;
-    ensure!(
-        matches!(u.scheme(), "http" | "https" | "rtsp" | "rtsps")
-            && u.host().is_some()
-            && u.username().is_empty()
-            && u.password().is_none(),
-        "invalid media relay URL"
-    );
-    Ok(())
+    admin::validate_url_opts(s, &["http", "https", "rtsp", "rtsps"], true)
+        .map_err(|_| anyhow::anyhow!("invalid media relay URL"))
 }
 
 fn validate_gb_id(id_str: &str) -> anyhow::Result<()> {
@@ -138,16 +131,24 @@ pub(crate) fn resolve_stream_source(
     }
 
     if lower.starts_with("onvif://") || proto_hint == "onvif" {
-        let rest = url.get(8..).unwrap_or("").trim_matches('/');
-        let mut parts = rest.splitn(2, '/');
+        let (url_dev, url_ch) = if lower.starts_with("onvif://") {
+            let rest = url.get(8..).unwrap_or("").trim_matches('/');
+            let mut parts = rest.splitn(2, '/');
+            (
+                parts.next().filter(|s| !s.is_empty()),
+                parts.next().filter(|s| !s.is_empty()),
+            )
+        } else {
+            (None, None)
+        };
         let dev_id = stream["device_id"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .or_else(|| parts.next().filter(|s| !s.is_empty()));
+            .or(url_dev);
         let ch_token = stream["channel_id"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .or_else(|| parts.next().filter(|s| !s.is_empty()));
+            .or(url_ch);
         if device.is_none()
             && let Some(did) = dev_id
         {
@@ -185,10 +186,16 @@ pub(crate) fn resolve_stream_source(
     }
 
     if lower.starts_with("gb28181://") || proto_hint == "gb28181" {
-        let rest = url.get(10..).unwrap_or("").trim_matches('/');
-        let mut parts = rest.splitn(2, '/');
-        let url_dev = parts.next().filter(|s| !s.is_empty());
-        let url_ch = parts.next().filter(|s| !s.is_empty());
+        let (url_dev, url_ch) = if lower.starts_with("gb28181://") {
+            let rest = url.get(10..).unwrap_or("").trim_matches('/');
+            let mut parts = rest.splitn(2, '/');
+            (
+                parts.next().filter(|s| !s.is_empty()),
+                parts.next().filter(|s| !s.is_empty()),
+            )
+        } else {
+            (None, None)
+        };
         if device.is_none()
             && let Some(gid) = url_dev
         {
@@ -323,6 +330,12 @@ pub async fn upsert(State(app): State<App>, Json(mut v): Json<Value>) -> Api {
     if protocol == "onvif" {
         let ep = field(&v, "endpoint")?;
         admin::validate_url(ep)?;
+        if let Some(murl) = v["media_url"].as_str().filter(|s| !s.trim().is_empty()) {
+            admin::validate_url(murl)?;
+        }
+        if let Some(purl) = v["ptz_url"].as_str().filter(|s| !s.trim().is_empty()) {
+            admin::validate_url(purl)?;
+        }
         let parsed = reqwest::Url::parse(ep).map_err(anyhow::Error::from)?;
         v["host"] = json!(parsed.host_str().unwrap_or(""));
         v["port"] = json!(parsed.port_or_known_default().unwrap_or(80));
@@ -358,9 +371,6 @@ pub async fn upsert(State(app): State<App>, Json(mut v): Json<Value>) -> Api {
     if v["channels"].is_null() {
         v["channels"] = json!([]);
     }
-    if v["status"].is_null() {
-        v["status"] = json!("pending");
-    }
     v["created"] = json!(now());
 
     if let Ok(old) = app.db.get("devices", &key) {
@@ -372,26 +382,36 @@ pub async fn upsert(State(app): State<App>, Json(mut v): Json<Value>) -> Api {
         {
             v["password"] = old["password"].clone();
         }
-        for keep in [
-            "channels",
-            "manufacturer",
-            "model",
-            "firmware",
-            "media_url",
-            "ptz_url",
-            "status",
-            "last_seen",
-            "node_id",
-            "ip",
-            "port",
-        ] {
-            let empty_in_new = v[keep].is_null()
-                || v[keep].as_str().is_some_and(|s| s.is_empty())
-                || v[keep].as_array().is_some_and(Vec::is_empty);
-            if empty_in_new && !old[keep].is_null() {
-                v[keep] = old[keep].clone();
+        let onvif_endpoint_changed = protocol == "onvif"
+            && old["endpoint"].as_str().unwrap_or("") != v["endpoint"].as_str().unwrap_or("");
+        if !onvif_endpoint_changed {
+            for keep in [
+                "channels",
+                "manufacturer",
+                "model",
+                "firmware",
+                "media_url",
+                "ptz_url",
+                "status",
+                "last_seen",
+                "node_id",
+                "ip",
+                "port",
+            ] {
+                if protocol == "gb28181" && keep == "media_url" && v[keep].is_string() {
+                    continue;
+                }
+                let empty_in_new = v[keep].is_null()
+                    || v[keep].as_str().is_some_and(|s| s.is_empty())
+                    || v[keep].as_array().is_some_and(Vec::is_empty);
+                if empty_in_new && !old[keep].is_null() {
+                    v[keep] = old[keep].clone();
+                }
             }
         }
+    }
+    if v["status"].is_null() || v["status"].as_str().is_some_and(|s| s.is_empty()) {
+        v["status"] = json!("pending");
     }
     if let Some(obj) = v.as_object_mut() {
         obj.remove("clear_password");
@@ -486,6 +506,15 @@ pub async fn probe_onvif(State(app): State<App>, Json(body): Json<Value>) -> Api
         .map_err(|e| Error::upstream(e.into()))?;
 
     if let Some(mut dev) = stored {
+        if let Some(murl) = probed["media_url"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            admin::validate_url(murl)?;
+        }
+        if let Some(purl) = probed["ptz_url"].as_str().filter(|s| !s.trim().is_empty()) {
+            admin::validate_url(purl)?;
+        }
         dev["manufacturer"] = probed["manufacturer"].clone();
         dev["model"] = probed["model"].clone();
         dev["firmware"] = probed["firmware"].clone();
@@ -521,6 +550,15 @@ pub async fn sync_device(State(app): State<App>, Path(key): Path<String>) -> Api
             .json::<Value>()
             .await
             .map_err(|e| Error::upstream(e.into()))?;
+        if let Some(murl) = probed["media_url"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            admin::validate_url(murl)?;
+        }
+        if let Some(purl) = probed["ptz_url"].as_str().filter(|s| !s.trim().is_empty()) {
+            admin::validate_url(purl)?;
+        }
         dev["manufacturer"] = probed["manufacturer"].clone();
         dev["model"] = probed["model"].clone();
         dev["firmware"] = probed["firmware"].clone();
@@ -734,15 +772,23 @@ pub async fn bind_channels(
             "running": false,
             "created": now(),
         });
-        if let Ok(old) = app.db.get("streams", &sid)
-            && old["running"] == true
-        {
+        let already_running = {
+            let _guard = app.stream_lock.lock().await;
+            if let Ok(old) = app.db.get("streams", &sid)
+                && old["running"] == true
+            {
+                Some(old)
+            } else {
+                app.db.put("streams", &stream_val)?;
+                if let Some(entry) = ShardedStreamRegistry::from_db_value(&stream_val) {
+                    app.streams.upsert(entry);
+                }
+                None
+            }
+        };
+        if let Some(old) = already_running {
             created.push(old);
             continue;
-        }
-        app.db.put("streams", &stream_val)?;
-        if let Some(entry) = ShardedStreamRegistry::from_db_value(&stream_val) {
-            app.streams.upsert(entry);
         }
         if auto_start {
             match admin::start_or_stop_stream(&app, &sid, true).await {

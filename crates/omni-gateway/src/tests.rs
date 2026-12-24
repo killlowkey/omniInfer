@@ -1008,3 +1008,148 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
         );
     }
 }
+
+#[tokio::test]
+async fn bugfix_regressions_fallback_device_edit_prune_and_scheduler() {
+    use omni_scheduler::{LocalPoolScheduler, SchedulerBackend};
+
+    let worker = serve(Router::new().route(
+        "/chat",
+        post(|Json(v): Json<Value>| async move {
+            if v["model"]["id"] == "primary" {
+                return (StatusCode::BAD_GATEWAY, "upstream llm error").into_response();
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"text":"fallback ok","input_tokens":1,"output_tokens":2})),
+            )
+                .into_response()
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id":"w1","seen":now(),"url":worker,"devices":[{"name":"cpu","kind":"cpu","free_mb":0}]}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "models",
+            &json!({"id":"fallback","engine":"mock","name":"Fallback","created":now()}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "models",
+            &json!({"id":"primary","engine":"mock","name":"Primary","fallback_id":"fallback","created":now()}),
+        )
+        .unwrap();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Primary model 502 must not blacklist sole healthy worker; fallback_id succeeds
+    let res = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("admin")
+        .json(&json!({"model":"primary","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "fallback ok");
+
+    // 2. Unknown model returns 404 Not Found (not 502)
+    let missing = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("admin")
+        .json(&json!({"model":"does-not-exist","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 3. Editing an online GB28181 device preserves online status and allows clearing media_url
+    app.db
+        .put(
+            "devices",
+            &json!({
+                "id": "gb-cam1",
+                "name": "GB Cam",
+                "protocol": "gb28181",
+                "gb_device_id": "34020000001110000099",
+                "media_url": "rtsp://10.0.0.10:554/live",
+                "status": "online",
+                "created": now()
+            }),
+        )
+        .unwrap();
+    let edited: Value = client
+        .post(format!("{base}/api/v1/devices"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "id": "gb-cam1",
+            "name": "GB Cam Updated",
+            "protocol": "gb28181",
+            "gb_device_id": "34020000001110000099",
+            "media_url": ""
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edited["status"], "online");
+    assert_eq!(edited["media_url"], "");
+
+    // 4. ONVIF resolve_stream_source parses channel token when device_id is present but channel_id is absent
+    app.db
+        .put(
+            "devices",
+            &json!({
+                "id": "onvif-1",
+                "name": "ONVIF Cam",
+                "protocol": "onvif",
+                "endpoint": "http://192.168.1.50/onvif/device_service",
+                "channels": [{"id":"Profile_2","token":"Profile_2","rtsp_url":"rtsp://192.168.1.50:554/ch2"}],
+                "created": now()
+            }),
+        )
+        .unwrap();
+    let (cfg, _) = devices::resolve_stream_source(
+        &app,
+        &json!({
+            "url": "onvif://onvif-1/Profile_2",
+            "protocol": "onvif",
+            "device_id": "onvif-1"
+        }),
+    )
+    .unwrap();
+    assert_eq!(cfg.unwrap()["profile_token"], "Profile_2");
+
+    // 5. Scheduler ignores empty device/plugin strings
+    let nodes = app.db.list("nodes").unwrap();
+    let ranked = LocalPoolScheduler.rank(
+        &nodes,
+        &json!({"device": "", "plugin": "", "node_id": ""}),
+        now(),
+    );
+    assert_eq!(ranked.len(), 1);
+
+    // 6. Sqlite::prune preserves pending deliveries
+    app.db
+        .put("deliveries", &json!({"id":"d1","status":"pending"}))
+        .unwrap();
+    app.db
+        .put("deliveries", &json!({"id":"d2","status":"delivered"}))
+        .unwrap();
+    app.db
+        .put("deliveries", &json!({"id":"d3","status":"delivered"}))
+        .unwrap();
+    app.db.prune("deliveries", 1).unwrap();
+    assert!(app.db.get("deliveries", "d1").is_ok());
+}

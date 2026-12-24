@@ -14,6 +14,15 @@ impl fmt::Display for WorkerHttpError {
 }
 impl std::error::Error for WorkerHttpError {}
 
+#[derive(Debug)]
+pub(crate) struct NoWorkerError;
+impl fmt::Display for NoWorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("no compatible live worker")
+    }
+}
+impl std::error::Error for NoWorkerError {}
+
 async fn check_worker_response(
     path: &str,
     response: reqwest::Response,
@@ -47,13 +56,28 @@ fn should_failover(err: &anyhow::Error) -> bool {
     })
 }
 
+fn should_disable_node(err: &anyhow::Error) -> bool {
+    if err
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.is_connect() || e.is_timeout())
+    {
+        return true;
+    }
+    err.downcast_ref::<WorkerHttpError>().is_some_and(|e| {
+        matches!(
+            e.status,
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        )
+    })
+}
+
 impl App {
     pub(crate) fn worker_for(&self, spec: &Value) -> anyhow::Result<Value> {
         LocalPoolScheduler
             .rank(&self.db.list("nodes")?, spec, now())
             .into_iter()
             .next()
-            .context("no compatible live worker")
+            .ok_or_else(|| NoWorkerError.into())
     }
     pub(crate) async fn get(&self, node: &Value, path: &str) -> anyhow::Result<reqwest::Response> {
         let url = format!("{}{path}", field(node, "url")?.trim_end_matches('/'));
@@ -99,14 +123,22 @@ impl App {
         body: &Value,
     ) -> anyhow::Result<reqwest::Response> {
         let candidates = LocalPoolScheduler.rank(&self.db.list("nodes")?, spec, now());
-        let mut last = anyhow::anyhow!("no compatible live worker");
-        for mut node in candidates {
+        let multiple = candidates.len() > 1;
+        let mut last: anyhow::Error = NoWorkerError.into();
+        for node in candidates {
             match self.post_with_client(client, &node, path, body).await {
                 Ok(r) => return Ok(r),
                 Err(e) => {
                     if should_failover(&e) {
-                        node["disabled_until"] = json!(now() + 10);
-                        self.db.put("nodes", &node)?;
+                        if should_disable_node(&e)
+                            && multiple
+                            && let Some(nid) = node["id"].as_str()
+                        {
+                            let mut latest =
+                                self.db.get("nodes", nid).unwrap_or_else(|_| node.clone());
+                            latest["disabled_until"] = json!(now() + 10);
+                            let _ = self.db.put("nodes", &latest);
+                        }
                         last = e;
                     } else {
                         return Err(e);

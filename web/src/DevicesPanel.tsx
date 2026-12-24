@@ -56,6 +56,9 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
   const [probeResult, setProbeResult] = useState<{
     manufacturer?: string
     model?: string
+    firmware?: string
+    media_url?: string
+    ptz_url?: string
     channels: DeviceChannel[]
   }>()
   const [probing, setProbing] = useState(false)
@@ -131,6 +134,9 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
       setProbeResult({
         manufacturer: res.manufacturer,
         model: res.model,
+        firmware: res.firmware,
+        media_url: res.media_url,
+        ptz_url: res.ptz_url,
         channels: res.channels ?? [],
       })
       notice(`探测成功，发现 ${res.channels?.length ?? 0} 个媒体通道`, 'success')
@@ -491,6 +497,9 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
                     ? {
                         manufacturer: probeResult.manufacturer,
                         model: probeResult.model,
+                        firmware: probeResult.firmware,
+                        media_url: probeResult.media_url,
+                        ptz_url: probeResult.ptz_url,
                         channels: probeResult.channels,
                         status: 'online',
                       }
@@ -754,6 +763,12 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
             label="创建并绑定"
             cancel={() => setBindModal(undefined)}
             submit={async (f) => {
+              if (
+                (bindModal.device.channels?.length ?? 0) > 0 &&
+                bindModal.selectedChannels.length === 0
+              ) {
+                throw Error('请至少选择一个通道')
+              }
               const res = await bindDeviceChannels(bindModal.device.id, {
                 channels: bindModal.selectedChannels,
                 algorithm_id: str(f, 'algorithm'),

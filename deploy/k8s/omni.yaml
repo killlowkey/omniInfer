@@ -4,8 +4,11 @@
 #     --from-literal=OMNI_ADMIN_KEY="$(openssl rand -hex 32)" \
 #     --from-literal=OMNI_WORKER_TOKEN="$(openssl rand -hex 32)"
 #
-# Optional LLM provider keys can also be added to `omni-keys` (e.g. OPENAI_API_KEY,
-# ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, DASHSCOPE_API_KEY, ZHIPU_API_KEY, ARK_API_KEY).
+# Optional LLM provider keys can be placed in a separate `omni-provider-keys` Secret
+# mounted into worker pods (so OMNI_ADMIN_KEY is never exposed to workers):
+#   kubectl create secret generic omni-provider-keys \
+#     --from-literal=OPENAI_API_KEY=... --from-literal=DEEPSEEK_API_KEY=...
+#   (also supports ANTHROPIC_API_KEY, DASHSCOPE_API_KEY, ZHIPU_API_KEY, ARK_API_KEY).
 #
 # Example Secret manifest (do not commit real secrets):
 # ---
@@ -100,6 +103,8 @@ spec:
           image: omni-worker:local
           ports:
             - containerPort: 8090
+          envFrom:
+            - secretRef: {name: omni-provider-keys, optional: true}
           env:
             - name: POD_IP
               valueFrom:
@@ -133,7 +138,6 @@ spec:
               memory: "4Gi"
           volumeMounts:
             - {name: weights, mountPath: /app/weights}
-            - {name: plugins, mountPath: /app/plugins/algorithms}
           readinessProbe:
             httpGet: {path: /health, port: 8090}
             initialDelaySeconds: 5
@@ -143,10 +147,9 @@ spec:
             initialDelaySeconds: 15
             periodSeconds: 20
       volumes:
-        # Use a ReadWriteMany (RWX) PVC in production to share uploaded weights and plugins across replicas.
+        # Use a ReadWriteMany (RWX) PVC in production to share uploaded weights across replicas.
+        # Built-in plugins live in /app/plugins/algorithms inside the worker image (do not shadow with an emptyDir).
         - name: weights
-          emptyDir: {}
-        - name: plugins
           emptyDir: {}
 ---
 apiVersion: autoscaling/v2

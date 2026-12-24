@@ -344,7 +344,7 @@ export type EngineDescriptor = {
   default_base_url?: string
   default_key_env?: string
   description: string
-  runtime_status: 'native' | 'onnx_compat' | 'remote_ready' | 'sdk_ready' | 'unavailable'
+  runtime_status: 'native' | 'onnx_compat' | 'remote_ready' | 'sdk_ready' | 'unavailable' | 'offline'
 }
 
 export type EnginesResponse = {
@@ -942,7 +942,7 @@ export async function eventStream(
     headers: { Authorization: 'Bearer ' + token },
     signal,
   })
-  if (!res.ok || !res.body) throw Error(res.statusText)
+  if (!res.ok || !res.body) throw new ApiError(res.status, res.statusText || 'SSE connection failed')
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
   opened()
   let buf = ''

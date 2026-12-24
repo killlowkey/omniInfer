@@ -140,7 +140,8 @@ def parse_ws_discovery_response(
         for scope in scopes:
             lower = scope.lower()
             if "/name/" in lower:
-                name = unquote(scope.split("/name/", 1)[-1].split("/Name/", 1)[-1])
+                idx = lower.index("/name/") + len("/name/")
+                name = unquote(scope[idx:])
             elif "/hardware/" in lower:
                 idx = lower.index("/hardware/") + len("/hardware/")
                 hardware = unquote(scope[idx:])
@@ -156,7 +157,10 @@ def parse_ws_discovery_response(
         )
         parsed = urlsplit(endpoint)
         host = parsed.hostname or source_ip
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            continue
         epr = _find_text(match, "Address") or endpoint
         matches.append(
             {
@@ -278,16 +282,37 @@ def _soap_envelope(
     return xml.encode("utf-8")
 
 
-def _normalize_xaddr(xaddr: str, fallback_endpoint: str) -> str:
+def _format_netloc(host: str, port: int | None) -> str:
+    h = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"{h}:{port}" if port else h
+
+
+def _same_host(url_a: str, url_b: str) -> bool:
+    ha = (urlsplit(url_a).hostname or "").strip().lower().rstrip(".")
+    hb = (urlsplit(url_b).hostname or "").strip().lower().rstrip(".")
+    return bool(ha and hb and ha == hb)
+
+
+def _normalize_xaddr(
+    xaddr: str,
+    fallback_endpoint: str,
+    *,
+    allowed_schemes: tuple[str, ...] = ("http", "https"),
+    require_same_host: bool = True,
+) -> str:
     cleaned = (xaddr or "").strip()
     if not cleaned:
         return fallback_endpoint
     parsed = urlsplit(cleaned)
     fb = urlsplit(fallback_endpoint)
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("invalid ONVIF service port") from exc
     if parsed.hostname in (None, "", "0.0.0.0", "::"):
         host = fb.hostname or ""
-        port = parsed.port or fb.port
-        netloc = f"{host}:{port}" if port else host
+        port = parsed_port or fb.port
+        netloc = _format_netloc(host, port)
         cleaned = urlunsplit(
             (
                 parsed.scheme or fb.scheme or "http",
@@ -297,29 +322,29 @@ def _normalize_xaddr(xaddr: str, fallback_endpoint: str) -> str:
                 "",
             )
         )
-    return validate_external_url(
+    validated = validate_external_url(
         cleaned,
-        allowed_schemes=("http", "https"),
+        allowed_schemes=allowed_schemes,
         reject_query_fragment=False,
     )
+    if require_same_host and not _same_host(validated, fallback_endpoint):
+        raise ValueError("ONVIF service URL host does not match device endpoint")
+    return validated
 
 
 def build_authenticated_rtsp_url(
     rtsp_url: str, username: str = "", password: str = ""
 ) -> str:
-    """Validates an RTSP URL and attaches credentials strictly for in-memory FFmpeg open."""
+    """Validates an RTSP/HTTP stream URL and attaches credentials strictly for in-memory FFmpeg open."""
     validated = validate_external_url(
         rtsp_url,
-        allowed_schemes=("rtsp", "rtsps"),
+        allowed_schemes=("rtsp", "rtsps", "http", "https"),
         reject_query_fragment=False,
     )
     if not username:
         return validated
     parsed = urlsplit(validated)
-    host = parsed.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    netloc = _format_netloc(parsed.hostname or "", parsed.port)
     u = quote(username, safe="")
     p = quote(password, safe="")
     auth_netloc = f"{u}:{p}@{netloc}" if password else f"{u}@{netloc}"
@@ -361,6 +386,8 @@ class OnvifClient:
             allowed_schemes=("http", "https"),
             reject_query_fragment=False,
         )
+        if authenticated and self.username and not _same_host(target, self.endpoint):
+            raise ValueError("ONVIF service URL host does not match device endpoint")
         user = self.username if authenticated else ""
         pwd = self.password if authenticated else ""
         payload = _soap_envelope(
@@ -423,7 +450,7 @@ class OnvifClient:
         except httpx.HTTPError as exc:
             raise ValueError(
                 sanitize_error(f"ONVIF request failed: {exc}", self.password)
-            ) from exc
+            ) from None
 
         if resp.status_code == 401:
             raise ValueError("ONVIF authentication failed (401 Unauthorized)")
@@ -525,6 +552,20 @@ class OnvifClient:
         )
         return {"media_url": media_url, "ptz_url": ptz_url}
 
+    @staticmethod
+    def _safe_int(val: str, default: int = 0) -> int:
+        try:
+            return int(float(val)) if val else default
+        except ValueError:
+            return default
+
+    @staticmethod
+    def _safe_float(val: str, default: float = 0.0) -> float:
+        try:
+            return float(val) if val else default
+        except ValueError:
+            return default
+
     def get_profiles(self, media_url: str) -> list[Data]:
         root = self._soap_call(
             media_url,
@@ -539,15 +580,17 @@ class OnvifClient:
             name = _find_text(prof, "Name") or token
             enc = _find_first(prof, "VideoEncoderConfiguration")
             codec = _find_text(enc, "Encoding") if enc is not None else ""
-            width = int(_find_text(enc, "Width", "0") or 0) if enc is not None else 0
-            height = int(_find_text(enc, "Height", "0") or 0) if enc is not None else 0
+            width = self._safe_int(_find_text(enc, "Width")) if enc is not None else 0
+            height = self._safe_int(_find_text(enc, "Height")) if enc is not None else 0
             fps = (
-                float(_find_text(enc, "FrameRateLimit", "0") or 0)
+                self._safe_float(_find_text(enc, "FrameRateLimit"))
                 if enc is not None
                 else 0.0
             )
             bitrate = (
-                int(_find_text(enc, "BitrateLimit", "0") or 0) if enc is not None else 0
+                self._safe_int(_find_text(enc, "BitrateLimit"))
+                if enc is not None
+                else 0
             )
             ptz_supported = _find_first(prof, "PTZConfiguration") is not None
             profiles.append(
@@ -581,10 +624,11 @@ class OnvifClient:
         uri = _find_text(root, "Uri")
         if not uri:
             return ""
-        return validate_external_url(
+        return _normalize_xaddr(
             uri,
+            self.endpoint,
             allowed_schemes=("rtsp", "rtsps", "http", "https"),
-            reject_query_fragment=False,
+            require_same_host=False,
         )
 
     def get_snapshot_uri(self, media_url: str, profile_token: str) -> str:
@@ -742,7 +786,7 @@ def fetch_onvif_snapshot(
     except httpx.HTTPError as exc:
         raise ValueError(
             sanitize_error(f"ONVIF snapshot failed: {exc}", password)
-        ) from exc
+        ) from None
     if resp.status_code >= 400 or not resp.content:
         raise ValueError(f"ONVIF snapshot HTTP {resp.status_code}")
     return resp.content
@@ -759,7 +803,14 @@ def resolve_onvif_stream_target(source_config: dict[str, Any]) -> dict[str, str]
     snapshot_url = str(source_config.get("snapshot_url") or "").strip()
     transport = str(source_config.get("transport") or "rtsp").strip().lower()
 
-    if endpoint and (not rtsp_url and not snapshot_url):
+    need_probe = bool(
+        endpoint
+        and (
+            (transport == "snapshot" and not snapshot_url)
+            or (transport != "snapshot" and not rtsp_url and not snapshot_url)
+        )
+    )
+    if need_probe:
         client = OnvifClient(endpoint, username=username, password=password)
         client.sync_clock()
         if not media_url:
@@ -769,14 +820,24 @@ def resolve_onvif_stream_target(source_config: dict[str, Any]) -> dict[str, str]
             if not profiles:
                 raise ValueError("ONVIF device returned no media profiles")
             profile_token = str(profiles[0]["token"])
-        try:
-            rtsp_url = client.get_stream_uri(media_url, profile_token)
-        except Exception:  # noqa: BLE001
-            rtsp_url = ""
-        try:
-            snapshot_url = client.get_snapshot_uri(media_url, profile_token)
-        except Exception:  # noqa: BLE001
-            snapshot_url = ""
+        if not rtsp_url:
+            try:
+                rtsp_url = client.get_stream_uri(media_url, profile_token)
+            except Exception:  # noqa: BLE001
+                rtsp_url = ""
+        if not snapshot_url:
+            try:
+                snapshot_url = client.get_snapshot_uri(media_url, profile_token)
+            except Exception:  # noqa: BLE001
+                snapshot_url = ""
+
+    if (
+        endpoint
+        and snapshot_url
+        and username
+        and not _same_host(snapshot_url, endpoint)
+    ):
+        raise ValueError("ONVIF snapshot URL host does not match device endpoint")
 
     if not rtsp_url and not snapshot_url:
         raise ValueError("ONVIF stream target has neither RTSP nor Snapshot URI")

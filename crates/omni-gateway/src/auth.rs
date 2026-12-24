@@ -60,12 +60,12 @@ pub trait AuthProvider {
 }
 impl App {
     fn lookup_app_by_digest(&self, digest: &str) -> Result<Option<Value>, StatusCode> {
-        {
+        let generation = {
             let guard = self
                 .app_cache
                 .read()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if let Some(map) = guard.as_ref() {
+            if let Some(map) = guard.1.as_ref() {
                 return Ok(map.get(digest).and_then(|a| {
                     a["digest"]
                         .as_str()
@@ -73,7 +73,8 @@ impl App {
                         .then(|| a.clone())
                 }));
             }
-        }
+            guard.0
+        };
         let rows = self
             .db
             .list("apps")
@@ -88,8 +89,10 @@ impl App {
                 map.insert(d.to_owned(), a);
             }
         }
-        if let Ok(mut guard) = self.app_cache.write() {
-            *guard = Some(map);
+        if let Ok(mut guard) = self.app_cache.write()
+            && guard.0 == generation
+        {
+            guard.1 = Some(map);
         }
         Ok(found)
     }

@@ -13,6 +13,7 @@ from omni_worker.engines import (
     encode,
     find_default_onnx_weight,
     resolve_weight_path,
+    should_annotate,
 )
 from omni_worker.schemas import AlgorithmSpec
 
@@ -76,9 +77,7 @@ class Plugin(AlgorithmPlugin):
 
     def close(self) -> None:
         with self._lock:
-            if self._detector is not None:
-                self._detector.close()
-                self._detector = None
+            self._detector = None
 
     def infer(self, data: Data) -> Data:
         if not data.get("image"):
@@ -120,10 +119,12 @@ class Plugin(AlgorithmPlugin):
         for obj in detections:
             if str(obj.get("label", "")).lower() != "person":
                 continue
-            workers += 1
             x1, y1, x2, y2 = [round(float(v)) for v in obj["box"]]
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(w, x2), min(h, y2)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            workers += 1
             bh = max(1, y2 - y1)
 
             # 1. Head region: colored industrial hard-hat check (yellow/orange/red/blue; excludes white walls/sky)
@@ -189,9 +190,17 @@ class Plugin(AlgorithmPlugin):
             )
 
         violations = helmet_violations + vest_violations
+        violation_score = max(
+            (
+                float(d["score"])
+                for d in results
+                if d["label"] in ("no_helmet", "no_vest")
+            ),
+            default=0.0,
+        )
         out: Data = {
             "detections": results,
-            "score": max((float(d["score"]) for d in results), default=0.0),
+            "score": violation_score,
             "workers": workers,
             "violations": violations,
             "helmet_violations": helmet_violations,
@@ -200,7 +209,7 @@ class Plugin(AlgorithmPlugin):
             "compliant": violations == 0,
             "engine": "plugin:ppe_safety",
         }
-        if data.get("annotate") or self.spec.annotate:
+        if should_annotate(data, self.spec):
             out["annotated_image"] = encode(
                 annotate_frame(
                     frame,

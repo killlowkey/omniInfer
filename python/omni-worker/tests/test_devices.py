@@ -554,6 +554,37 @@ def test_gb28181_full_sip_register_catalog_ptz_invite_rtp_and_bye(client):
         while time.monotonic() < deadline and not state["bye_received"]:
             time.sleep(0.05)
         assert state["bye_received"] is True
+
+        # Unauthenticated / spoofed SIP MESSAGE from unknown socket is rejected (401)
+        spoof_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        spoof_sock.bind(("127.0.0.1", 0))
+        spoof_port = spoof_sock.getsockname()[1]
+        spoof_sock.settimeout(2.0)
+        try:
+            fake_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                "<Notify><CmdType>Keepalive</CmdType><SN>9</SN>"
+                f"<DeviceID>{dev_id}</DeviceID><Status>OK</Status></Notify>"
+            ).encode()
+            spoof_req = (
+                "MESSAGE sip:34020000002000000001@3402000000 SIP/2.0\r\n"
+                f"Via: SIP/2.0/UDP 127.0.0.1:{spoof_port};branch=z9hG4bKspoof1\r\n"
+                f"From: <sip:{dev_id}@3402000000>;tag=spooftag\r\n"
+                "To: <sip:34020000002000000001@3402000000>\r\n"
+                "Call-ID: spoof-01@127.0.0.1\r\n"
+                "CSeq: 1 MESSAGE\r\n"
+                "Content-Type: Application/MANSCDP+xml\r\n"
+                f"Content-Length: {len(fake_xml)}\r\n\r\n"
+            ).encode() + fake_xml
+            spoof_sock.sendto(spoof_req, server_addr)
+            reply_bytes, _ = spoof_sock.recvfrom(4096)
+            reply_msg = parse_sip_message(reply_bytes)
+            assert reply_msg is not None and reply_msg.status_code == 401
+            # Original camera port must not have been hijacked
+            cur_devs = client.get("/devices/gb28181/status").json()["devices"]
+            assert cur_devs[0]["port"] == ipc_port
+        finally:
+            spoof_sock.close()
     finally:
         state["stop"] = True
         ipc_sock.close()

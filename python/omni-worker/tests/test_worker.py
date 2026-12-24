@@ -531,3 +531,89 @@ def test_video_overlay_infer_and_raw_snapshot(client):
         and snap_raw["image"] != snap_ann["image"]
     )
     assert client.post("/streams/stop", json={"id": "camera"}).is_success
+
+
+def test_bugfix_regressions(client, tmp_path, monkeypatch):
+    import cv2
+
+    # 1. Plugin AST allowlist blocks sandbox escape attempts (io, getattr, wholesale omni_worker import)
+    monkeypatch.setenv("OMNI_PLUGIN_DIR", str(tmp_path / "plugins"))
+    monkeypatch.setenv("OMNI_ALLOW_PLUGIN_EDIT", "1")
+    for name, code in [
+        ("bad_io", "import io\nclass Plugin: pass"),
+        (
+            "bad_getattr",
+            (
+                "from omni_worker.engines import AlgorithmPlugin\n"
+                "class Plugin(AlgorithmPlugin):\n"
+                "    name = 'bad_getattr'\n"
+                "    def infer(self, d):\n"
+                "        getattr(self, '__class__')\n"
+                "        return {'detections': [], 'score': 0.0}\n"
+            ),
+        ),
+        ("bad_mod", "import omni_worker.engines\nclass Plugin: pass"),
+    ]:
+        resp = client.put(f"/plugins/{name}", json={"code": code})
+        assert resp.status_code == 400, (
+            f"expected 400 for {name}, got {resp.status_code}"
+        )
+
+    # 2. Empty image returns 400 (never 502) and reversed crop box succeeds
+    empty_res = client.post("/crop", json={"image": "", "box": [0, 0, 10, 10]})
+    assert empty_res.status_code == 400
+    img_b64 = encode(np.full((60, 80, 3), 100, np.uint8))
+    rev_crop = client.post("/crop", json={"image": img_b64, "box": [50, 40, 10, 10]})
+    assert rev_crop.status_code == 200
+    assert decode(rev_crop.json()["image"]).shape[:2] == (30, 40)
+
+    # 3. Per-request threshold lower than spec.threshold is respected by Registry._validate_result
+    spec_high = {**MOCK, "threshold": 0.99}
+    r_high = client.post(
+        "/infer", json={"algorithm": spec_high, "input": {"image": img_b64}}
+    ).json()
+    assert r_high["detections"] == []
+    r_override = client.post(
+        "/infer",
+        json={"algorithm": spec_high, "input": {"image": img_b64, "threshold": 0.5}},
+    ).json()
+    assert len(r_override["detections"]) == 1
+
+    # 4. Compliant worker in ppe_safety produces score 0.0 and honors annotate=False
+    compliant_frame = np.full((200, 120, 3), (30, 30, 30), np.uint8)
+    # Yellow hard-hat in head region + high-vis orange vest in torso region
+    cv2.rectangle(compliant_frame, (20, 20), (100, 65), (0, 220, 255), -1)
+    cv2.rectangle(compliant_frame, (20, 70), (100, 140), (0, 140, 255), -1)
+    ppe_res = client.post(
+        "/infer",
+        json={
+            "algorithm": {
+                **MOCK,
+                "id": "ppe_test",
+                "engine": "plugin",
+                "plugin": "ppe_safety",
+                "annotate": True,
+            },
+            "input": {
+                "image": encode(compliant_frame),
+                "annotate": False,
+                "detections": [
+                    {"label": "person", "score": 0.92, "box": [20, 20, 100, 190]}
+                ],
+            },
+        },
+    ).json()
+    assert ppe_res["compliant"] is True
+    assert ppe_res["score"] == 0.0
+    assert "annotated_image" not in ppe_res
+
+    # 5. Alibaba IMDS (100.100.100.200) and AWS IPv6 IMDS blocked unconditionally
+    for imds in ("http://100.100.100.200/latest", "http://[fd00:ec2::254]/latest"):
+        r = client.post(
+            "/infer",
+            json={
+                "algorithm": {**MOCK, "engine": "http", "url": imds},
+                "input": {"data": 1},
+            },
+        )
+        assert r.status_code == 400

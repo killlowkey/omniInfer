@@ -11,6 +11,7 @@ from omni_worker.engines import (
     filter_detections,
     find_default_onnx_weight,
     resolve_weight_path,
+    should_annotate,
 )
 from omni_worker.schemas import AlgorithmSpec
 
@@ -70,19 +71,12 @@ class Plugin(AlgorithmPlugin):
 
     def close(self) -> None:
         with self._lock:
-            if self._detector is not None:
-                self._detector.close()
-                self._detector = None
+            self._detector = None
 
     def infer(self, data: Data) -> Data:
         frame = decode(data["image"]) if data.get("image") else None
         params = self.spec.params or {}
-        roi = (
-            data.get("roi")
-            or getattr(self.spec, "roi", None)
-            or params.get("roi")
-            or [0, 0, 1, 1]
-        )
+        roi = data.get("roi") or self.spec.roi or params.get("roi") or [0, 0, 1, 1]
         classes = (
             data.get("classes")
             or self.spec.classes
@@ -101,8 +95,11 @@ class Plugin(AlgorithmPlugin):
         effective_roi: list[Any] | None = roi
         if frame is not None:
             h, w = frame.shape[:2]
-        elif data.get("width") and data.get("height"):
-            w, h = int(data["width"]), int(data["height"])
+        elif (data.get("frame_width") or data.get("width")) and (
+            data.get("frame_height") or data.get("height")
+        ):
+            w = int(data.get("frame_width") or data["width"])
+            h = int(data.get("frame_height") or data["height"])
         else:
             # When image dimensions are absent and upstream boxes are in pixel coordinates (> 1.0),
             # avoid dropping valid pixel-box detections against a dummy 1x1 frame.
@@ -123,7 +120,7 @@ class Plugin(AlgorithmPlugin):
             "count": len(matches),
             "engine": "plugin:intrusion",
         }
-        if frame is not None and (data.get("annotate") or self.spec.annotate):
+        if frame is not None and should_annotate(data, self.spec):
             out["annotated_image"] = encode(
                 annotate_frame(
                     frame,

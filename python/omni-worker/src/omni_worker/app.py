@@ -214,7 +214,9 @@ async def heartbeat(
             )
             if isinstance(resp, dict) and isinstance(resp.get("gb28181_config"), dict):
                 desired = Gb28181Config.from_dict(resp["gb28181_config"])
-                if desired.enabled and not gb28181.running:
+                if desired != gb28181.config or (
+                    desired.enabled and not gb28181.running
+                ):
                     await gb28181.configure(desired)
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).warning(
@@ -322,7 +324,7 @@ async def capabilities():
 
 @app.post("/chat")
 async def chat(req: Chat):
-    provider = adapter(req.model)
+    provider = await asyncio.to_thread(adapter, req.model)
     if not req.stream:
         async with aclosing(provider.generate(req)) as stream:
             async for item in stream:
@@ -343,7 +345,8 @@ async def chat(req: Chat):
 
 @app.post("/embed")
 async def embed(req: Embed):
-    return {"vectors": await adapter(req.model).embed(req.input)}
+    provider = await asyncio.to_thread(adapter, req.model)
+    return {"vectors": await provider.embed(req.input)}
 
 
 @app.post("/infer")
@@ -364,7 +367,9 @@ async def crop(req: Crop):
     def run() -> str:
         frame = decode(req.image)
         h, w = frame.shape[:2]
-        x1, y1, x2, y2 = (round(v) for v in req.box)
+        rx1, ry1, rx2, ry2 = (round(v) for v in req.box)
+        x1, x2 = min(rx1, rx2), max(rx1, rx2)
+        y1, y2 = min(ry1, ry2), max(ry1, ry2)
         x1, y1 = max(0, min(x1, w - 1)), max(0, min(y1, h - 1))
         x2, y2 = max(x1 + 1, min(x2, w)), max(y1 + 1, min(y2, h))
         return encode(frame[y1:y2, x1:x2])
@@ -468,27 +473,27 @@ async def upload_weight(
     tmp = folder / f".{safe}.{secrets.token_hex(6)}.part"
     written = 0
     fh = await asyncio.to_thread(tmp.open, "wb")
+    committed = False
     try:
         async for chunk in request.stream():
             if not chunk:
                 continue
             written += len(chunk)
             if written > MAX_WEIGHT_BYTES:
-                await asyncio.to_thread(fh.close)
-                await asyncio.to_thread(tmp.unlink, missing_ok=True)
                 return JSONResponse(
                     {"detail": "weight file exceeds 512 MB limit"}, status_code=413
                 )
             await asyncio.to_thread(fh.write, chunk)
         await asyncio.to_thread(fh.close)
         if written == 0:
-            await asyncio.to_thread(tmp.unlink, missing_ok=True)
             return JSONResponse({"detail": "empty weight file"}, status_code=400)
         await asyncio.to_thread(tmp.replace, dest)
-    except Exception:
-        await asyncio.to_thread(fh.close)
-        await asyncio.to_thread(tmp.unlink, missing_ok=True)
-        raise
+        committed = True
+    finally:
+        if not fh.closed:
+            await asyncio.shield(asyncio.to_thread(fh.close))
+        if not committed:
+            await asyncio.shield(asyncio.to_thread(tmp.unlink, missing_ok=True))
 
     def _finalize() -> Data:
         _evict_weight_info_cache(dest)
@@ -643,8 +648,9 @@ def main() -> None:
     bind = os.getenv("OMNI_WORKER_BIND")
     if bind and ":" in bind:
         host, port_s = bind.rsplit(":", 1)
+        host = host.strip("[]")
         port = int(port_s)
     else:
-        host = os.getenv("OMNI_WORKER_HOST", "127.0.0.1")
+        host = os.getenv("OMNI_WORKER_HOST", "127.0.0.1").strip("[]")
         port = int(os.getenv("OMNI_WORKER_PORT", "8090"))
     uvicorn.run(app, host=host, port=port, access_log=False)

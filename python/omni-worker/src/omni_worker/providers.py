@@ -13,8 +13,12 @@ from urllib.parse import unquote_to_bytes
 from weakref import WeakKeyDictionary
 
 import cv2
-import httpx2
 import numpy as np
+
+try:
+    import httpx2 as _httpx_pool
+except ImportError:
+    import httpx as _httpx_pool  # type: ignore[no-redef]
 
 if TYPE_CHECKING:
     import anthropic
@@ -76,8 +80,8 @@ LLM_ENGINES: frozenset[str] = frozenset(OPENAI_COMPAT_DEFAULTS) | frozenset(
 )
 
 
-class _PooledAsyncClient(httpx2.AsyncClient):
-    """Shared httpx2.AsyncClient whose normal aclose() is a no-op so SDK context managers reuse the pool."""
+class _PooledAsyncClient(_httpx_pool.AsyncClient):
+    """Shared AsyncClient whose normal aclose() is a no-op so SDK context managers reuse the pool."""
 
     async def aclose(self) -> None:
         return None
@@ -98,7 +102,7 @@ def _get_shared_httpx_client() -> _PooledAsyncClient | None:
         return None
     client = _SHARED_CLIENTS.get(loop)
     if client is None or client.is_closed:
-        client = _PooledAsyncClient(timeout=httpx2.Timeout(60.0, connect=10.0))
+        client = _PooledAsyncClient(timeout=_httpx_pool.Timeout(60.0, connect=10.0))
         _SHARED_CLIENTS[loop] = client
     return client
 
@@ -144,9 +148,7 @@ def _get_local_detector() -> OnnxEngine | None:
 def reset_local_detector() -> None:
     global _LOCAL_DETECTOR
     with _LOCAL_DETECTOR_LOCK:
-        if _LOCAL_DETECTOR is not None:
-            _LOCAL_DETECTOR.close()
-            _LOCAL_DETECTOR = None
+        _LOCAL_DETECTOR = None
 
 
 class LlmProviderAdapter(ABC):
@@ -244,6 +246,8 @@ class OpenAIAdapter(LlmProviderAdapter):
 
 
 def blocks(content: Any) -> list[dict[str, Any]]:
+    if content is None:
+        return []
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
     result = []
@@ -341,7 +345,12 @@ def _extract_images_and_text(messages: list[dict[str, Any]]) -> tuple[str, list[
                 if block.get("type") == "text":
                     texts.append(str(block.get("text", "")))
                 elif block.get("type") == "image_url":
-                    url = str(block.get("image_url", {}).get("url", ""))
+                    img_val = block.get("image_url")
+                    url = (
+                        str(img_val.get("url", ""))
+                        if isinstance(img_val, dict)
+                        else (img_val if isinstance(img_val, str) else "")
+                    )
                     if url.startswith("data:") and ";base64," in url:
                         images.append(url.split(";base64,", 1)[1])
     return "\n".join(texts), images

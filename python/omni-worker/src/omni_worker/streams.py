@@ -215,11 +215,20 @@ class Sampler:
                 return None
             url = self.resolved_url
             if self.gb_session is not None and self.gb_session.receiver is not None:
-                direct = self.gb_session.receiver.get_direct_frame()
-                if direct is not None:
-                    frame = self._resize_if_needed(direct)
-                    self.count += 1
-                    return self._finalize_frame(frame)
+                rec = self.gb_session.receiver
+                if rec.packets == 0:
+                    rec.wait_for_media(timeout=1.5)
+                if self.closed:
+                    return None
+                if rec.payload_type == 26:
+                    direct = rec.get_direct_frame()
+                    if direct is not None:
+                        frame = self._resize_if_needed(direct)
+                        self.count += 1
+                        return self._finalize_frame(frame)
+                    return None
+                if rec.packets == 0:
+                    return None
             if self._use_snapshot and self._snapshot_url:
                 frame = self._read_onvif_snapshot()
                 self.count += 1
@@ -353,7 +362,8 @@ class Streams:
         self.snapshots: dict[str, Data] = {}
         self.raw_images: dict[str, str] = {}
         self.mux_streams: dict[str, Stream] = {}
-        self.mux_heap: list[tuple[float, str]] = []
+        self.mux_gen: dict[str, int] = {}
+        self.mux_heap: list[tuple[float, int, str]] = []
         self.mux_task: asyncio.Task[None] | None = None
         self.mux_frames: int = 0
         self.realtime_frames: int = 0
@@ -398,24 +408,32 @@ class Streams:
 
     async def stop(self, key: str) -> None:
         async with self.lock:
-            await self._stop(key)
-
-    async def _stop(self, key: str) -> None:
-        self.snapshots.pop(key, None)
-        self.raw_images.pop(key, None)
-        self.mux_streams.pop(key, None)
-        if task := self.tasks.pop(key, None):
+            task = self._detach(key)
+        if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    def _detach(self, key: str) -> asyncio.Task[None] | None:
+        self.snapshots.pop(key, None)
+        self.raw_images.pop(key, None)
+        self.mux_streams.pop(key, None)
+        self.mux_gen.pop(key, None)
+        return self.tasks.pop(key, None)
+
     async def start(self, s: Stream) -> None:
         if not _is_multiplexed_stream(s):
-            validate_stream_url(s.url)
+            await asyncio.to_thread(validate_stream_url, s.url)
         async with self.lock:
-            await self._stop(s.id)
+            old_task = self._detach(s.id)
+        if old_task is not None:
+            old_task.cancel()
+            await asyncio.gather(old_task, return_exceptions=True)
+        async with self.lock:
             if _is_multiplexed_stream(s):
+                gen = self.mux_gen.get(s.id, 0) + 1
+                self.mux_gen[s.id] = gen
                 self.mux_streams[s.id] = s
-                heapq.heappush(self.mux_heap, (time.monotonic(), s.id))
+                heapq.heappush(self.mux_heap, (time.monotonic(), gen, s.id))
                 self._ensure_mux_loop()
                 return
             self.snapshots[s.id] = {
@@ -445,17 +463,27 @@ class Streams:
     async def start_batch(self, items: list[Stream]) -> Data:
         for s in items:
             if not _is_multiplexed_stream(s):
-                validate_stream_url(s.url)
+                await asyncio.to_thread(validate_stream_url, s.url)
+        old_tasks: list[asyncio.Task[None]] = []
+        async with self.lock:
+            for s in items:
+                if t := self._detach(s.id):
+                    old_tasks.append(t)
+        if old_tasks:
+            for t in old_tasks:
+                t.cancel()
+            await asyncio.gather(*old_tasks, return_exceptions=True)
         async with self.lock:
             now_mono = time.monotonic()
             started_mux = 0
             started_rt = 0
             for idx, s in enumerate(items):
-                await self._stop(s.id)
                 if _is_multiplexed_stream(s):
+                    gen = self.mux_gen.get(s.id, 0) + 1
+                    self.mux_gen[s.id] = gen
                     self.mux_streams[s.id] = s
                     heapq.heappush(
-                        self.mux_heap, (now_mono + (idx % 1000) * 0.001, s.id)
+                        self.mux_heap, (now_mono + (idx % 1000) * 0.001, gen, s.id)
                     )
                     started_mux += 1
                 else:
@@ -482,10 +510,16 @@ class Streams:
             }
 
     async def stop_batch(self, ids: list[str]) -> Data:
+        tasks_to_stop: list[asyncio.Task[None]] = []
         async with self.lock:
             for key in ids:
-                await self._stop(key)
-            return {"stopped": len(ids)}
+                if t := self._detach(key):
+                    tasks_to_stop.append(t)
+        if tasks_to_stop:
+            for t in tasks_to_stop:
+                t.cancel()
+            await asyncio.gather(*tasks_to_stop, return_exceptions=True)
+        return {"stopped": len(ids)}
 
     def _ensure_mux_loop(self) -> None:
         if self.mux_task is None or self.mux_task.done():
@@ -503,19 +537,19 @@ class Streams:
                     and self.mux_heap[0][0] <= now
                     and processed < batch_limit
                 ):
-                    _, sid = heapq.heappop(self.mux_heap)
+                    _, gen, sid = heapq.heappop(self.mux_heap)
                     stream = self.mux_streams.get(sid)
-                    if stream is None:
+                    if stream is None or self.mux_gen.get(sid) != gen:
                         continue
                     self.mux_frames += 1
                     processed += 1
                     interval = 1.0 / max(0.05, min(stream.fps, 2.0))
-                    heapq.heappush(self.mux_heap, (now + interval, sid))
+                    heapq.heappush(self.mux_heap, (now + interval, gen, sid))
                 if len(self.mux_heap) > len(self.mux_streams) * 3 + 1024:
                     self.mux_heap = [
-                        (t, sid)
-                        for (t, sid) in self.mux_heap
-                        if sid in self.mux_streams
+                        (t, g, sid)
+                        for (t, g, sid) in self.mux_heap
+                        if sid in self.mux_streams and self.mux_gen.get(sid) == g
                     ]
                     heapq.heapify(self.mux_heap)
                 sleep_for = 0.05
@@ -587,7 +621,18 @@ class Streams:
                             if s.algorithm.tracker is not False
                             else filtered
                         )
-                        score = max((float(d["score"]) for d in tracked), default=0.0)
+                        det_score = max(
+                            (float(d["score"]) for d in tracked), default=0.0
+                        )
+                        raw_score = result.get("score")
+                        if (
+                            len(filtered) == len(raw_dets)
+                            and isinstance(raw_score, (int, float))
+                            and not isinstance(raw_score, bool)
+                        ):
+                            score = float(raw_score)
+                        else:
+                            score = det_score
                         display_image = image
                         if s.annotate:
                             lat = result.get("latency_ms", 0.0)
@@ -624,17 +669,22 @@ class Streams:
                             "error": None,
                         }
                         if score >= s.threshold and start >= next_event:
+                            trigger_input: Data = {
+                                "image": image,
+                                "detections": tracked,
+                                "score": score,
+                                "frame_width": w,
+                                "frame_height": h,
+                            }
+                            if s.annotate:
+                                trigger_input["annotated_image"] = display_image
                             await self.send(
                                 "/internal/trigger",
                                 {
                                     "stream_id": s.id,
                                     "algorithm_id": s.algorithm.id,
                                     "pipeline_id": s.pipeline_id,
-                                    "input": {
-                                        "image": display_image,
-                                        "detections": tracked,
-                                        "score": score,
-                                    },
+                                    "input": trigger_input,
                                 },
                             )
                             next_event = start + s.cooldown

@@ -109,6 +109,7 @@ function VideoInferenceLab() {
   const fileRef = useRef<HTMLInputElement>(null)
   const trackerRef = useRef(new ClientIoUTracker())
   const abortRef = useRef<AbortController | null>(null)
+  const singleAbortRef = useRef<AbortController | null>(null)
   const vlmAbortRef = useRef<AbortController | null>(null)
   const cameraStreamRef = useRef<MediaStream | null>(null)
   const fpsTimestampsRef = useRef<number[]>([])
@@ -153,6 +154,8 @@ function VideoInferenceLab() {
   const stopInference = useCallback(() => {
     abortRef.current?.abort()
     abortRef.current = null
+    singleAbortRef.current?.abort()
+    singleAbortRef.current = null
     setInferring(false)
     setActualFps(0)
   }, [])
@@ -160,13 +163,30 @@ function VideoInferenceLab() {
   useEffect(() => {
     return () => {
       abortRef.current?.abort()
+      singleAbortRef.current?.abort()
       vlmAbortRef.current?.abort()
       if (cameraStreamRef.current) {
         cameraStreamRef.current.getTracks().forEach((t) => t.stop())
       }
-      if (customVideo?.url) URL.revokeObjectURL(customVideo.url)
+    }
+  }, [])
+
+  useEffect(() => {
+    const url = customVideo?.url
+    return () => {
+      if (url) URL.revokeObjectURL(url)
     }
   }, [customVideo?.url])
+
+  useEffect(() => {
+    if (!cameraActive) return
+    const video = videoRef.current
+    const stream = cameraStreamRef.current
+    if (video && stream) {
+      video.srcObject = stream
+      void video.play().catch(() => {})
+    }
+  }, [cameraActive])
 
   const captureCurrentFrame = useCallback((): {
     base64: string
@@ -310,12 +330,16 @@ function VideoInferenceLab() {
   }, [cameraActive, inferOneFrame, inferring, notice])
 
   const runSingleFrame = useCallback(async () => {
+    singleAbortRef.current?.abort()
     const ctrl = new AbortController()
+    singleAbortRef.current = ctrl
     try {
       const ok = await inferOneFrame(ctrl.signal)
-      if (!ok) notice('视频帧尚未就绪，请先播放或选择视频', 'info')
+      if (!ok && !ctrl.signal.aborted) notice('视频帧尚未就绪，请先播放或选择视频', 'info')
     } catch (err) {
-      notice(err instanceof Error ? err.message : String(err), 'error')
+      if (!ctrl.signal.aborted) notice(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      if (singleAbortRef.current === ctrl) singleAbortRef.current = null
     }
   }, [inferOneFrame, notice])
 
@@ -392,10 +416,7 @@ function VideoInferenceLab() {
       setFramesDone(0)
       setVlmText('')
       const url = URL.createObjectURL(file)
-      setCustomVideo((prev) => {
-        if (prev?.url) URL.revokeObjectURL(prev.url)
-        return { url, name: file.name }
-      })
+      setCustomVideo({ url, name: file.name })
     },
     [notice, stopCamera, stopInference],
   )
@@ -424,11 +445,6 @@ function VideoInferenceLab() {
       cameraStreamRef.current = stream
       setCustomVideo(undefined)
       setCameraActive(true)
-      const video = videoRef.current
-      if (video) {
-        video.srcObject = stream
-        await video.play()
-      }
       notice('摄像头已就绪，点击「开始推理」实时标注', 'success')
     } catch (err) {
       notice(err instanceof Error ? err.message : '无法打开摄像头', 'error')
@@ -787,6 +803,7 @@ function VisionCascadeLab() {
 
   const applyFile = useCallback((file: File) => {
     if (!file.type.startsWith('image/')) return
+    abortRef.current?.abort()
     const reader = new FileReader()
     reader.onload = () => {
       const dataUrl = String(reader.result)
@@ -1008,6 +1025,7 @@ function VisionCascadeLab() {
                 type="button"
                 className={`sample-tile ${on ? 'active' : ''}`}
                 onClick={() => {
+                  abortRef.current?.abort()
                   setCustomImage(undefined)
                   setActiveSample(s)
                   setCvResult(undefined)
@@ -1036,6 +1054,7 @@ function VisionCascadeLab() {
                     style={{ minWidth: 16, minHeight: 16, padding: 0 }}
                     aria-label="恢复样本"
                     onClick={() => {
+                      abortRef.current?.abort()
                       setCustomImage(undefined)
                       setCvResult(undefined)
                       setVlmText('')

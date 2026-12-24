@@ -15,9 +15,12 @@ impl SchedulerBackend for LocalPoolScheduler {
     fn rank(&self, nodes: &[Value], spec: &Value, now: u64) -> Vec<Value> {
         let device = spec["device"]
             .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("auto")
             .split(':')
             .next()
+            .filter(|s| !s.is_empty())
             .unwrap_or("auto");
         let min_mb = spec["min_free_mb"].as_u64().unwrap_or_default();
         let mut ranked = vec![];
@@ -29,12 +32,13 @@ impl SchedulerBackend for LocalPoolScheduler {
             }
             if let Some(id) = spec["deployed_on"]
                 .as_str()
-                .or_else(|| spec["node_id"].as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| spec["node_id"].as_str().filter(|s| !s.is_empty()))
                 && node["id"] != id
             {
                 continue;
             }
-            if let Some(plugin) = spec["plugin"].as_str()
+            if let Some(plugin) = spec["plugin"].as_str().filter(|s| !s.is_empty())
                 && !node["plugins"]
                     .as_array()
                     .is_some_and(|p| p.iter().any(|v| v == plugin))
@@ -404,9 +408,6 @@ impl ShardedStreamRegistry {
 
     /// Reassign running non-persisted cluster streams across active cluster nodes with minimal churn.
     pub fn rebalance(&self, ring: &ConsistentHashRing) -> (usize, usize) {
-        if ring.is_empty() {
-            return (0, 0);
-        }
         let mut total_running = 0usize;
         let mut migrated = 0usize;
         for shard in self.shards.iter() {

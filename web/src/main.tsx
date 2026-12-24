@@ -265,19 +265,27 @@ function App() {
       )
     }
     function connect() {
-      const reconnect = () => {
+      const reconnect = (err?: unknown) => {
         if (ctrl.signal.aborted) return
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          setAuthError(true)
+          setLive('reconnecting')
+          return
+        }
         setLive('reconnecting')
         retry = window.setTimeout(connect, 3000)
       }
-      eventStream(ctrl.signal, receive, () => setLive('connected')).then(reconnect, reconnect)
+      eventStream(ctrl.signal, receive, () => setLive('connected')).then(
+        () => reconnect(),
+        (err) => reconnect(err),
+      )
     }
     connect()
     return () => {
       ctrl.abort()
       clearTimeout(retry)
     }
-  }, [active])
+  }, [active, authError])
 
   const spotlightActions = useMemo<SpotlightAction[]>(() => {
     const list: SpotlightAction[] = PAGE_IDS.map((id) => ({

@@ -316,13 +316,19 @@ export default function Flows() {
   const rfRef = useRef<ReactFlowInstance<FlowNode, FlowEdge> | null>(null)
   const importRef = useRef<HTMLInputElement>(null)
   const dragSnapshotRef = useRef<Snapshot | null>(null)
+  const lastHistoryAtRef = useRef(0)
 
   const selectedNode = nodes.find((n) => n.selected)
   const selectedStep = selectedNode?.data.step
   const selectedEdge = edges.find((e) => e.selected)
   const currentPipeline = list.find((p) => p.id === id)
 
-  const pushHistory = useCallback((snap?: Snapshot) => {
+  const pushHistory = useCallback((snap?: Snapshot, coalesceMs = 0) => {
+    const now = Date.now()
+    if (coalesceMs > 0 && now - lastHistoryAtRef.current < coalesceMs) {
+      return
+    }
+    lastHistoryAtRef.current = now
     setPast((p) => [...p.slice(-24), snap ?? { nodes, edges }])
     setFuture([])
   }, [nodes, edges])
@@ -395,7 +401,7 @@ export default function Flows() {
 
   function patchStep(fields: Partial<Step>) {
     if (!selectedNode) return
-    pushHistory()
+    pushHistory(undefined, 600)
     setDirty(true)
     setNodes((ns) =>
       ns.map((n) => {
@@ -581,10 +587,15 @@ export default function Flows() {
       if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
         throw Error('JSON 缺少 nodes 或 edges 数组')
       }
+      const seenIds = new Set<string>()
       for (const n of parsed.nodes) {
         if (!n || typeof n !== 'object' || typeof n.id !== 'string' || !n.id.trim()) {
           throw Error('存在无效节点（缺少 id）')
         }
+        if (seenIds.has(n.id)) {
+          throw Error(`存在重复节点 ID：${n.id}`)
+        }
+        seenIds.add(n.id)
         if (typeof n.type !== 'string' || !(n.type in STEP_META)) {
           throw Error(`存在不支持的节点类型：${String((n as { type?: unknown }).type)}`)
         }
@@ -597,6 +608,12 @@ export default function Flows() {
           typeof edge.target !== 'string'
         ) {
           throw Error('存在无效连线（缺少 source 或 target）')
+        }
+        if (edge.source === edge.target) {
+          throw Error(`连线不能形成自环：${edge.source}`)
+        }
+        if (!seenIds.has(edge.source) || !seenIds.has(edge.target)) {
+          throw Error(`连线引用了不存在的节点：${edge.source} -> ${edge.target}`)
         }
       }
       pushHistory()
@@ -666,9 +683,57 @@ export default function Flows() {
     if (inputs.length > 1) msgs.push('入口节点多于 1 个')
     const missing = renderedNodes.filter((n) => n.data.missing)
     if (missing.length) msgs.push(`${missing.length} 个节点未配置`)
-    const connected = new Set(edges.flatMap((e) => [e.source, e.target]))
-    const orphans = nodes.filter((n) => n.data.step.type !== 'input' && !connected.has(n.id))
-    if (orphans.length) msgs.push(`${orphans.length} 个节点未连线`)
+
+    // Cycle check via Kahn topological sort
+    const indeg = new Map<string, number>()
+    const adj = new Map<string, string[]>()
+    for (const n of nodes) {
+      indeg.set(n.id, 0)
+      adj.set(n.id, [])
+    }
+    let hasSelfLoop = false
+    for (const e of edges) {
+      if (e.source === e.target) hasSelfLoop = true
+      if (adj.has(e.source) && indeg.has(e.target)) {
+        adj.get(e.source)!.push(e.target)
+        indeg.set(e.target, (indeg.get(e.target) ?? 0) + 1)
+      }
+    }
+    const queue = nodes.filter((n) => (indeg.get(n.id) ?? 0) === 0).map((n) => n.id)
+    let visited = 0
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      visited += 1
+      for (const nxt of adj.get(cur) ?? []) {
+        const d = (indeg.get(nxt) ?? 0) - 1
+        indeg.set(nxt, d)
+        if (d === 0) queue.push(nxt)
+      }
+    }
+    if (hasSelfLoop || visited < nodes.length) {
+      msgs.push('流程存在环路，请断开循环连线')
+    }
+
+    // Reachability check from input node(s)
+    if (inputs.length === 1) {
+      const reachable = new Set<string>([inputs[0].id])
+      const bfs = [inputs[0].id]
+      while (bfs.length > 0) {
+        const cur = bfs.shift()!
+        for (const nxt of adj.get(cur) ?? []) {
+          if (!reachable.has(nxt)) {
+            reachable.add(nxt)
+            bfs.push(nxt)
+          }
+        }
+      }
+      const unreachable = nodes.filter((n) => !reachable.has(n.id))
+      if (unreachable.length) msgs.push(`${unreachable.length} 个节点未从入口连通`)
+    } else {
+      const connected = new Set(edges.flatMap((e) => [e.source, e.target]))
+      const orphans = nodes.filter((n) => n.data.step.type !== 'input' && !connected.has(n.id))
+      if (orphans.length) msgs.push(`${orphans.length} 个节点未连线`)
+    }
     return msgs
   }, [nodes, renderedNodes, edges])
 
@@ -867,16 +932,43 @@ export default function Flows() {
                 setDirty(true)
               }}
               onNodesChange={(cs) => {
-                if (cs.some((c) => c.type === 'remove')) pushHistory()
+                if (cs.some((c) => c.type === 'remove')) pushHistory(undefined, 80)
                 onNodesChange(cs)
                 if (cs.some((c) => c.type === 'remove' || c.type === 'position')) setDirty(true)
               }}
               onEdgesChange={(cs) => {
-                if (cs.some((c) => c.type === 'remove')) pushHistory()
+                if (cs.some((c) => c.type === 'remove')) pushHistory(undefined, 80)
                 onEdgesChange(cs)
                 if (cs.some((c) => c.type === 'remove')) setDirty(true)
               }}
               onConnect={(c) => {
+                if (!c.source || !c.target) return
+                if (c.source === c.target) {
+                  notice('不允许节点连接到自身', 'error')
+                  return
+                }
+                // Check if target can already reach source (would introduce a cycle)
+                const adj = new Map<string, string[]>()
+                for (const e of edges) {
+                  const list = adj.get(e.source) ?? []
+                  list.push(e.target)
+                  adj.set(e.source, list)
+                }
+                const seen = new Set<string>([c.target])
+                const stack = [c.target]
+                while (stack.length > 0) {
+                  const cur = stack.pop()!
+                  if (cur === c.source) {
+                    notice('不允许形成环路连接', 'error')
+                    return
+                  }
+                  for (const nxt of adj.get(cur) ?? []) {
+                    if (!seen.has(nxt)) {
+                      seen.add(nxt)
+                      stack.push(nxt)
+                    }
+                  }
+                }
                 pushHistory()
                 const sourceNode = nodes.find((n) => n.id === c.source)
                 const isCond = sourceNode?.data.step.type === 'condition'
@@ -1173,7 +1265,10 @@ export default function Flows() {
                         min="1"
                         max="20"
                         value={selectedStep.top_k ?? 3}
-                        onChange={(e) => patchStep({ top_k: Number(e.target.value) })}
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          patchStep({ top_k: Number.isFinite(v) ? Math.max(1, Math.min(20, Math.round(v))) : 3 })
+                        }}
                       />
                     </label>
                   </>

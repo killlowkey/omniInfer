@@ -3,6 +3,12 @@ services:
     build:
       args:
         ENABLE_YOLO: "1"
-    gpus: all
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     environment:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility

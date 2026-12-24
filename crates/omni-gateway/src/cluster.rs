@@ -42,10 +42,22 @@ pub async fn engines(State(app): State<App>) -> Api {
             }
         }
         if let Some(map) = node["capabilities"]["engines"].as_object() {
+            let rank_status = |s: &str| -> u8 {
+                match s {
+                    "native" => 4,
+                    "onnx_compat" => 3,
+                    "remote_ready" | "sdk_ready" => 2,
+                    "unavailable" => 1,
+                    _ => 0,
+                }
+            };
             for (k, v) in map {
                 if let Some(state) = v.as_str() {
-                    let prev = worker_engine_status.get(k).map(String::as_str);
-                    if prev != Some("native") {
+                    let prev_rank = worker_engine_status
+                        .get(k)
+                        .map(|s| rank_status(s.as_str()))
+                        .unwrap_or(0);
+                    if rank_status(state) > prev_rank {
                         worker_engine_status.insert(k.clone(), state.to_owned());
                     }
                 }
@@ -127,7 +139,7 @@ pub async fn save_plugin(
         return Err(Error::upstream(anyhow::anyhow!("no live worker available")));
     }
     let mut last_resp = json!({"name": name});
-    for mut node in workers {
+    for node in workers {
         let url = format!(
             "{}/plugins/{name}",
             field(&node, "url")?.trim_end_matches('/')
@@ -148,12 +160,23 @@ pub async fn save_plugin(
                 .ok()
                 .and_then(|v| v["detail"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| format!("worker returned {status}"));
-            return Err(Error(StatusCode::BAD_REQUEST, detail));
+            let mapped = if matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            ) {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            return Err(Error(mapped, detail));
         }
         let parsed = resp.json::<Value>().await.map_err(anyhow::Error::from)?;
-        if let Some(arr) = parsed.get("plugins").filter(|v| v.is_array()) {
-            node["plugins"] = arr.clone();
-            app.db.put("nodes", &node)?;
+        if let Some(arr) = parsed.get("plugins").filter(|v| v.is_array())
+            && let Some(nid) = node["id"].as_str()
+        {
+            let mut latest = app.db.get("nodes", nid).unwrap_or_else(|_| node.clone());
+            latest["plugins"] = arr.clone();
+            app.db.put("nodes", &latest)?;
         }
         last_resp = parsed;
     }
@@ -172,7 +195,7 @@ pub async fn delete_plugin(State(app): State<App>, Path(name): Path<String>) -> 
     if workers.is_empty() {
         return Err(Error::upstream(anyhow::anyhow!("no live worker available")));
     }
-    for mut node in workers {
+    for node in workers {
         let url = format!(
             "{}/plugins/{name}",
             field(&node, "url")?.trim_end_matches('/')
@@ -186,19 +209,33 @@ pub async fn delete_plugin(State(app): State<App>, Path(name): Path<String>) -> 
             .map_err(|e| Error::upstream(e.without_url().into()))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            return Err(Error(
-                StatusCode::BAD_REQUEST,
-                format!("worker delete plugin returned {status}"),
-            ));
+            let detail = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v["detail"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("worker delete plugin returned {status}"));
+            let mapped = if matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            ) {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            return Err(Error(mapped, detail));
         }
-        if let Ok(parsed) = resp.json::<Value>().await
-            && let Some(arr) = parsed.get("plugins").filter(|v| v.is_array())
-        {
-            node["plugins"] = arr.clone();
-            app.db.put("nodes", &node)?;
-        } else if let Some(arr) = node["plugins"].as_array_mut() {
-            arr.retain(|v| v.as_str() != Some(name.as_str()));
-            app.db.put("nodes", &node)?;
+        if let Some(nid) = node["id"].as_str() {
+            let mut latest = app.db.get("nodes", nid).unwrap_or_else(|_| node.clone());
+            if let Ok(parsed) = resp.json::<Value>().await
+                && let Some(arr) = parsed.get("plugins").filter(|v| v.is_array())
+            {
+                latest["plugins"] = arr.clone();
+                app.db.put("nodes", &latest)?;
+            } else if let Some(arr) = latest["plugins"].as_array_mut() {
+                arr.retain(|v| v.as_str() != Some(name.as_str()));
+                app.db.put("nodes", &latest)?;
+            }
         }
     }
     Ok(Json(json!({"deleted": name})))
@@ -206,9 +243,17 @@ pub async fn delete_plugin(State(app): State<App>, Path(name): Path<String>) -> 
 
 fn all_cluster_nodes(app: &App) -> anyhow::Result<Vec<Value>> {
     let mut nodes = app.db.list("nodes")?;
+    let mut seen: HashSet<String> = nodes
+        .iter()
+        .filter_map(|n| n["id"].as_str().map(str::to_owned))
+        .collect();
     let ts = now();
     let virtual_nodes = app.db.list("cluster-nodes")?;
     for mut vn in virtual_nodes {
+        let vid = vn["id"].as_str().unwrap_or_default().to_owned();
+        if !seen.insert(vid) {
+            continue;
+        }
         vn["seen"] = json!(ts);
         vn["virtual"] = json!(true);
         nodes.push(vn);
@@ -283,6 +328,12 @@ pub async fn register_cluster_node(State(app): State<App>, Json(mut body): Json<
         .map(str::to_owned)
         .unwrap_or_else(|| format!("edge-{}", &id()[..8]));
     admin::validate_slug(&nid)?;
+    if app.db.get("nodes", &nid).is_ok() {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            format!("cluster node id '{nid}' collides with a real worker node"),
+        ));
+    }
     let url = body["url"].as_str().unwrap_or("cluster://elastic-pool");
     if !url.starts_with("cluster://") {
         admin::validate_url(url)?;
@@ -331,7 +382,12 @@ pub async fn register_cluster_node(State(app): State<App>, Json(mut body): Json<
 }
 
 pub async fn remove_cluster_node(State(app): State<App>, Path(nid): Path<String>) -> Api {
-    app.db.delete("cluster-nodes", &nid)?;
+    if !app.db.delete("cluster-nodes", &nid)? {
+        return Err(Error(
+            StatusCode::NOT_FOUND,
+            format!("cluster-nodes/{nid} not found"),
+        ));
+    }
     let nodes = all_cluster_nodes(&app)?;
     let ring = build_ring_from_nodes(&nodes, now());
     let (running, migrated) = app.streams.rebalance(&ring);
@@ -501,7 +557,7 @@ pub async fn benchmark(State(app): State<App>, Json(body): Json<Value>) -> Api {
     let route_ms = t_route.elapsed().as_secs_f64() * 1000.0;
 
     let t_insert = Instant::now();
-    let inserted = app.streams.batch_upsert(batch);
+    let inserted = app.streams.batch_upsert_non_persisted(batch);
     let register_ms = t_insert.elapsed().as_secs_f64() * 1000.0;
 
     // Measure paginated query latency across 100k+ streams
@@ -603,6 +659,19 @@ pub async fn streams_batch_create(State(app): State<App>, Json(body): Json<Value
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("batch-{}-{idx}", &id()[..6]));
+            admin::validate_slug(&sid)?;
+            let fps_val = item["fps"].as_f64().unwrap_or(1.0);
+            let threshold_val = item["threshold"].as_f64().unwrap_or(0.5);
+            let cooldown_val = item["cooldown"].as_f64().unwrap_or(15.0);
+            if !fps_val.is_finite() || !(0.05..=120.0).contains(&fps_val) {
+                return Err(Error(StatusCode::BAD_REQUEST, "invalid fps".into()));
+            }
+            if !threshold_val.is_finite() || !(0.0..=1.0).contains(&threshold_val) {
+                return Err(Error(StatusCode::BAD_REQUEST, "invalid threshold".into()));
+            }
+            if !cooldown_val.is_finite() || cooldown_val < 0.0 || cooldown_val > 86_400.0 {
+                return Err(Error(StatusCode::BAD_REQUEST, "invalid cooldown".into()));
+            }
             let running = item["auto_start"].as_bool().unwrap_or(false);
             let node_id = if running {
                 ring.assign(&sid).map(str::to_owned)
@@ -624,9 +693,9 @@ pub async fn streams_batch_create(State(app): State<App>, Json(body): Json<Value
                 engine: item["engine"].as_str().unwrap_or("onnx").to_owned(),
                 region: item["region"].as_str().unwrap_or("默认园区").to_owned(),
                 mode: item["mode"].as_str().unwrap_or("multiplexed").to_owned(),
-                fps: item["fps"].as_f64().unwrap_or(1.0) as f32,
-                threshold: item["threshold"].as_f64().unwrap_or(0.5) as f32,
-                cooldown: item["cooldown"].as_f64().unwrap_or(15.0) as f32,
+                fps: fps_val as f32,
+                threshold: threshold_val as f32,
+                cooldown: cooldown_val as f32,
                 running,
                 node_id,
                 created: ts,
@@ -636,12 +705,17 @@ pub async fn streams_batch_create(State(app): State<App>, Json(body): Json<Value
     } else if let Some(count) = body["count"].as_u64() {
         let count = count.clamp(1, 120_000) as usize;
         let prefix = body["prefix"].as_str().unwrap_or("cam");
+        admin::validate_slug(prefix)?;
         let region = body["region"].as_str().unwrap_or("工业园区");
         let engine = body["engine"].as_str().unwrap_or("ascend_cann");
         let algorithm_id = body["algorithm_id"].as_str().unwrap_or("yolo-industrial");
         let pipeline_id = body["pipeline_id"].as_str().unwrap_or("security");
         let auto_start = body["auto_start"].as_bool().unwrap_or(true);
-        let fps = body["fps"].as_f64().unwrap_or(1.0) as f32;
+        let fps_val = body["fps"].as_f64().unwrap_or(1.0);
+        if !fps_val.is_finite() || !(0.05..=120.0).contains(&fps_val) {
+            return Err(Error(StatusCode::BAD_REQUEST, "invalid fps".into()));
+        }
+        let fps = fps_val as f32;
         for i in 0..count {
             let sid = format!("{prefix}-{:06}", i + 1);
             let node_id = if auto_start {

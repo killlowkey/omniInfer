@@ -3,7 +3,14 @@ from typing import Any, ClassVar
 import cv2
 import numpy as np
 
-from omni_worker.engines import AlgorithmPlugin, Data, annotate_frame, decode, encode
+from omni_worker.engines import (
+    AlgorithmPlugin,
+    Data,
+    annotate_frame,
+    decode,
+    encode,
+    should_annotate,
+)
 
 
 class Plugin(AlgorithmPlugin):
@@ -105,7 +112,7 @@ class Plugin(AlgorithmPlugin):
             "smoke_count": smoke_count,
             "engine": "plugin:fire_smoke",
         }
-        if data.get("annotate") or self.spec.annotate:
+        if should_annotate(data, self.spec):
             out["annotated_image"] = encode(
                 annotate_frame(
                     frame,
