@@ -377,6 +377,10 @@ pub async fn heartbeat(State(app): State<App>, Json(mut node): Json<Value>) -> A
     }
     node["seen"] = json!(now());
     app.db.put("nodes", &node)?;
+    let gb_cfg = devices::get_gb_config_raw(&app);
+    if gb_cfg["enabled"] == true {
+        return Ok(Json(json!({"gb28181_config": gb_cfg})));
+    }
     Ok(Json(json!({})))
 }
 pub async fn reload(State(app): State<App>) -> Api {
@@ -476,23 +480,33 @@ pub async fn deploy(
     app.db.put("models", &spec)?;
     Ok(Json(spec))
 }
-pub async fn stream_action(
-    State(app): State<App>,
-    Path(key): Path<String>,
-    uri: axum::extract::OriginalUri,
-) -> Api {
+pub(crate) async fn start_or_stop_stream(
+    app: &App,
+    key: &str,
+    start: bool,
+) -> Result<Value, Error> {
     let _guard = app.stream_lock.lock().await;
-    let mut s = app.db.get("streams", &key)?;
-    let start = uri.path().ends_with("/start");
+    let mut s = app.db.get("streams", key)?;
     if s["running"] == start {
-        return Ok(Json(s));
+        return Ok(s);
     }
     if start {
         let algorithm = app.db.get("algorithms", field(&s, "algorithm_id")?)?;
         app.db.get("pipelines", field(&s, "pipeline_id")?)?;
-        let node = app.worker_for(&algorithm)?;
+        let (source_config, preferred_node) = devices::resolve_stream_source(app, &s)?;
+        let node = if let Some(nid) = preferred_node.as_deref() {
+            let mut spec = algorithm.clone();
+            spec["node_id"] = json!(nid);
+            app.worker_for(&spec)
+                .or_else(|_| app.worker_for(&algorithm))?
+        } else {
+            app.worker_for(&algorithm)?
+        };
         let mut body = s.clone();
         body["algorithm"] = algorithm;
+        if let Some(cfg) = source_config {
+            body["source_config"] = cfg;
+        }
         app.post(&node, "/streams/start", &body)
             .await
             .map_err(Error::upstream)?;
@@ -517,8 +531,16 @@ pub async fn stream_action(
     s["running"] = json!(start);
     app.db.put("streams", &s)?;
     app.streams
-        .set_running(&key, start, s["node_id"].as_str().map(str::to_owned));
-    Ok(Json(s))
+        .set_running(key, start, s["node_id"].as_str().map(str::to_owned));
+    Ok(s)
+}
+pub async fn stream_action(
+    State(app): State<App>,
+    Path(key): Path<String>,
+    uri: axum::extract::OriginalUri,
+) -> Api {
+    let start = uri.path().ends_with("/start");
+    Ok(Json(start_or_stop_stream(&app, &key, start).await?))
 }
 pub async fn push(
     State(app): State<App>,

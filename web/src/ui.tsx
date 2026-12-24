@@ -149,6 +149,10 @@ export const EVENT_META: Record<
   'algorithm.detected': { label: '算法检出', tone: 'info' },
   'job.completed': { label: '任务完成', tone: 'success' },
   'webhook.test': { label: '回调测试', tone: 'info' },
+  'device.registered': { label: '设备上线', tone: 'success' },
+  'device.catalog': { label: '目录同步', tone: 'info' },
+  'device.alarm': { label: '国标告警', tone: 'warning' },
+  'device.offline': { label: '设备离线', tone: 'danger' },
 }
 
 export const ENGINE_LABEL: Record<string, string> = {

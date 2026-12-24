@@ -1,6 +1,7 @@
 mod admin;
 mod auth;
 mod cluster;
+mod devices;
 mod dispatch;
 mod flows;
 mod protocol;
@@ -279,6 +280,23 @@ impl App {
                 "/api/v1/streams/batch-action",
                 post(cluster::streams_batch_action),
             )
+            .route("/api/v1/devices", get(devices::list).post(devices::upsert))
+            .route("/api/v1/devices/{id}", delete(devices::remove))
+            .route(
+                "/api/v1/devices/onvif/discover",
+                post(devices::discover_onvif),
+            )
+            .route("/api/v1/devices/onvif/probe", post(devices::probe_onvif))
+            .route("/api/v1/devices/{id}/sync", post(devices::sync_device))
+            .route("/api/v1/devices/{id}/ptz", post(devices::ptz))
+            .route(
+                "/api/v1/devices/{id}/channels/bind",
+                post(devices::bind_channels),
+            )
+            .route(
+                "/api/v1/gb28181/config",
+                get(devices::get_gb28181_config).put(devices::update_gb28181_config),
+            )
             .route("/api/v1/{kind}", get(admin::list).post(admin::upsert))
             .route("/api/v1/{kind}/{id}", delete(admin::remove))
             .route(
@@ -312,6 +330,7 @@ impl App {
             .route("/api/v1/pipelines/{id}/run", post(flows::run))
             .route("/internal/heartbeat", post(admin::heartbeat))
             .route("/internal/trigger", post(flows::trigger))
+            .route("/internal/device-event", post(devices::device_event))
             .route("/open/v1/kb/{id}/search", post(flows::search))
             .route("/open/v1/algorithms/{id}/infer", post(admin::test))
             .route("/open/v1/pipelines/{id}/run", post(flows::run))

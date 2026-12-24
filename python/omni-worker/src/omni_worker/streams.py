@@ -6,6 +6,7 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from threading import Lock
+from typing import Any
 
 import cv2
 import numpy as np
@@ -18,6 +19,13 @@ from .engines import (
     encode,
     filter_detections,
     validate_external_url,
+)
+from .gb28181 import Gb28181PlaySession, Gb28181Server
+from .onvif import (
+    build_authenticated_rtsp_url,
+    fetch_onvif_snapshot,
+    resolve_onvif_stream_target,
+    sanitize_error,
 )
 from .schemas import Stream
 
@@ -61,6 +69,27 @@ def _resolve_sample_media(url: str) -> str:
     raise ValueError(f"sample media not found: {raw_name}")
 
 
+def parse_gb28181_url(
+    url: str, source_config: dict[str, Any] | None = None
+) -> tuple[str, str]:
+    """Parses `gb28181://<device_id>[/<channel_id>]` into (gb_device_id, channel_id)."""
+    cfg = source_config or {}
+    cfg_dev = str(cfg.get("gb_device_id") or "").strip()
+    cfg_ch = str(cfg.get("channel_id") or "").strip()
+    raw = url.strip()
+    if raw.lower().startswith("gb28181://"):
+        body = raw[len("gb28181://") :].strip("/")
+        parts = [p.strip() for p in body.split("/") if p.strip()]
+        if len(parts) >= 2:
+            return cfg_dev or parts[0], cfg_ch or parts[1]
+        if len(parts) == 1:
+            dev = cfg_dev or parts[0]
+            return dev, cfg_ch or dev
+    if cfg_dev:
+        return cfg_dev, cfg_ch or cfg_dev
+    raise ValueError("invalid gb28181 stream URL")
+
+
 def validate_stream_url(url: str) -> str:
     cleaned = (url or "").strip()
     if not cleaned:
@@ -70,6 +99,13 @@ def validate_stream_url(url: str) -> str:
     if cleaned.startswith("sample://"):
         return _resolve_sample_media(cleaned)
     lower = cleaned.lower()
+    if lower.startswith("onvif://"):
+        if len(cleaned) <= len("onvif://"):
+            raise ValueError("invalid onvif stream URL")
+        return cleaned
+    if lower.startswith("gb28181://"):
+        parse_gb28181_url(cleaned)
+        return cleaned
     if lower.startswith(("rtsp://", "rtsps://", "http://", "https://")):
         return validate_external_url(
             cleaned,
@@ -80,7 +116,7 @@ def validate_stream_url(url: str) -> str:
 
 
 class Sampler:
-    def __init__(self, s: Stream):
+    def __init__(self, s: Stream, gb_session: Gb28181PlaySession | None = None):
         self.stream = s
         self.count = 0
         self.cap: cv2.VideoCapture | None = None
@@ -88,15 +124,64 @@ class Sampler:
         self._static_frame: np.ndarray | None = None
         self.lock = Lock()
         self.closed = False
-        self.resolved_url = validate_stream_url(s.url)
-        self._is_live = self.resolved_url.lower().startswith(
-            ("rtsp://", "rtsps://", "http://", "https://")
-        )
-        self._is_static_image = (
-            self.resolved_url != "synthetic"
-            and not self._is_live
-            and Path(self.resolved_url).suffix.lower() in STATIC_IMAGE_EXTS
-        )
+        self.gb_session = gb_session
+
+        self._secret_password = ""
+        self._snapshot_url = ""
+        self._snapshot_user = ""
+        self._snapshot_pass = ""
+        self._use_snapshot = False
+        self._open_url = ""
+
+        cfg = s.source_config or {}
+        lower_url = (s.url or "").strip().lower()
+        proto = (s.protocol or "").strip().lower()
+
+        if lower_url.startswith("onvif://") or proto == "onvif":
+            target = resolve_onvif_stream_target(cfg)
+            self._snapshot_url = target["snapshot_url"]
+            self._snapshot_user = target["username"]
+            self._snapshot_pass = target["password"]
+            self._secret_password = target["password"]
+            rtsp_url = target["rtsp_url"]
+            if target["transport"] == "snapshot" or not rtsp_url:
+                self._use_snapshot = True
+                self.resolved_url = self._snapshot_url
+                self._open_url = self._snapshot_url
+            else:
+                self.resolved_url = rtsp_url
+                self._open_url = build_authenticated_rtsp_url(
+                    rtsp_url, target["username"], target["password"]
+                )
+            self._is_live = True
+            self._is_static_image = False
+        elif lower_url.startswith("gb28181://") or proto == "gb28181":
+            relay_url = str(cfg.get("media_url") or "").strip()
+            if relay_url:
+                self.resolved_url = validate_external_url(
+                    relay_url,
+                    allowed_schemes=LIVE_STREAM_SCHEMES,
+                    reject_query_fragment=False,
+                )
+                self._open_url = self.resolved_url
+            elif gb_session is not None:
+                self.resolved_url = gb_session.stream_url
+                self._open_url = gb_session.stream_url
+            else:
+                raise ValueError("GB28181 media session not established")
+            self._is_live = True
+            self._is_static_image = False
+        else:
+            self.resolved_url = validate_stream_url(s.url)
+            self._open_url = self.resolved_url
+            self._is_live = self.resolved_url.lower().startswith(
+                ("rtsp://", "rtsps://", "http://", "https://")
+            )
+            self._is_static_image = (
+                self.resolved_url != "synthetic"
+                and not self._is_live
+                and Path(self.resolved_url).suffix.lower() in STATIC_IMAGE_EXTS
+            )
 
     @staticmethod
     def _resize_if_needed(frame: np.ndarray) -> np.ndarray:
@@ -111,13 +196,36 @@ class Sampler:
             )
         return frame
 
+    def _read_onvif_snapshot(self) -> np.ndarray:
+        raw = fetch_onvif_snapshot(
+            self._snapshot_url,
+            username=self._snapshot_user,
+            password=self._snapshot_pass,
+            timeout=5.0,
+        )
+        arr = np.frombuffer(raw, np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            raise OSError("failed to decode ONVIF snapshot JPEG")
+        return self._resize_if_needed(frame)
+
     def read_frame(self) -> tuple[np.ndarray, str] | None:
         with self.lock:
             if self.closed:
                 return None
             url = self.resolved_url
+            if self.gb_session is not None and self.gb_session.receiver is not None:
+                direct = self.gb_session.receiver.get_direct_frame()
+                if direct is not None:
+                    frame = self._resize_if_needed(direct)
+                    self.count += 1
+                    return self._finalize_frame(frame)
+            if self._use_snapshot and self._snapshot_url:
+                frame = self._read_onvif_snapshot()
+                self.count += 1
+                return self._finalize_frame(frame)
             if url == "synthetic":
-                frame: np.ndarray = np.full((240, 320, 3), (24, 24, 28), np.uint8)
+                frame = np.full((240, 320, 3), (24, 24, 28), np.uint8)
                 for gx in range(0, 320, 40):
                     cv2.line(frame, (gx, 0), (gx, 240), (36, 36, 42), 1)
                 for gy in range(0, 240, 40):
@@ -146,7 +254,7 @@ class Sampler:
                 if self.cap is None:
                     if self._is_live:
                         self.cap = cv2.VideoCapture(
-                            url,
+                            self._open_url,
                             cv2.CAP_FFMPEG,
                             [
                                 cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
@@ -157,7 +265,7 @@ class Sampler:
                         )
                         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                     else:
-                        self.cap = cv2.VideoCapture(url)
+                        self.cap = cv2.VideoCapture(self._open_url)
                 if not self._is_live:
                     total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
                     fps_src = float(self.cap.get(cv2.CAP_PROP_FPS) or 15.0)
@@ -176,18 +284,26 @@ class Sampler:
                     self.cap.release()
                     self.cap = None
                     self.count = 0
-                    raise OSError("no frame")
-                frame = self._resize_if_needed(frame)
+                    if self._snapshot_url:
+                        self._use_snapshot = True
+                        frame = self._read_onvif_snapshot()
+                    else:
+                        raise OSError("no frame")
+                else:
+                    frame = self._resize_if_needed(frame)
             self.count += 1
-            if self.stream.diff:
-                gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 48))
-                previous, self.prev = self.prev, gray
-                if (
-                    previous is not None
-                    and cv2.absdiff(gray, previous).mean() / 255 < self.stream.diff
-                ):
-                    return None
-            return frame, encode(frame)
+            return self._finalize_frame(frame)
+
+    def _finalize_frame(self, frame: np.ndarray) -> tuple[np.ndarray, str] | None:
+        if self.stream.diff:
+            gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 48))
+            previous, self.prev = self.prev, gray
+            if (
+                previous is not None
+                and cv2.absdiff(gray, previous).mean() / 255 < self.stream.diff
+            ):
+                return None
+        return frame, encode(frame)
 
     def read(self) -> str | None:
         item = self.read_frame()
@@ -203,23 +319,36 @@ class Sampler:
 
 
 def _is_multiplexed_stream(s: Stream) -> bool:
-    return s.mode == "multiplexed" or s.url.startswith(
-        ("cluster://", "edge://", "mux://", "gb28181://")
+    if s.mode == "multiplexed":
+        return True
+    return s.url.startswith(("cluster://", "edge://", "mux://"))
+
+
+def _is_realtime_gb28181(s: Stream) -> bool:
+    if _is_multiplexed_stream(s):
+        return False
+    return (
+        s.url.lower().startswith("gb28181://")
+        or (s.protocol or "").lower() == "gb28181"
     )
 
 
 class Streams:
     """Hybrid two-tier stream runtime:
-    1. Realtime Media Tier: dedicated OpenCV/FFmpeg sampling + IoU multi-object tracker + annotated HUD.
+    1. Realtime Media Tier: dedicated OpenCV/FFmpeg/ONVIF/GB28181 sampling + IoU tracker + annotated HUD.
     2. High-Density Timing-Wheel Tier: single O(log N) min-heap event loop multiplexing 10,000+ streams
        per worker (100,000+ across cluster) with minimal memory overhead.
     """
 
     def __init__(
-        self, registry: Registry, send: Callable[[str, Data], Awaitable[None]]
+        self,
+        registry: Registry,
+        send: Callable[[str, Data], Awaitable[None]],
+        gb28181: Gb28181Server | None = None,
     ):
         self.registry = registry
         self.send = send
+        self.gb28181 = gb28181
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.snapshots: dict[str, Data] = {}
         self.raw_images: dict[str, str] = {}
@@ -232,10 +361,13 @@ class Streams:
 
     def snapshot(self, key: str, *, raw: bool = False) -> Data | None:
         if key in self.snapshots:
-            snap = dict(self.snapshots[key])
-            if raw and key in self.raw_images:
-                snap["image"] = self.raw_images[key]
-                snap["annotated"] = False
+            snap = self.snapshots[key]
+            if raw:
+                return {
+                    **snap,
+                    "image": self.raw_images.get(key) or snap.get("image"),
+                    "annotated": False,
+                }
             return snap
         if key in self.mux_streams:
             s = self.mux_streams[key]
@@ -245,6 +377,7 @@ class Streams:
                 "mode": "multiplexed",
                 "simulated": True,
                 "image": None,
+                "annotated": False,
                 "detections": [],
                 "score": 0.0,
                 "frames_sampled": self.mux_frames // max(1, len(self.mux_streams)),
@@ -289,6 +422,16 @@ class Streams:
                 "id": s.id,
                 "running": True,
                 "mode": "realtime",
+                "protocol": s.protocol
+                or (
+                    "onvif"
+                    if s.url.lower().startswith("onvif://")
+                    else "gb28181"
+                    if s.url.lower().startswith("gb28181://")
+                    else "rtsp"
+                    if s.url.lower().startswith(("rtsp://", "rtsps://"))
+                    else "media"
+                ),
                 "image": None,
                 "detections": [],
                 "score": 0.0,
@@ -311,7 +454,6 @@ class Streams:
                 await self._stop(s.id)
                 if _is_multiplexed_stream(s):
                     self.mux_streams[s.id] = s
-                    # Stagger initial fire times evenly across 1 second to prevent thundering herd
                     heapq.heappush(
                         self.mux_heap, (now_mono + (idx % 1000) * 0.001, s.id)
                     )
@@ -369,7 +511,6 @@ class Streams:
                     processed += 1
                     interval = 1.0 / max(0.05, min(stream.fps, 2.0))
                     heapq.heappush(self.mux_heap, (now + interval, sid))
-                # Compact tombstones if heap grew stale
                 if len(self.mux_heap) > len(self.mux_streams) * 3 + 1024:
                     self.mux_heap = [
                         (t, sid)
@@ -395,15 +536,28 @@ class Streams:
             await asyncio.gather(self.mux_task, return_exceptions=True)
 
     async def sample(self, s: Stream) -> None:
-        sampler = Sampler(s)
+        sampler: Sampler | None = None
+        gb_session: Gb28181PlaySession | None = None
         tracker = IoUTracker()
         next_event = 0.0
         frames_sampled = 0
         triggers = 0
+        secret_pwd = str((s.source_config or {}).get("password") or "")
         try:
             while True:
                 start = asyncio.get_running_loop().time()
                 try:
+                    if sampler is None:
+                        if _is_realtime_gb28181(s) and not (
+                            (s.source_config or {}).get("media_url")
+                        ):
+                            if self.gb28181 is None or not self.gb28181.running:
+                                raise ValueError(
+                                    "GB28181 SIP server is not running; enable it in device settings"
+                                )
+                            gb_dev, gb_ch = parse_gb28181_url(s.url, s.source_config)
+                            gb_session = await self.gb28181.start_play(gb_dev, gb_ch)
+                        sampler = await asyncio.to_thread(Sampler, s, gb_session)
                     captured = await asyncio.to_thread(sampler.read_frame)
                     if captured is not None:
                         frame, image = captured
@@ -490,8 +644,9 @@ class Streams:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    err_msg = sanitize_error(str(exc) or type(exc).__name__, secret_pwd)
                     if s.id in self.snapshots:
-                        self.snapshots[s.id]["error"] = str(exc) or type(exc).__name__
+                        self.snapshots[s.id]["error"] = err_msg
                         self.snapshots[s.id]["updated_at"] = time.time()
                     logging.getLogger(__name__).warning(
                         "stream %s failed (%s)", s.id, type(exc).__name__
@@ -501,4 +656,7 @@ class Streams:
                     max(0, start + 1 / s.fps - asyncio.get_running_loop().time())
                 )
         finally:
-            await asyncio.shield(asyncio.to_thread(sampler.close))
+            if sampler is not None:
+                await asyncio.shield(asyncio.to_thread(sampler.close))
+            if gb_session is not None and self.gb28181 is not None:
+                await asyncio.shield(self.gb28181.stop_play(gb_session.call_id))

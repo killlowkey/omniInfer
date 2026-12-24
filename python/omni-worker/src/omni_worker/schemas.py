@@ -115,9 +115,60 @@ class Stream(BaseModel):
     region: str | None = None
     tenant: str | None = None
     mode: str | None = None
+    protocol: str | None = None
+    device_id: str | None = None
+    channel_id: str | None = None
+    source_config: dict[str, Any] | None = None
     roi: list[Any] | None = None
     classes: list[str] | None = None
     annotate: bool = True
+
+
+class OnvifDiscoverReq(BaseModel):
+    timeout: float = Field(default=2.5, ge=0.3, le=10.0)
+
+
+class OnvifProbeReq(BaseModel):
+    endpoint: str
+    username: str = ""
+    password: str = ""
+    timeout: float = Field(default=6.0, ge=1.0, le=30.0)
+
+
+class OnvifPtzReq(BaseModel):
+    endpoint: str
+    ptz_url: str = ""
+    profile_token: str
+    action: str
+    username: str = ""
+    password: str = ""
+    speed: float = Field(default=0.5, ge=0.05, le=1.0)
+    preset_token: str | None = None
+
+
+class Gb28181ConfigReq(BaseModel):
+    enabled: bool = False
+    sip_id: str = "34020000002000000001"
+    sip_domain: str = "3402000000"
+    listen_host: str = "0.0.0.0"
+    listen_port: int = Field(default=5060, ge=0, le=65535)
+    public_ip: str = ""
+    password: str = ""
+    rtp_port_start: int = Field(default=30000, ge=1024, le=65535)
+    rtp_port_end: int = Field(default=30200, ge=1024, le=65535)
+    media_server_rtsp_template: str = ""
+
+
+class Gb28181CatalogReq(BaseModel):
+    device_id: str
+
+
+class Gb28181PtzReq(BaseModel):
+    device_id: str
+    channel_id: str = ""
+    action: str
+    speed: float = Field(default=0.5, ge=0.05, le=1.0)
+    preset_num: int = Field(default=1, ge=1, le=255)
 
 
 class StreamBatchStart(BaseModel):

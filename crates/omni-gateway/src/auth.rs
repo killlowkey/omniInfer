@@ -143,7 +143,7 @@ pub async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Resp
     let _ = app.db.count("requests");
     let path = req.uri().path();
     let scope = match path {
-        "/internal/heartbeat" | "/internal/trigger" => "internal",
+        "/internal/heartbeat" | "/internal/trigger" | "/internal/device-event" => "internal",
         "/v1/chat/completions" | "/v1/messages" | "/v1/models" => "chat",
         "/v1/embeddings" => "embed",
         s if s.starts_with("/open/v1/kb/") => "kb",

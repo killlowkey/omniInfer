@@ -29,6 +29,8 @@ from .engines import (
     env_truthy,
     weights_dir,
 )
+from .gb28181 import Gb28181Config, Gb28181Server
+from .onvif import OnvifClient, discover_onvif_devices
 from .providers import (
     LLM_ENGINES,
     adapter,
@@ -41,7 +43,13 @@ from .schemas import (
     Chat,
     Crop,
     Embed,
+    Gb28181CatalogReq,
+    Gb28181ConfigReq,
+    Gb28181PtzReq,
     Infer,
+    OnvifDiscoverReq,
+    OnvifProbeReq,
+    OnvifPtzReq,
     PluginSource,
     Stream,
     StreamBatchStart,
@@ -153,23 +161,42 @@ def address(name: str, default: str) -> str:
     return value
 
 
-async def send(path: str, payload: Data) -> None:
+async def send(path: str, payload: Data) -> Data:
     server = address("OMNI_SERVER_URL", "http://127.0.0.1:8080")
     async with httpx.AsyncClient(timeout=4) as client:
         response = await client.post(
             server + path, headers={"Authorization": auth()}, json=payload
         )
         response.raise_for_status()
+        try:
+            body = response.json()
+            return body if isinstance(body, dict) else {}
+        except ValueError:
+            return {}
 
 
-async def heartbeat(registry: Registry, streams: Streams) -> None:
+async def _send_void(path: str, payload: Data) -> None:
+    await send(path, payload)
+
+
+async def _emit_device_event(path: str, payload: Data) -> None:
+    enriched = {
+        **payload,
+        "node_id": os.getenv("OMNI_WORKER_ID", "local"),
+    }
+    await send(path, enriched)
+
+
+async def heartbeat(
+    registry: Registry, streams: Streams, gb28181: Gb28181Server
+) -> None:
     while True:
         start = asyncio.get_running_loop().time()
         try:
             devices = await asyncio.to_thread(hal.devices)
             caps = await asyncio.to_thread(hal.runtime_capabilities)
             st = streams.stats()
-            await send(
+            resp = await send(
                 "/internal/heartbeat",
                 {
                     "id": os.getenv("OMNI_WORKER_ID", "local"),
@@ -182,8 +209,13 @@ async def heartbeat(registry: Registry, streams: Streams) -> None:
                     "active_streams": st["active_streams"],
                     "max_streams": st["max_streams"],
                     "processed_frames": st["processed_frames"],
+                    "gb28181": gb28181.status(),
                 },
             )
+            if isinstance(resp, dict) and isinstance(resp.get("gb28181_config"), dict):
+                desired = Gb28181Config.from_dict(resp["gb28181_config"])
+                if desired.enabled and not gb28181.running:
+                    await gb28181.configure(desired)
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).warning(
                 "heartbeat failed (%s)", type(exc).__name__
@@ -195,15 +227,25 @@ async def heartbeat(registry: Registry, streams: Streams) -> None:
 async def lifespan(app: FastAPI):
     registry = Registry()
     app.state.registry = registry
-    streams = Streams(registry, send)
+    gb28181 = Gb28181Server(emit_event=_emit_device_event)
+    app.state.gb28181 = gb28181
+    if gb28181.config.enabled:
+        try:
+            await gb28181.start()
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "GB28181 SIP server failed to start on boot: %s", exc
+            )
+    streams = Streams(registry, _send_void, gb28181=gb28181)
     app.state.streams = streams
-    task = asyncio.create_task(heartbeat(registry, streams))
+    task = asyncio.create_task(heartbeat(registry, streams, gb28181))
     try:
         yield
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await streams.close_all()
+        await gb28181.stop()
         await close_shared_http_clients()
         await asyncio.to_thread(reset_local_detector)
         await asyncio.to_thread(registry.clear_cache)
@@ -516,6 +558,85 @@ async def stream_snapshot(
     if snap is None:
         return Response(status_code=404)
     return snap
+
+
+@app.post("/devices/onvif/discover")
+async def onvif_discover(req: OnvifDiscoverReq):
+    found = await asyncio.to_thread(discover_onvif_devices, req.timeout)
+    return {"devices": found}
+
+
+@app.post("/devices/onvif/probe")
+async def onvif_probe(req: OnvifProbeReq):
+    def _probe() -> Data:
+        client = OnvifClient(
+            req.endpoint,
+            username=req.username,
+            password=req.password,
+            timeout=req.timeout,
+        )
+        return client.probe()
+
+    return await asyncio.to_thread(_probe)
+
+
+@app.post("/devices/onvif/ptz")
+async def onvif_ptz(req: OnvifPtzReq):
+    def _ptz() -> Data:
+        client = OnvifClient(
+            req.endpoint,
+            username=req.username,
+            password=req.password,
+        )
+        client.sync_clock()
+        return client.ptz_control(
+            req.ptz_url,
+            req.profile_token,
+            req.action,
+            speed=req.speed,
+            preset_token=req.preset_token,
+        )
+
+    return await asyncio.to_thread(_ptz)
+
+
+@app.get("/devices/gb28181/status")
+async def gb28181_status():
+    gb: Gb28181Server = app.state.gb28181
+    return {
+        "status": gb.status(),
+        "devices": gb.list_devices(),
+        "sessions": [s.to_dict() for s in gb.sessions.values()],
+    }
+
+
+@app.put("/devices/gb28181/config")
+async def gb28181_configure(req: Gb28181ConfigReq):
+    gb: Gb28181Server = app.state.gb28181
+    cfg = Gb28181Config.from_dict(req.model_dump())
+    try:
+        status = await gb.configure(cfg)
+    except OSError as exc:
+        raise ValueError(f"failed to bind GB28181 SIP port: {exc}") from exc
+    return {"status": status}
+
+
+@app.post("/devices/gb28181/catalog")
+async def gb28181_catalog(req: Gb28181CatalogReq):
+    gb: Gb28181Server = app.state.gb28181
+    return await gb.query_catalog(req.device_id)
+
+
+@app.post("/devices/gb28181/ptz")
+async def gb28181_ptz(req: Gb28181PtzReq):
+    gb: Gb28181Server = app.state.gb28181
+    return await gb.ptz_control(
+        req.device_id,
+        req.channel_id,
+        req.action,
+        speed=req.speed,
+        preset_num=req.preset_num,
+    )
 
 
 def main() -> None:

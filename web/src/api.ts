@@ -96,6 +96,10 @@ export type Stream = Entity & {
   engine?: string
   region?: string
   mode?: string
+  protocol?: string
+  device_id?: string
+  channel_id?: string
+  transport?: string
   annotate?: boolean
   roi?: number[][]
   classes?: string[]
@@ -104,6 +108,103 @@ export type Stream = Entity & {
   node_id?: string
   created?: number
   persisted?: boolean
+}
+
+export type DeviceChannel = {
+  id: string
+  token?: string
+  name: string
+  codec?: string
+  width?: number
+  height?: number
+  fps?: number
+  bitrate_kbps?: number
+  rtsp_url?: string
+  snapshot_url?: string
+  ptz_supported?: boolean
+  status?: string
+  manufacturer?: string
+  model?: string
+  address?: string
+}
+
+export type Device = Entity & {
+  protocol: 'onvif' | 'gb28181'
+  status?: 'online' | 'offline' | 'pending' | 'error'
+  region?: string
+  manufacturer?: string
+  model?: string
+  firmware?: string
+  endpoint?: string
+  host?: string
+  port?: number
+  ip?: string
+  username?: string
+  password?: string
+  has_password?: boolean
+  media_url?: string
+  ptz_url?: string
+  transport?: string
+  gb_device_id?: string
+  node_id?: string
+  channels?: DeviceChannel[]
+  last_seen?: number
+  created?: number
+}
+
+export type OnvifDiscovered = {
+  endpoint_ref: string
+  endpoint: string
+  xaddrs: string[]
+  host: string
+  port: number
+  name: string
+  hardware?: string
+  location?: string
+  profiles?: string[]
+}
+
+export type Gb28181Config = {
+  enabled: boolean
+  sip_id: string
+  sip_domain: string
+  listen_host: string
+  listen_port: number
+  public_ip: string
+  password?: string
+  clear_password?: boolean
+  has_password?: boolean
+  rtp_port_start: number
+  rtp_port_end: number
+  media_server_rtsp_template: string
+}
+
+export type Gb28181Runtime = {
+  enabled: boolean
+  running: boolean
+  sip_id: string
+  sip_domain: string
+  listen_host: string
+  listen_port: number
+  public_ip: string
+  online_devices: number
+  total_devices: number
+  active_sessions: number
+}
+
+export type Gb28181ConfigResponse = {
+  config: Gb28181Config
+  runtime: Gb28181Runtime | null
+  sessions: {
+    call_id: string
+    device_id: string
+    channel_id: string
+    ssrc: string
+    rtp_port: number
+    established: boolean
+    packets: number
+    bytes_received: number
+  }[]
 }
 
 export type StreamSnapshot = {
@@ -552,6 +653,89 @@ export function batchStreamAction(action: 'start' | 'stop' | 'clear_cluster', id
   return request<{ action: string; affected: number; summary: ClusterStreamSummary }>(
     'streams/batch-action',
     { action, ...(ids ? { ids } : {}) },
+  )
+}
+
+export function listDevices(signal?: AbortSignal) {
+  return request<Device[]>('devices', undefined, signal)
+}
+
+export function saveDevice(payload: Partial<Device> & { name: string; protocol: 'onvif' | 'gb28181' }) {
+  return request<Device>('devices', payload)
+}
+
+export function deleteDevice(id: string) {
+  return request<{ ok: boolean; deleted: string }>(
+    `devices/${encodeURIComponent(id)}`,
+    undefined,
+    undefined,
+    'DELETE',
+  )
+}
+
+export function discoverOnvif(timeout = 2.5) {
+  return request<{ devices: OnvifDiscovered[] }>('devices/onvif/discover', { timeout })
+}
+
+export function probeOnvif(payload: {
+  device_id?: string
+  endpoint?: string
+  username?: string
+  password?: string
+  timeout?: number
+}) {
+  return request<Device & { channels: DeviceChannel[] }>('devices/onvif/probe', payload)
+}
+
+export function syncDevice(id: string) {
+  return request<{ ok: boolean; device: Device }>(`devices/${encodeURIComponent(id)}/sync`, {})
+}
+
+export function bindDeviceChannels(
+  id: string,
+  payload: {
+    channels?: string[]
+    algorithm_id: string
+    pipeline_id: string
+    fps?: number
+    threshold?: number
+    cooldown?: number
+    transport?: string
+    auto_start?: boolean
+  },
+) {
+  return request<{
+    created: Stream[]
+    count: number
+    started: number
+    start_errors: { stream_id: string; error: string }[]
+  }>(`devices/${encodeURIComponent(id)}/channels/bind`, payload)
+}
+
+export function controlDevicePtz(
+  id: string,
+  payload: {
+    action: 'up' | 'down' | 'left' | 'right' | 'zoom_in' | 'zoom_out' | 'stop' | 'goto_preset'
+    channel_id?: string
+    profile_token?: string
+    speed?: number
+    preset_token?: string
+    preset_num?: number
+  },
+) {
+  return request<{ ok: boolean }>(`devices/${encodeURIComponent(id)}/ptz`, payload)
+}
+
+export function getGb28181Config(signal?: AbortSignal) {
+  return request<Gb28181ConfigResponse>('gb28181/config', undefined, signal)
+}
+
+export function updateGb28181Config(payload: Partial<Gb28181Config>) {
+  return request<{ config: Gb28181Config; runtime: Gb28181Runtime | null }>(
+    'gb28181/config',
+    payload,
+    undefined,
+    'PUT',
   )
 }
 

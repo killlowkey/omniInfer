@@ -525,6 +525,9 @@ def test_video_overlay_infer_and_raw_snapshot(client):
     assert snap_ann["annotated"] is True
     assert snap_raw["annotated"] is False
     assert snap_raw["frame_width"] == 320 and snap_raw["frame_height"] == 240
-    assert snap_raw["image"] and snap_ann["image"] and snap_raw["image"] != snap_ann["image"]
+    assert (
+        snap_raw["image"]
+        and snap_ann["image"]
+        and snap_raw["image"] != snap_ann["image"]
+    )
     assert client.post("/streams/stop", json={"id": "camera"}).is_success
-

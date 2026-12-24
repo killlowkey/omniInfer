@@ -480,9 +480,7 @@ def _should_annotate(data: Data, spec: AlgorithmSpec) -> bool:
     return bool(spec.annotate)
 
 
-def _resolve_threshold(
-    data: Data, spec: AlgorithmSpec, default: float = 0.25
-) -> float:
+def _resolve_threshold(data: Data, spec: AlgorithmSpec, default: float = 0.25) -> float:
     raw = data.get("threshold")
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         return max(0.0, min(1.0, float(raw)))
@@ -559,7 +557,7 @@ def annotate_frame(
         # Draw corner accent ticks for high visual clarity
         tick = max(6, min(18, min(bw, bh) // 4))
         tick_t = thickness + 1
-        for (px, py, dx, dy) in (
+        for px, py, dx, dy in (
             (x1, y1, tick, tick),
             (x2, y1, -tick, tick),
             (x1, y2, tick, -tick),

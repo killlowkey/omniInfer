@@ -639,3 +639,372 @@ async fn stream_snapshot_forwards_raw_query() {
     assert_eq!(raw_snap["annotated"], false);
     assert_eq!(raw_snap["image"], "RAW_IMG");
 }
+
+#[tokio::test]
+async fn onvif_and_gb28181_device_lifecycle_and_binding() {
+    let started_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sp1 = started_payloads.clone();
+    let gb_cfg_state = Arc::new(Mutex::new(json!({"enabled": false, "running": false})));
+    let g1 = gb_cfg_state.clone();
+    let g2 = gb_cfg_state.clone();
+
+    let worker = serve(
+        Router::new()
+            .route(
+                "/devices/onvif/discover",
+                post(|| async {
+                    Json(json!({
+                        "devices": [{
+                            "endpoint_ref": "urn:uuid:cam-lan-1",
+                            "endpoint": "http://192.168.1.50/onvif/device_service",
+                            "xaddrs": ["http://192.168.1.50/onvif/device_service"],
+                            "host": "192.168.1.50",
+                            "port": 80,
+                            "name": "East Gate IPC"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/devices/onvif/probe",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["password"], "cam-secret");
+                    Json(json!({
+                        "endpoint": body["endpoint"],
+                        "media_url": "http://192.168.1.50/onvif/media_service",
+                        "ptz_url": "http://192.168.1.50/onvif/ptz_service",
+                        "manufacturer": "Hikvision",
+                        "model": "DS-2CD2T47",
+                        "firmware": "V5.7",
+                        "channels": [{
+                            "id": "Profile_1",
+                            "token": "Profile_1",
+                            "name": "MainStream",
+                            "codec": "H264",
+                            "width": 1920,
+                            "height": 1080,
+                            "rtsp_url": "rtsp://192.168.1.50:554/stream1",
+                            "snapshot_url": "http://192.168.1.50/snap.jpg",
+                            "ptz_supported": true,
+                            "status": "ON"
+                        }],
+                        "status": "online"
+                    }))
+                }),
+            )
+            .route(
+                "/devices/onvif/ptz",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["password"], "cam-secret");
+                    Json(json!({"ok": true, "action": body["action"]}))
+                }),
+            )
+            .route(
+                "/devices/gb28181/status",
+                get(move || {
+                    let s = g1.clone();
+                    async move {
+                        let st = s.lock().unwrap().clone();
+                        Json(json!({"status": st, "devices": [], "sessions": []}))
+                    }
+                }),
+            )
+            .route(
+                "/devices/gb28181/config",
+                put(move |Json(body): Json<Value>| {
+                    let s = g2.clone();
+                    async move {
+                        let st = json!({
+                            "enabled": body["enabled"],
+                            "running": body["enabled"],
+                            "sip_id": body["sip_id"],
+                            "sip_domain": body["sip_domain"],
+                            "listen_port": body["listen_port"],
+                            "online_devices": 0,
+                            "total_devices": 0,
+                            "active_sessions": 0,
+                        });
+                        *s.lock().unwrap() = st.clone();
+                        Json(json!({"status": st}))
+                    }
+                }),
+            )
+            .route(
+                "/devices/gb28181/catalog",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({"ok": true, "device_id": body["device_id"], "sent": "Catalog"}))
+                }),
+            )
+            .route(
+                "/devices/gb28181/ptz",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({"ok": true, "action": body["action"]}))
+                }),
+            )
+            .route(
+                "/streams/start",
+                post(move |Json(body): Json<Value>| {
+                    let sp = sp1.clone();
+                    async move {
+                        sp.lock().unwrap().push(body);
+                        Json(json!({"ok": true}))
+                    }
+                }),
+            )
+            .route(
+                "/streams/stop",
+                post(|| async { Json(json!({"ok": true})) }),
+            ),
+    )
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id":"w_dev","seen":now(),"url":worker,"devices":[{"name":"cpu","kind":"cpu","free_mb":0}]}),
+        )
+        .unwrap();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Discover ONVIF
+    let disc: Value = client
+        .post(format!("{base}/api/v1/devices/onvif/discover"))
+        .bearer_auth("admin")
+        .json(&json!({"timeout": 1.0}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disc["devices"].as_array().unwrap().len(), 1);
+
+    // 2. Create ONVIF device -> password redacted, preserved on edit
+    let created: Value = client
+        .post(format!("{base}/api/v1/devices"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "id": "onvif-east",
+            "name": "东门球机",
+            "protocol": "onvif",
+            "endpoint": "http://192.168.1.50/onvif/device_service",
+            "username": "admin",
+            "password": "cam-secret"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["has_password"], true);
+    assert!(created.get("password").is_none());
+
+    // Edit without password keeps original password
+    let edited: Value = client
+        .post(format!("{base}/api/v1/devices"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "id": "onvif-east",
+            "name": "东门球机-主",
+            "protocol": "onvif",
+            "endpoint": "http://192.168.1.50/onvif/device_service",
+            "username": "admin"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edited["has_password"], true);
+
+    // 3. Sync ONVIF channels + PTZ + bind analysis stream with auto_start
+    let synced: Value = client
+        .post(format!("{base}/api/v1/devices/onvif-east/sync"))
+        .bearer_auth("admin")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(synced["device"]["manufacturer"], "Hikvision");
+    assert_eq!(synced["device"]["channels"].as_array().unwrap().len(), 1);
+
+    let ptz: Value = client
+        .post(format!("{base}/api/v1/devices/onvif-east/ptz"))
+        .bearer_auth("admin")
+        .json(&json!({"action": "up", "profile_token": "Profile_1"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ptz["ok"], true);
+
+    let bound: Value = client
+        .post(format!("{base}/api/v1/devices/onvif-east/channels/bind"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "channels": ["Profile_1"],
+            "algorithm_id": "detector",
+            "pipeline_id": "security",
+            "fps": 2.0,
+            "auto_start": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bound["count"], 1);
+    assert_eq!(bound["started"], 1);
+    let stream_id = bound["created"][0]["id"].as_str().unwrap().to_owned();
+    {
+        let payloads = started_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["source_config"]["password"], "cam-secret");
+        assert_eq!(payloads[0]["source_config"]["profile_token"], "Profile_1");
+    }
+
+    // Cannot delete device while bound stream is running
+    let del_busy = client
+        .delete(format!("{base}/api/v1/devices/onvif-east"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_busy.status(), StatusCode::BAD_REQUEST);
+    client
+        .post(format!("{base}/api/v1/streams/{stream_id}/stop"))
+        .bearer_auth("admin")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+
+    // 4. Configure GB/T 28181 SIP server & verify heartbeat sync + /internal/device-event auth
+    let gb_put: Value = client
+        .put(format!("{base}/api/v1/gb28181/config"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "enabled": true,
+            "sip_id": "34020000002000000001",
+            "sip_domain": "3402000000",
+            "listen_host": "0.0.0.0",
+            "listen_port": 5060,
+            "password": "sip-password"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gb_put["config"]["has_password"], true);
+    assert!(gb_put["config"].get("password").is_none());
+    assert_eq!(gb_put["runtime"]["running"], true);
+
+    // Heartbeat returns enabled gb28181_config for worker auto-sync
+    let hb: Value = client
+        .post(format!("{base}/internal/heartbeat"))
+        .bearer_auth("worker")
+        .json(
+            &json!({"id":"w_dev","url":worker,"devices":[{"name":"cpu","kind":"cpu","free_mb":0}]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hb["gb28181_config"]["enabled"], true);
+
+    // /internal/device-event requires worker token (rejects admin token)
+    let bad_ev = client
+        .post(format!("{base}/internal/device-event"))
+        .bearer_auth("admin")
+        .json(&json!({"event": "device.registered"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ev.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid worker device-event auto-registers GB28181 device + channels
+    let ok_ev = client
+        .post(format!("{base}/internal/device-event"))
+        .bearer_auth("worker")
+        .json(&json!({
+            "event": "device.catalog",
+            "protocol": "gb28181",
+            "node_id": "w_dev",
+            "device": {
+                "gb_device_id": "34020000001110000001",
+                "name": "园区 NVR",
+                "ip": "192.168.1.60",
+                "port": 5060,
+                "status": "online",
+                "last_seen": now(),
+                "channels": [{
+                    "id": "34020000001320000001",
+                    "name": "北门枪机",
+                    "status": "ON",
+                    "ptz_supported": true
+                }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ok_ev.status().is_success());
+
+    let devices: Vec<Value> = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gb_dev = devices
+        .iter()
+        .find(|d| d["gb_device_id"] == "34020000001110000001")
+        .expect("GB28181 device registered");
+    let gb_id = gb_dev["id"].as_str().unwrap();
+
+    let gb_bind: Value = client
+        .post(format!("{base}/api/v1/devices/{gb_id}/channels/bind"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "channels": ["34020000001320000001"],
+            "algorithm_id": "detector",
+            "pipeline_id": "security",
+            "auto_start": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gb_bind["started"], 1);
+    {
+        let payloads = started_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(
+            payloads[1]["source_config"]["gb_device_id"],
+            "34020000001110000001"
+        );
+        assert_eq!(
+            payloads[1]["source_config"]["channel_id"],
+            "34020000001320000001"
+        );
+    }
+}

@@ -12,6 +12,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Radar,
   Radio,
   RefreshCcw,
   Search,
@@ -21,6 +22,7 @@ import {
   Zap,
 } from 'lucide-react'
 import {
+  controlDevicePtz,
   getClusterOverview,
   getSampleManifest,
   getStreamSnapshot,
@@ -55,6 +57,7 @@ import {
   useConsole,
 } from './ui'
 import { ClusterScaleManager, ClusterStreamsExplorer } from './ClusterPanel'
+import { DevicesPanel } from './DevicesPanel'
 import {
   DEFAULT_OVERLAY_OPTIONS,
   DetectionOverlay,
@@ -556,8 +559,14 @@ function StreamCard({
       <div className="stream-card-body">
         <div className="row-between">
           <div style={{ minWidth: 0 }}>
-            <div className="row" style={{ gap: 6 }}>
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
               <strong>{stream.name}</strong>
+              {(stream.protocol === 'onvif' || stream.url.startsWith('onvif://')) && (
+                <Badge tone="indigo">ONVIF</Badge>
+              )}
+              {(stream.protocol === 'gb28181' || stream.url.startsWith('gb28181://')) && (
+                <Badge tone="info">GB28181</Badge>
+              )}
               <span className="mono-pill">{stream.url}</span>
             </div>
             <small style={{ marginTop: 2 }}>
@@ -627,9 +636,25 @@ function StreamCard({
 }
 
 function ExpandedStreamModal({ stream, close }: { stream: Stream; close: () => void }) {
+  const { notice } = useConsole()
   const [snapshot, setSnapshot] = useState<StreamSnapshot>()
   const [overlayOpts, setOverlayOpts] = useState<OverlayOptions>(DEFAULT_OVERLAY_OPTIONS)
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null)
+
+  async function sendPtz(
+    action: 'up' | 'down' | 'left' | 'right' | 'zoom_in' | 'zoom_out' | 'stop',
+  ) {
+    if (!stream.device_id) return
+    try {
+      await controlDevicePtz(stream.device_id, {
+        action,
+        channel_id: stream.channel_id,
+        profile_token: stream.channel_id,
+      })
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e), 'error')
+    }
+  }
 
   useEffect(() => {
     if (!stream.running) {
@@ -686,6 +711,33 @@ function ExpandedStreamModal({ stream, close }: { stream: Stream; close: () => v
           highlightedKey={highlightedKey}
         />
         <OverlayControls options={overlayOpts} onChange={setOverlayOpts} />
+        {stream.device_id && (
+          <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <small>云台控制 (PTZ)</small>
+            <div className="row" style={{ gap: 4 }}>
+              {(
+                [
+                  ['left', '←'],
+                  ['up', '↑'],
+                  ['down', '↓'],
+                  ['right', '→'],
+                  ['zoom_in', '放大'],
+                  ['zoom_out', '缩小'],
+                  ['stop', '停止'],
+                ] as const
+              ).map(([act, label]) => (
+                <button
+                  key={act}
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => void sendPtz(act)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="stack-sm">
           <div className="row-between">
             <strong>实时检出目标 ({visible.length})</strong>
@@ -707,7 +759,7 @@ function ExpandedStreamModal({ stream, close }: { stream: Stream; close: () => v
 
 export function Streams() {
   const { data, refresh, notice } = useConsole()
-  const [tab, setTab] = useState<'live' | 'cluster' | 'events'>('live')
+  const [tab, setTab] = useState<'live' | 'devices' | 'cluster' | 'events'>('live')
   const [item, edit] = useState<Stream | null>()
   const [urlDraft, setUrlDraft] = useState('synthetic')
   const [expandedId, setExpandedId] = useState<string>()
@@ -744,6 +796,16 @@ export function Streams() {
           >
             <Cctv />
             实时画面 ({runningCount}/{data.streams.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === 'devices'}
+            onClick={() => setTab('devices')}
+          >
+            <Radar />
+            设备接入 (ONVIF / GB28181)
           </button>
           <button
             type="button"
@@ -798,6 +860,8 @@ export function Streams() {
             ))}
           </div>
         )
+      ) : tab === 'devices' ? (
+        <DevicesPanel onStreamsChanged={() => setTab('live')} />
       ) : tab === 'cluster' ? (
         <ClusterStreamsExplorer />
       ) : (
@@ -819,6 +883,10 @@ export function Streams() {
                   ? {
                       region: item.region,
                       mode: item.mode,
+                      protocol: item.protocol,
+                      device_id: item.device_id,
+                      channel_id: item.channel_id,
+                      transport: item.transport,
                       annotate: item.annotate,
                       roi: item.roi,
                       classes: item.classes,
@@ -868,7 +936,7 @@ export function Streams() {
                 required
                 value={urlDraft}
                 onChange={(e) => setUrlDraft(e.target.value)}
-                placeholder="rtsp://... 或 sample://..."
+                placeholder="rtsp://...、onvif://...、gb28181://... 或 sample://..."
               />
             </label>
             <div className="pair">
