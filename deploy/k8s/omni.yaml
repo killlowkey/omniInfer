@@ -6,51 +6,100 @@ spec:
   accessModes: [ReadWriteOnce]
   resources:
     requests:
-      storage: 5Gi
+      storage: 20Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: omni
+  name: omni-control-plane
 spec:
   replicas: 1
   strategy:
     type: Recreate
   selector:
-    matchLabels: {app: omni}
+    matchLabels: {app: omni-server}
   template:
     metadata:
-      labels: {app: omni}
+      labels: {app: omni-server}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8080"
     spec:
       securityContext:
         fsGroup: 10001
       containers:
         - name: server
           image: omni-server:local
+          ports:
+            - containerPort: 8080
           envFrom:
             - secretRef: {name: omni-keys}
           volumeMounts:
             - {name: metadata, mountPath: /data}
           readinessProbe:
             httpGet: {path: /health, port: 8080}
+      volumes:
+        - name: metadata
+          persistentVolumeClaim: {claimName: omni-data}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omni-worker-pool
+spec:
+  replicas: 10
+  selector:
+    matchLabels: {app: omni-worker}
+  template:
+    metadata:
+      labels: {app: omni-worker}
+    spec:
+      containers:
         - name: worker
           image: omni-worker:local
+          ports:
+            - containerPort: 8090
           env:
+            - name: OMNI_SERVER_URL
+              value: http://omni:8080
+            - name: OMNI_WORKER_MAX_STREAMS
+              value: "10000"
+            - name: OMNI_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: OMNI_WORKER_TOKEN
               valueFrom:
                 secretKeyRef: {name: omni-keys, key: OMNI_WORKER_TOKEN}
           readinessProbe:
             httpGet: {path: /health, port: 8090}
-      volumes:
-        - name: metadata
-          persistentVolumeClaim: {claimName: omni-data}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: omni-worker-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: omni-worker-pool
+  minReplicas: 4
+  maxReplicas: 64
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: omni
 spec:
-  selector: {app: omni}
+  selector: {app: omni-server}
   ports:
     - port: 8080
       targetPort: 8080

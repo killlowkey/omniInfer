@@ -743,6 +743,7 @@ name = "omni-hal"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -768,6 +769,7 @@ name = "omni-scheduler"
 version = "0.1.0"
 dependencies = [
  "omni-hal",
+ "serde",
  "serde_json",
 ]
 

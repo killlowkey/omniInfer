@@ -240,7 +240,33 @@ pub fn templates() -> Vec<Value> {
                 json!({"type":"llm_reason","model":"demo","prompt":"依据质检标准对缺陷分级，并提出复检建议。"}),
             ],
         ),
-        ("qa", "企业知识问答", vec![input, kb, reason]),
+        (
+            "qa",
+            "企业知识问答",
+            vec![input.clone(), kb.clone(), reason.clone()],
+        ),
+        (
+            "ppe",
+            "工业车间劳保合规复核",
+            vec![
+                input.clone(),
+                json!({"type":"algorithm","algorithm_id":"ppe-inspector"}),
+                json!({"type":"condition","field":"score","op":"gte","value":0.35}),
+                json!({"type":"vlm_analyze","model":"local-vlm","prompt":"复核车间人员安全帽佩戴情况，返回 JSON，包含 confirmed 布尔值和 description 描述。"}),
+                kb.clone(),
+                reason.clone(),
+            ],
+        ),
+        (
+            "traffic",
+            "智慧交通车流分析",
+            vec![
+                input,
+                json!({"type":"algorithm","algorithm_id":"traffic-counter"}),
+                json!({"type":"vlm_analyze","model":"local-vlm","prompt":"复核道路人车密度与交通异常，返回 JSON，包含 confirmed 布尔值和 description 描述。"}),
+                reason,
+            ],
+        ),
     ] {
         let mut edges = vec![];
         for (i, n) in nodes.iter_mut().enumerate() {

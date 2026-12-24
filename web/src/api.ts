@@ -1,19 +1,23 @@
 export type Entity = { id: string; name: string }
-type Weights = { path?: string; labels?: string[]; device?: 'cpu' | 'cuda' }
+type Weights = { path?: string; labels?: string[]; device?: string }
 
 export type Algorithm = Entity &
   Weights & {
-    engine: 'plugin' | 'http' | 'mock' | 'onnx' | 'ultralytics'
+    engine: string
     url?: string
     plugin?: string
     threshold?: number
+    iou_threshold?: number
+    classes?: string[]
+    precision?: string
+    annotate?: boolean
     created?: number
   }
 
 export type Model = Entity &
   Weights & {
     type?: 'llm' | 'vlm' | 'cv' | 'embedding'
-    engine: 'mock' | 'openai' | 'anthropic' | 'vllm' | 'onnx' | 'ultralytics'
+    engine: string
     model?: string
     base_url?: string
     key_env?: string
@@ -84,17 +88,25 @@ export type Stream = Entity & {
   diff?: number
   algorithm_id: string
   pipeline_id: string
+  engine?: string
+  region?: string
+  mode?: string
+  annotate?: boolean
   running?: boolean
   node_id?: string
   created?: number
+  persisted?: boolean
 }
 
 export type StreamSnapshot = {
   id: string
   running: boolean
+  mode?: string
   image?: string | null
   detections?: Detection[]
   score?: number
+  latency_ms?: number
+  engine?: string
   frames_sampled?: number
   triggers?: number
   updated_at?: number
@@ -120,6 +132,21 @@ export type Detection = {
   label?: string
   score?: number
   box?: number[]
+  track_id?: number
+  dwell_sec?: number
+}
+
+export type InferResult = {
+  detections: Detection[]
+  score: number
+  engine?: string
+  vendor?: string
+  runtime_mode?: string
+  runtime_provider?: string
+  precision?: string
+  latency_ms?: number
+  annotated_image?: string
+  [key: string]: unknown
 }
 
 export type PipelineRunResult = {
@@ -155,14 +182,30 @@ export type JobRecord = {
   error?: string
 }
 
+export type WorkerDevice = {
+  kind: string
+  name: string
+  free_mb: number
+  total_mb?: number
+  vendor?: string
+  domestic?: boolean
+}
+
 export type Worker = {
   id: string
   url: string
-  devices: { kind: string; name: string; free_mb: number }[]
+  zone?: string
+  devices: WorkerDevice[]
   load: number
   plugins: string[]
   seen: number
   disabled_until?: number
+  active_streams?: number
+  assigned_streams?: number
+  max_streams?: number
+  utilization?: number
+  online?: boolean
+  virtual?: boolean
 }
 
 export type WeightFile = {
@@ -173,6 +216,103 @@ export type WeightFile = {
   modified?: number
   labels?: string[]
   input_shape?: number[]
+}
+
+export type EngineDescriptor = {
+  id: string
+  name: string
+  category: 'cv_general' | 'cv_domestic' | 'llm_local' | 'llm_domestic' | 'llm_global' | 'custom'
+  vendor: string
+  domestic: boolean
+  device_kinds?: string[]
+  weight_exts?: string[]
+  precisions?: string[]
+  default_base_url?: string
+  default_key_env?: string
+  description: string
+  runtime_status: 'native' | 'onnx_compat' | 'remote_ready' | 'sdk_ready' | 'unavailable'
+}
+
+export type EnginesResponse = {
+  engines: EngineDescriptor[]
+  devices: WorkerDevice[]
+  ort_providers: string[]
+  live_workers: number
+}
+
+export type PluginInfo = {
+  name: string
+  description: string
+  version: string
+  params_schema?: Record<string, unknown>
+  editable: boolean
+  code: string
+}
+
+export type ClusterStreamSummary = {
+  total_streams: number
+  running_streams: number
+  realtime_streams: number
+  multiplexed_streams: number
+  aggregate_fps: number
+  by_node: Record<string, number>
+  by_region: Record<string, number>
+  by_engine: Record<string, number>
+}
+
+export type ClusterOverview = {
+  nodes: Worker[]
+  online_nodes: number
+  total_nodes: number
+  total_capacity: number
+  streams: ClusterStreamSummary
+  accelerators: Record<string, number>
+  shards: number
+  hashing: string
+}
+
+export type ClusterBenchmarkResult = {
+  target_streams: number
+  registered_streams: number
+  cluster_nodes: number
+  route_ms: number
+  register_ms: number
+  query_ms: number
+  rebalance_ms: number
+  failover_migrated: number
+  sample_page_total: number
+  schedule_throughput_per_sec: number
+  streams: ClusterStreamSummary
+}
+
+export type StreamPageResponse = {
+  items: Stream[]
+  total: number
+  running_total: number
+  page: number
+  page_size: number
+  summary: ClusterStreamSummary
+}
+
+export type SampleImage = {
+  id: string
+  name: string
+  scene: string
+  url: string
+  prompt: string
+}
+
+export type SampleVideo = {
+  id: string
+  name: string
+  scene: string
+  url: string
+  preview: string
+}
+
+export type SampleManifest = {
+  images: SampleImage[]
+  videos: SampleVideo[]
 }
 
 export type Hook = Entity & {
@@ -275,6 +415,136 @@ export function remove(kind: keyof Resources, id: string) {
 
 export function getStreamSnapshot(id: string, signal?: AbortSignal) {
   return request<StreamSnapshot>(`streams/${id}/snapshot`, undefined, signal)
+}
+
+export function getEngines(signal?: AbortSignal) {
+  return request<EnginesResponse>('engines', undefined, signal)
+}
+
+export async function listPlugins(signal?: AbortSignal): Promise<PluginInfo[]> {
+  const res = await request<{ plugins: PluginInfo[] }>('plugins', undefined, signal)
+  return res.plugins ?? []
+}
+
+export function savePlugin(name: string, code: string) {
+  return request<{ plugin: PluginInfo; plugins: string[] }>(
+    `plugins/${encodeURIComponent(name)}`,
+    { code },
+    undefined,
+    'PUT',
+  )
+}
+
+export function deletePlugin(name: string) {
+  return request<{ deleted: string }>(
+    `plugins/${encodeURIComponent(name)}`,
+    undefined,
+    undefined,
+    'DELETE',
+  )
+}
+
+export function getClusterOverview(signal?: AbortSignal) {
+  return request<ClusterOverview>('cluster/overview', undefined, signal)
+}
+
+export function registerClusterNode(payload: {
+  id?: string
+  device_kind: string
+  device_name?: string
+  zone?: string
+  max_streams?: number
+}) {
+  return request<Worker>('cluster/nodes', payload)
+}
+
+export function removeClusterNode(id: string) {
+  return request<{ deleted: string; migrated: number }>(
+    `cluster/nodes/${encodeURIComponent(id)}`,
+    undefined,
+    undefined,
+    'DELETE',
+  )
+}
+
+export function rebalanceCluster() {
+  return request<{
+    running_streams: number
+    migrated_streams: number
+    elapsed_ms: number
+    streams: ClusterStreamSummary
+  }>('cluster/rebalance', {})
+}
+
+export function runClusterBenchmark(payload: {
+  streams: number
+  nodes: number
+  fps?: number
+  keep?: boolean
+}) {
+  return request<ClusterBenchmarkResult>('cluster/benchmark', payload)
+}
+
+export function getStreamsPage(
+  params: {
+    page?: number
+    page_size?: number
+    q?: string
+    status?: string
+    node_id?: string
+    region?: string
+    engine?: string
+  },
+  signal?: AbortSignal,
+) {
+  const sp = new URLSearchParams()
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== '') sp.set(k, String(v))
+  })
+  return request<StreamPageResponse>(`streams/page?${sp.toString()}`, undefined, signal)
+}
+
+export function batchCreateStreams(payload: {
+  count: number
+  prefix?: string
+  region?: string
+  engine?: string
+  algorithm_id?: string
+  pipeline_id?: string
+  auto_start?: boolean
+  fps?: number
+}) {
+  return request<{ created: number; summary: ClusterStreamSummary }>('streams/batch', payload)
+}
+
+export function batchStreamAction(action: 'start' | 'stop' | 'clear_cluster', ids?: string[]) {
+  return request<{ action: string; affected: number; summary: ClusterStreamSummary }>(
+    'streams/batch-action',
+    { action, ...(ids ? { ids } : {}) },
+  )
+}
+
+export async function getSampleManifest(): Promise<SampleManifest> {
+  try {
+    const res = await fetch('/samples/manifest.json')
+    if (!res.ok) return { images: [], videos: [] }
+    return (await res.json()) as SampleManifest
+  } catch {
+    return { images: [], videos: [] }
+  }
+}
+
+export async function fetchSampleAsBase64(url: string): Promise<{ dataUrl: string; base64: string }> {
+  const res = await fetch(url)
+  if (!res.ok) throw Error('样本加载失败')
+  const blob = await res.blob()
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(Error('样本读取失败'))
+    reader.readAsDataURL(blob)
+  })
+  return { dataUrl, base64: dataUrl.split(',')[1] ?? '' }
 }
 
 export function listKbDocuments(kbId: string, signal?: AbortSignal) {

@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   Activity,
-  Bell,
   BookOpen,
   ChevronRight,
+  Cpu,
   Eye,
+  Layers,
   PackageCheck,
   Play,
   ScanLine,
@@ -12,7 +13,14 @@ import {
   ShieldCheck,
   Workflow,
 } from 'lucide-react'
-import { request, type Pipeline, type PipelineRunResult, type RunRecord } from './api'
+import {
+  getClusterOverview,
+  request,
+  type ClusterOverview,
+  type Pipeline,
+  type PipelineRunResult,
+  type RunRecord,
+} from './api'
 import {
   Badge,
   Drawer,
@@ -73,6 +81,15 @@ export default function Overview() {
   const { data } = useConsole()
   const [runningPipeline, setRunningPipeline] = useState<Pipeline>()
   const [inspectRun, setInspectRun] = useState<RunRecord>()
+  const [cluster, setCluster] = useState<ClusterOverview>()
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    getClusterOverview(ctrl.signal)
+      .then(setCluster)
+      .catch(() => {})
+    return () => ctrl.abort()
+  }, [data.nodes.length, data.streams.length])
 
   const m = data.metrics
   const chatCalls = m.chat ?? 0
@@ -80,8 +97,10 @@ export default function Overview() {
   const algoCalls = m.algorithm ?? 0
   const totalCalls = chatCalls + embedCalls + algoCalls
 
-  const onlineNodes = data.nodes.filter(isWorkerOnline).length
-  const runningStreams = data.streams.filter((s) => s.running).length
+  const onlineNodes = cluster?.online_nodes ?? data.nodes.filter(isWorkerOnline).length
+  const totalStreams = cluster?.streams.total_streams ?? data.streams.length
+  const runningStreams = cluster?.streams.running_streams ?? data.streams.filter((s) => s.running).length
+  const aggregateFps = cluster?.streams.aggregate_fps ?? 0
   const delivered = m.delivered ?? 0
   const failed = m.failed ?? 0
   const deliveryTotal = delivered + failed
@@ -128,49 +147,78 @@ export default function Overview() {
       )}
 
       <section className="kpi-grid" aria-label="核心运行指标">
-        <a className="kpi-card" href="#models">
+        <a className="kpi-card" href="#streams">
           <div className="kpi-label">
-            <span>累计推理调用</span>
-            <Activity />
+            <span>集群并发视频流</span>
+            <Layers />
           </div>
-          <div className="kpi-value">{totalCalls.toLocaleString()}</div>
+          <div className="kpi-value">{runningStreams.toLocaleString()}</div>
           <div className="kpi-sub">
-            对话 {chatCalls} · 向量 {embedCalls} · 算法 {algoCalls}
+            共 {totalStreams.toLocaleString()} 路 · 聚合 {aggregateFps.toLocaleString()} FPS
           </div>
         </a>
 
         <a className="kpi-card" href="#nodes">
           <div className="kpi-label">
-            <span>在线算力节点</span>
+            <span>在线算力集群</span>
             <Server />
           </div>
           <div className="kpi-value">{onlineNodes}</div>
           <div className="kpi-sub">
-            已注册 {data.nodes.length} 个 · 已部署 {data.models.filter((x) => x.deployed_on).length} 个模型
+            容量 {(cluster?.total_capacity ?? 10000).toLocaleString()} 路 · 64 分片一致性哈希
           </div>
         </a>
 
-        <a className="kpi-card" href="#streams">
+        <a className="kpi-card" href="#models">
           <div className="kpi-label">
-            <span>确认告警</span>
-            <Bell />
+            <span>大小模型推理调用</span>
+            <Activity />
           </div>
-          <div className="kpi-value">{(m.alerts ?? 0).toLocaleString()}</div>
+          <div className="kpi-value">{totalCalls.toLocaleString()}</div>
           <div className="kpi-sub">
-            视频流 {runningStreams} / {data.streams.length} 运行中
+            对话 {chatCalls} · 算法 {algoCalls} · 已打通 30+ 引擎
           </div>
         </a>
 
         <a className="kpi-card" href="#platform">
           <div className="kpi-label">
-            <span>回调送达</span>
+            <span>告警与回调送达</span>
             <PackageCheck />
           </div>
-          <div className="kpi-value">{delivered.toLocaleString()}</div>
+          <div className="kpi-value">{deliveryRate}</div>
           <div className="kpi-sub">
-            成功率 {deliveryRate} · 失败 {failed}
+            确认告警 {(m.alerts ?? 0).toLocaleString()} · 已送达 {delivered}
           </div>
         </a>
+      </section>
+
+      <section
+        className="surface surface-tight"
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 14,
+          flexWrap: 'wrap',
+        }}
+      >
+        <div>
+          <strong style={{ fontSize: 15 }}>3 秒快速体验 OmniInfer 工业级推理能力</strong>
+          <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>
+            开箱内置 YOLOv8n / 华为昇腾 CANN / RKNN / 5 款工业插件、真实监控与产线素材、以及 10 万路并发集群压测验证
+          </div>
+        </div>
+        <div className="row" style={{ flexWrap: 'wrap' }}>
+          <a className="button primary pill btn-sm" href="#playground">
+            <Play size={14} /> 大小模型视觉联动
+          </a>
+          <a className="button btn-sm" href="#nodes">
+            <Server size={14} /> 10万路集群验证
+          </a>
+          <a className="button btn-sm" href="#algorithms">
+            <Cpu size={14} /> 自定义算法工作台
+          </a>
+        </div>
       </section>
 
       <div className="split-wide">

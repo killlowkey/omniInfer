@@ -347,3 +347,79 @@ async fn weights_proxy_and_vlm_json_extraction() {
     assert_eq!(out["confirmed"], true);
     assert_eq!(out["description"], "发现未戴安全帽人员");
 }
+
+#[tokio::test]
+async fn cluster_100k_streams_engines_and_metrics() {
+    let app = new_app();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Engine catalog covers domestic + global engines
+    let eng: Value = client
+        .get(format!("{base}/api/v1/engines"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let engines = eng["engines"].as_array().unwrap();
+    assert!(engines.len() >= 25);
+    assert!(engines.iter().any(|e| e["id"] == "ascend_cann"));
+    assert!(engines.iter().any(|e| e["id"] == "mindie"));
+    assert!(engines.iter().any(|e| e["id"] == "deepseek"));
+
+    // 2. Live 100,000 concurrent stream benchmark across 16 heterogeneous cluster nodes
+    let bench: Value = client
+        .post(format!("{base}/api/v1/cluster/benchmark"))
+        .bearer_auth("admin")
+        .json(&json!({"streams": 100_000, "nodes": 16, "fps": 1.0, "keep": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bench["registered_streams"], 100_000);
+    assert_eq!(bench["streams"]["running_streams"], 100_000);
+    assert!(bench["failover_migrated"].as_u64().unwrap() > 1000);
+
+    // 3. Paginated search over 100,000+ streams
+    let page: Value = client
+        .get(format!(
+            "{base}/api/v1/streams/page?page=1&page_size=20&status=running"
+        ))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 20);
+    assert!(page["total"].as_u64().unwrap() >= 100_000);
+
+    // 4. Cluster overview & Prometheus metrics
+    let ov: Value = client
+        .get(format!("{base}/api/v1/cluster/overview"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov["online_nodes"], 16);
+    assert!(ov["total_capacity"].as_u64().unwrap() >= 100_000);
+
+    let prom = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom.contains("omni_cluster_streams_running 100000"));
+}

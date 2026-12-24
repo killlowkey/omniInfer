@@ -1,5 +1,6 @@
 mod admin;
 mod auth;
+mod cluster;
 mod dispatch;
 mod flows;
 mod protocol;
@@ -14,11 +15,13 @@ use axum::{
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use omni_core::{field, id, now};
+use omni_scheduler::ShardedStreamRegistry;
 use omni_storage::{MetadataStore, Sqlite};
 use omni_webhook::Outbox;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -67,6 +70,7 @@ pub struct App {
     events: broadcast::Sender<Value>,
     buckets: Arc<Mutex<HashMap<String, auth::Bucket>>>,
     stream_lock: Arc<tokio::sync::Mutex<()>>,
+    streams: ShardedStreamRegistry,
 }
 impl App {
     pub fn new(path: &str, admin: String, worker: String) -> anyhow::Result<Self> {
@@ -88,9 +92,20 @@ impl App {
             events: broadcast::channel(256).0,
             buckets: Default::default(),
             stream_lock: Default::default(),
+            streams: ShardedStreamRegistry::new(),
         };
         app.seed()?;
+        app.hydrate_streams()?;
         Ok(app)
+    }
+    fn hydrate_streams(&self) -> anyhow::Result<()> {
+        let rows = self.db.list("streams")?;
+        let entries = rows
+            .iter()
+            .filter_map(ShardedStreamRegistry::from_db_value)
+            .collect::<Vec<_>>();
+        self.streams.batch_upsert(entries);
+        Ok(())
     }
     fn seed(&self) -> anyhow::Result<()> {
         use omni_kb::{SqliteHybridVectorStore, VectorStore, local_vector};
@@ -106,15 +121,43 @@ impl App {
         }
         self.db.put(
             "models",
-            &json!({"id":"demo","engine":"mock","name":"本地演示模型","type":"llm"}),
+            &json!({"id":"demo","engine":"mock","name":"本地演示模型","type":"llm","created":now()}),
+        )?;
+        self.db.put(
+            "models",
+            &json!({"id":"local-vlm","engine":"local_vision","name":"内置工业视觉复核大模型","type":"vlm","created":now()}),
         )?;
         self.db.put(
             "algorithms",
-            &json!({"id":"detector","engine":"mock","name":"演示目标检测"}),
+            &json!({"id":"detector","engine":"mock","name":"演示目标检测","created":now()}),
+        )?;
+        self.db.put(
+            "algorithms",
+            &json!({"id":"yolo-industrial","engine":"onnx","path":"weights/yolov8n.onnx","name":"YOLOv8n 工业通用检测","threshold":0.28,"annotate":true,"created":now()}),
+        )?;
+        self.db.put(
+            "algorithms",
+            &json!({"id":"ascend-detector","engine":"ascend_cann","path":"weights/yolov8n.onnx","name":"华为昇腾 CANN 国产视觉检测","precision":"fp16","threshold":0.28,"annotate":true,"created":now()}),
+        )?;
+        self.db.put(
+            "algorithms",
+            &json!({"id":"rknn-edge","engine":"rknn","path":"weights/yolov8n.onnx","name":"瑞芯微 RKNN 边缘盒检测","precision":"int8","threshold":0.28,"annotate":true,"created":now()}),
+        )?;
+        self.db.put(
+            "algorithms",
+            &json!({"id":"ppe-inspector","engine":"plugin","plugin":"ppe_safety","name":"安全帽与劳保合规检测","threshold":0.28,"annotate":true,"created":now()}),
+        )?;
+        self.db.put(
+            "algorithms",
+            &json!({"id":"traffic-counter","engine":"plugin","plugin":"traffic_count","name":"智慧交通车流与拥堵统计","threshold":0.28,"annotate":true,"created":now()}),
+        )?;
+        self.db.put(
+            "algorithms",
+            &json!({"id":"defect-scanner","engine":"plugin","plugin":"defect_inspect","name":"工业产线表面缺陷检测","annotate":true,"created":now()}),
         )?;
         self.db.put(
             "knowledge-bases",
-            &json!({"id":"sop","name":"安防与质检 SOP"}),
+            &json!({"id":"sop","name":"安防与质检 SOP","created":now()}),
         )?;
         let store = SqliteHybridVectorStore(self.db.clone());
         if store.chunks("sop")?.is_empty() {
@@ -140,6 +183,13 @@ impl App {
         for p in omni_orchestrator::templates() {
             self.db.put("pipelines", &p)?;
         }
+        for s in [
+            json!({"id":"cam-plaza","name":"园区主通道安防监控","url":"sample://cctv_pedestrians.mp4","fps":2.0,"threshold":0.35,"cooldown":15.0,"algorithm_id":"yolo-industrial","pipeline_id":"security","engine":"onnx","region":"华北园区","mode":"realtime","running":false,"annotate":true,"created":now()}),
+            json!({"id":"cam-factory","name":"工业车间安全作业区","url":"sample://worker_safety.mp4","fps":2.0,"threshold":0.35,"cooldown":15.0,"algorithm_id":"ppe-inspector","pipeline_id":"ppe","engine":"plugin","region":"华东工厂","mode":"realtime","running":false,"annotate":true,"created":now()}),
+            json!({"id":"cam-conveyor","name":"工业产线实时质检","url":"sample://factory_conveyor.mp4","fps":2.0,"threshold":0.35,"cooldown":15.0,"algorithm_id":"yolo-industrial","pipeline_id":"quality","engine":"onnx","region":"华东工厂","mode":"realtime","running":false,"annotate":true,"created":now()}),
+        ] {
+            self.db.put("streams", &s)?;
+        }
         self.db.put("meta", &json!({"id":"seed"}))
     }
     pub fn router(self, web: &str) -> Router {
@@ -153,6 +203,29 @@ impl App {
             .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::guard));
         let protected = Router::new()
+            .route("/api/v1/engines", get(cluster::engines))
+            .route("/api/v1/plugins", get(cluster::list_plugins))
+            .route(
+                "/api/v1/plugins/{name}",
+                put(cluster::save_plugin).delete(cluster::delete_plugin),
+            )
+            .route("/api/v1/cluster/overview", get(cluster::overview))
+            .route(
+                "/api/v1/cluster/nodes",
+                post(cluster::register_cluster_node),
+            )
+            .route(
+                "/api/v1/cluster/nodes/{id}",
+                delete(cluster::remove_cluster_node),
+            )
+            .route("/api/v1/cluster/rebalance", post(cluster::rebalance))
+            .route("/api/v1/cluster/benchmark", post(cluster::benchmark))
+            .route("/api/v1/streams/page", get(cluster::streams_page))
+            .route("/api/v1/streams/batch", post(cluster::streams_batch_create))
+            .route(
+                "/api/v1/streams/batch-action",
+                post(cluster::streams_batch_action),
+            )
             .route("/api/v1/{kind}", get(admin::list).post(admin::upsert))
             .route("/api/v1/{kind}/{id}", delete(admin::remove))
             .route(
@@ -200,6 +273,7 @@ impl App {
         weights
             .merge(protected)
             .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
+            .route("/metrics", get(cluster::prometheus_metrics))
             .route("/openapi.json", get(spec::openapi))
             .fallback_service(tower_http::services::ServeDir::new(web))
             .with_state(self)

@@ -203,3 +203,139 @@ def test_onnx_yolo_format_and_weight_upload(client, tmp_path, monkeypatch):
 
     assert client.delete("/weights/yolo_demo.onnx").status_code == 200
     assert client.get("/weights").json()["weights"] == []
+
+
+def test_domestic_engines_local_vision_plugins_and_multiplex_streams(
+    client, tmp_path, monkeypatch
+):
+    # 1. Capabilities endpoint reports domestic + global engines
+    caps = client.get("/capabilities")
+    assert caps.status_code == 200
+    engines = caps.json()["capabilities"]["engines"]
+    for key in ("onnx", "ascend_cann", "rknn", "sophgo", "paddle", "local_vision"):
+        assert key in engines
+
+    # 2. Build a tiny synthetic YOLO ONNX fixture and run through domestic adapters + opencv_dnn
+    shape = (1, 84, 100)
+    out_arr = np.zeros(shape, dtype=np.float32)
+    out_arr[0, 0, 0], out_arr[0, 1, 0], out_arr[0, 2, 0], out_arr[0, 3, 0] = (
+        320,
+        320,
+        160,
+        200,
+    )
+    out_arr[0, 4, 0] = 0.92
+    const = h.make_tensor("out_const", T.FLOAT, shape, out_arr.flatten().tolist())
+    node = h.make_node("Constant", inputs=[], outputs=["output0"], value=const)
+    inp = h.make_tensor_value_info("images", T.FLOAT, [1, 3, 640, 640])
+    out = h.make_tensor_value_info("output0", T.FLOAT, list(shape))
+    model = h.make_model(h.make_graph([node], "yolo_dom", [inp], [out]))
+    model.opset_import[0].version = 13
+    wpath = tmp_path / "dom_yolo.onnx"
+    onnx.save(model, str(wpath))
+
+    frame = np.full((240, 320, 3), 120, np.uint8)
+    img_b64 = encode(frame)
+
+    for eng in ("ascend_cann", "rknn", "sophgo", "cambricon", "paddle"):
+        res = client.post(
+            "/infer",
+            json={
+                "algorithm": {
+                    "id": f"alg_{eng}",
+                    "name": eng,
+                    "engine": eng,
+                    "path": str(wpath),
+                    "labels": ["person"],
+                    "annotate": True,
+                },
+                "input": {"image": img_b64},
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["engine"] == eng
+        assert body["detections"] and body["detections"][0]["label"] == "person"
+        assert body.get("annotated_image")
+
+    # 3. LocalVisionLlmAdapter real offline VLM verification + chat
+    vlm = client.post(
+        "/chat",
+        json={
+            "model": {"id": "lv", "name": "LocalVision", "engine": "local_vision"},
+            "max_tokens": 128,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "请输出 JSON 格式 confirmed 复核结果"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"},
+                        },
+                    ],
+                }
+            ],
+        },
+    )
+    assert vlm.status_code == 200
+    parsed = json.loads(vlm.json()["text"])
+    assert "confirmed" in parsed and "description" in parsed
+
+    # 4. Custom Plugin CRUD + AST security guard + hot-reload
+    monkeypatch.setenv("OMNI_PLUGIN_DIR", str(tmp_path / "plugins"))
+    bad = client.put(
+        "/plugins/evil_test",
+        json={"code": "import subprocess\nclass Plugin: pass"},
+    )
+    assert bad.status_code == 400
+
+    good_code = (
+        "from omni_worker.engines import AlgorithmPlugin, Data\n"
+        "class Plugin(AlgorithmPlugin):\n"
+        "    name = 'custom_demo'\n"
+        "    description = 'test plugin'\n"
+        "    def infer(self, data: Data) -> Data:\n"
+        "        return {'detections': [{'label': 'ok', 'score': 0.99, 'box': [1,2,30,40]}], 'score': 0.99}\n"
+    )
+    saved = client.put("/plugins/custom_demo", json={"code": good_code})
+    assert saved.status_code == 200
+    assert "custom_demo" in saved.json()["plugins"]
+    inf = client.post(
+        "/infer",
+        json={
+            "algorithm": {
+                "id": "cd",
+                "name": "cd",
+                "engine": "plugin",
+                "plugin": "custom_demo",
+            },
+            "input": {},
+        },
+    )
+    assert inf.status_code == 200 and inf.json()["score"] == 0.99
+    assert client.delete("/plugins/custom_demo").status_code == 200
+
+    # 5. High-density timing-wheel multiplexed batch streams (2,000 streams on 1 worker!)
+    batch = [
+        {
+            "id": f"mux_{i}",
+            "name": f"Cam {i}",
+            "url": f"cluster://cam-{i}",
+            "fps": 1.0,
+            "threshold": 0.5,
+            "cooldown": 30.0,
+            "algorithm": MOCK,
+            "pipeline_id": "pipe",
+            "mode": "multiplexed",
+        }
+        for i in range(2000)
+    ]
+    st = client.post("/streams/batch/start", json={"streams": batch})
+    assert st.status_code == 200 and st.json()["multiplexed"] == 2000
+    stats = client.get("/streams/stats").json()
+    assert stats["multiplexed_streams"] == 2000
+    stop = client.post(
+        "/streams/batch/stop", json={"ids": [f"mux_{i}" for i in range(2000)]}
+    )
+    assert stop.status_code == 200 and stop.json()["stopped"] == 2000

@@ -106,18 +106,19 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
             if kind == "models" {
                 let _: omni_core::ModelSpec = serde_json::from_value(v.clone())?;
                 ensure!(
-                    matches!(
-                        engine,
-                        "openai" | "anthropic" | "vllm" | "onnx" | "ultralytics" | "mock"
-                    ),
+                    omni_hal::supported_model_engines().contains(&engine),
                     "unsupported model"
                 );
-                if let Some(s) = v["base_url"].as_str() {
+                if let Some(s) = v["base_url"].as_str().filter(|s| !s.is_empty()) {
                     validate_url(s)?
                 }
             } else {
                 let _: omni_core::AlgorithmSpec = serde_json::from_value(v.clone())?;
-                if engine == "http" {
+                ensure!(
+                    omni_hal::supported_cv_engines().contains(&engine),
+                    "unsupported algorithm engine"
+                );
+                if matches!(engine, "http" | "triton") {
                     validate_url(field(v, "url")?)?;
                 }
                 if engine == "plugin" {
@@ -136,8 +137,17 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
         "streams" => {
             field(v, "url")?;
             app.db.get("pipelines", field(v, "pipeline_id")?)?;
-            app.db.get("algorithms", field(v, "algorithm_id")?)?;
+            let algo = app.db.get("algorithms", field(v, "algorithm_id")?)?;
             v["running"] = json!(false);
+            if v["engine"].is_null() {
+                v["engine"] = algo["engine"].clone();
+            }
+            if v["region"].is_null() {
+                v["region"] = json!("默认园区");
+            }
+            if v["mode"].is_null() {
+                v["mode"] = json!("realtime");
+            }
             for (k, d) in [("fps", 1.), ("cooldown", 10.), ("threshold", 0.5)] {
                 if v[k].is_null() {
                     v[k] = json!(d);
@@ -189,6 +199,11 @@ pub async fn upsert(
         v["digest"] = json!(auth::hash(&api_key));
     }
     app.db.put(&kind, &v)?;
+    if kind == "streams"
+        && let Some(entry) = ShardedStreamRegistry::from_db_value(&v)
+    {
+        app.streams.upsert(entry);
+    }
     if kind == "apps" && is_new_app {
         v["key"] = json!(api_key);
     }
@@ -200,6 +215,9 @@ pub async fn remove(State(app): State<App>, Path((kind, key)): Path<(String, Str
         return Err(anyhow::anyhow!("stop before deleting").into());
     }
     app.db.delete(&kind, &key)?;
+    if kind == "streams" {
+        app.streams.remove(&key);
+    }
     Ok(Json(json!({"ok":true})))
 }
 pub async fn heartbeat(State(app): State<App>, Json(mut node): Json<Value>) -> Api {
@@ -305,6 +323,8 @@ pub async fn stream_action(
     }
     s["running"] = json!(start);
     app.db.put("streams", &s)?;
+    app.streams
+        .set_running(&key, start, s["node_id"].as_str().map(str::to_owned));
     Ok(Json(s))
 }
 pub async fn push(
@@ -385,9 +405,13 @@ fn validate_weight_name(name: &str) -> anyhow::Result<String> {
         "invalid weight filename"
     );
     let lower = trimmed.to_ascii_lowercase();
+    let allowed = [
+        ".onnx", ".pt", ".pth", ".engine", ".plan", ".om", ".rknn", ".bmodel", ".mindir", ".ms",
+        ".xml", ".pdmodel", ".bin", ".mm",
+    ];
     ensure!(
-        lower.ends_with(".onnx") || lower.ends_with(".pt"),
-        "only .onnx and .pt weights are supported"
+        allowed.iter().any(|ext| lower.ends_with(ext)),
+        "unsupported weight file extension"
     );
     Ok(trimmed.to_owned())
 }

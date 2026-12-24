@@ -62,15 +62,15 @@ const PAGE_META: Record<
   PageId,
   { title: string; subtitle: string; group: string; icon: typeof LayoutDashboard }
 > = {
-  overview: { title: '总览', subtitle: '推理吞吐、节点状态与近期活跃轨迹', group: '工作台', icon: LayoutDashboard },
-  playground: { title: '推理实验室', subtitle: '多轮流式对话与多模态视觉实时调试', group: '工作台', icon: Sparkles },
+  overview: { title: '总览', subtitle: '集群并发规模、大小模型吞吐与快速体验', group: '工作台', icon: LayoutDashboard },
+  playground: { title: '推理实验室', subtitle: '一键体验小模型视觉检测 + 多模态大模型复核与流式对话', group: '工作台', icon: Sparkles },
   pipelines: { title: '流程编排', subtitle: '可视化 DAG 编排、拖拽连线与单步轨迹透视', group: '编排与视觉', icon: Workflow },
-  streams: { title: '视频流监控', subtitle: '实时画面采样、检测框叠加与告警事件流', group: '编排与视觉', icon: Cctv },
-  models: { title: '模型', subtitle: '云端大模型、本地权重与容灾路由管理', group: '资产中心', icon: Boxes },
-  algorithms: { title: '算法', subtitle: '视觉检测权重、Worker 插件与 HTTP 推理服务', group: '资产中心', icon: Cpu },
+  streams: { title: '视频流监控', subtitle: '实时标注预览、多目标追踪与 10万+ 并发流全景检索', group: '编排与视觉', icon: Cctv },
+  models: { title: '引擎与模型', subtitle: '国际与国产推理引擎生态、云端大模型与本地权重管理', group: '资产中心', icon: Boxes },
+  algorithms: { title: '算法与插件', subtitle: '视觉检测引擎、自定义 Python 插件在线编辑与热重载', group: '资产中心', icon: Cpu },
   knowledge: { title: '知识库', subtitle: '文档切片管理、混合检索与带引用问答', group: '资产中心', icon: BookOpen },
   platform: { title: '开放平台', subtitle: '应用密钥、签名 Webhook 与异步任务队列', group: '平台与算力', icon: Cable },
-  nodes: { title: '计算节点', subtitle: 'Worker 算力设备、负载监控与连通性探针', group: '平台与算力', icon: Server },
+  nodes: { title: '集群与算力', subtitle: '异构 GPU/国产 NPU 算力池、一致性哈希与 10万+ 流压测', group: '平台与算力', icon: Server },
 }
 
 const NAV_GROUPS: { label: string; items: PageId[] }[] = [

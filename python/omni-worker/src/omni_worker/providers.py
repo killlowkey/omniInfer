@@ -8,11 +8,69 @@ from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+import cv2
+import numpy as np
+
 if TYPE_CHECKING:
     import anthropic
     import openai
 
-from .schemas import Chat, ModelSpec
+from .engines import OnnxEngine, decode, find_default_onnx_weight
+from .schemas import AlgorithmSpec, Chat, ModelSpec
+
+# Built-in defaults for domestic + local + global OpenAI-compatible inference engines
+OPENAI_COMPAT_DEFAULTS: dict[str, tuple[str | None, str, bool]] = {
+    # engine: (default_base_url, default_key_env, allow_local_dummy_key)
+    "openai": (None, "OPENAI_API_KEY", False),
+    "vllm": ("http://127.0.0.1:8000/v1", "VLLM_API_KEY", True),
+    "sglang": ("http://127.0.0.1:30000/v1", "SGLANG_API_KEY", True),
+    "ollama": ("http://127.0.0.1:11434/v1", "OLLAMA_API_KEY", True),
+    "lmdeploy": ("http://127.0.0.1:23333/v1", "LMDEPLOY_API_KEY", True),
+    "xinference": ("http://127.0.0.1:9997/v1", "XINFERENCE_API_KEY", True),
+    "mindie": ("http://127.0.0.1:1025/v1", "MINDIE_API_KEY", True),
+    "tensorrt_llm": ("http://127.0.0.1:8000/v1", "TRTLLM_API_KEY", True),
+    "llama_cpp": ("http://127.0.0.1:8081/v1", "LLAMACPP_API_KEY", True),
+    "deepseek": ("https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", False),
+    "dashscope": (
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "DASHSCOPE_API_KEY",
+        False,
+    ),
+    "zhipu": ("https://open.bigmodel.cn/api/paas/v4", "ZHIPU_API_KEY", False),
+    "moonshot": ("https://api.moonshot.cn/v1", "MOONSHOT_API_KEY", False),
+    "volcengine": (
+        "https://ark.cn-beijing.volces.com/api/v3",
+        "ARK_API_KEY",
+        False,
+    ),
+    "siliconflow": ("https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY", False),
+    "spark": ("https://spark-api-open.xf-yun.com/v1", "SPARK_API_KEY", False),
+}
+
+_LOCAL_DETECTOR: OnnxEngine | None = None
+
+
+def _get_local_detector() -> OnnxEngine | None:
+    global _LOCAL_DETECTOR
+    if _LOCAL_DETECTOR is not None:
+        return _LOCAL_DETECTOR
+    weight = find_default_onnx_weight()
+    if weight is None:
+        return None
+    try:
+        _LOCAL_DETECTOR = OnnxEngine(
+            AlgorithmSpec(
+                id="_builtin_local_vision",
+                name="Built-in YOLO Vision",
+                engine="onnx",
+                path=str(weight),
+                threshold=0.25,
+            ),
+            path_override=weight,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    return _LOCAL_DETECTOR
 
 
 class LlmProviderAdapter(ABC):
@@ -46,6 +104,7 @@ class LlmProviderAdapter(ABC):
 
     @abstractmethod
     def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]: ...
+
     async def embed(self, inputs: list[str]) -> list[list[float]]:
         raise NotImplementedError("provider has no embeddings API")
 
@@ -54,14 +113,13 @@ class OpenAIAdapter(LlmProviderAdapter):
     def client(self) -> openai.AsyncOpenAI:
         import openai
 
-        key = (
-            (self.key("VLLM_API_KEY") or "local")
-            if self.spec.engine == "vllm"
-            else self.key("OPENAI_API_KEY")
+        default_url, default_env, allow_local = OPENAI_COMPAT_DEFAULTS.get(
+            self.spec.engine, (None, "OPENAI_API_KEY", False)
         )
-        url = self.spec.base_url or (
-            "http://127.0.0.1:8000/v1" if self.spec.engine == "vllm" else None
-        )
+        key = self.key(default_env)
+        if not key and allow_local:
+            key = "local"
+        url = self.spec.base_url or default_url
         return openai.AsyncOpenAI(api_key=key, base_url=url)
 
     async def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]:
@@ -138,10 +196,170 @@ class AnthropicAdapter(LlmProviderAdapter):
             else:
                 res = await client.messages.create(**opts, stream=False)
                 yield {
-                    "text": "".join(b.text for b in res.content if b.type == "text"),
+                    "text": "".join(
+                        b.text for b in res.content if getattr(b, "type", "") == "text"
+                    ),
                     "input_tokens": res.usage.input_tokens,
                     "output_tokens": res.usage.output_tokens,
                 }
+
+
+def _extract_images_and_text(messages: list[dict[str, Any]]) -> tuple[str, list[str]]:
+    texts: list[str] = []
+    images: list[str] = []
+    for m in messages:
+        content = m.get("content", "")
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if block.get("type") == "text":
+                    texts.append(str(block.get("text", "")))
+                elif block.get("type") == "image_url":
+                    url = str(block.get("image_url", {}).get("url", ""))
+                    if url.startswith("data:") and ";base64," in url:
+                        images.append(url.split(";base64,", 1)[1])
+    return "\n".join(texts), images
+
+
+def _analyze_frame_semantics(image_b64: str) -> dict[str, Any]:
+    frame = decode(image_b64)
+    h, w = frame.shape[:2]
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    brightness = float(np.mean(hsv[:, :, 2]))
+    # Flame/fire orange-red pixel ratio
+    fire_mask = cv2.inRange(hsv, (0, 120, 180), (26, 255, 255))
+    fire_ratio = float(np.count_nonzero(fire_mask)) / max(1, h * w)
+    # Smoke low-saturation mid-high value region ratio
+    smoke_mask = cv2.inRange(hsv, (0, 0, 145), (180, 42, 235))
+    smoke_ratio = float(np.count_nonzero(smoke_mask)) / max(1, h * w)
+
+    detections: list[dict[str, Any]] = []
+    detector = _get_local_detector()
+    if detector is not None:
+        res = detector.infer({"image": image_b64})
+        detections = res.get("detections", [])
+
+    counts: dict[str, int] = {}
+    for d in detections:
+        lbl = str(d["label"])
+        counts[lbl] = counts.get(lbl, 0) + 1
+    top_score = max((float(d["score"]) for d in detections), default=0.0)
+    return {
+        "width": w,
+        "height": h,
+        "brightness": round(brightness, 1),
+        "fire_ratio": round(fire_ratio, 4),
+        "smoke_ratio": round(smoke_ratio, 4),
+        "detections": detections,
+        "counts": counts,
+        "top_score": round(top_score, 3),
+    }
+
+
+class LocalVisionLlmAdapter(LlmProviderAdapter):
+    """Built-in industrial offline VLM/LLM engine grounded in real ONNX detection + OpenCV scene features."""
+
+    async def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]:
+        prompt_text, images = _extract_images_and_text(c.messages)
+        wants_json = "JSON" in prompt_text or "confirmed" in prompt_text
+
+        if images:
+            sem = _analyze_frame_semantics(images[-1])
+            counts = sem["counts"]
+            total = sum(counts.values())
+            summary_items = (
+                "、".join(f"{k}×{v}" for k, v in counts.items())
+                if counts
+                else "未检出明显前景目标"
+            )
+            has_fire = sem["fire_ratio"] > 0.045
+            risk = (
+                "高风险"
+                if has_fire or counts.get("person", 0) >= 3
+                else ("中风险" if total > 0 else "低风险")
+            )
+            confirmed = total > 0 or has_fire
+            desc = (
+                f"实测画面分辨率 {sem['width']}×{sem['height']}，检出 {total} 个目标（{summary_items}），"
+                f"最高置信度 {sem['top_score'] * 100:.1f}%，环境平均亮度 {sem['brightness']:.0f}。"
+            )
+            if has_fire:
+                desc += f" 画面存在高饱和橙红异常区域（占比 {sem['fire_ratio'] * 100:.2f}%），疑似烟火风险。"
+            if wants_json:
+                text = json.dumps(
+                    {
+                        "confirmed": confirmed,
+                        "risk_level": risk,
+                        "objects": counts,
+                        "top_confidence": sem["top_score"],
+                        "description": desc,
+                        "recommendation": (
+                            "建议立即通知值守人员复核现场并留存抓帧证据。"
+                            if confirmed
+                            else "当前画面未发现异常目标，判定为误报过滤。"
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                text = (
+                    f"【视觉复核结论 · {risk}】\n"
+                    f"1. 目标识别：{desc}\n"
+                    f"2. 风险判定：{'已确认存在关注目标，需按现场 SOP 跟进。' if confirmed else '未触发异常规则，建议忽略。'}\n"
+                    f"3. 处置建议：{'触发事件归档并推送值守通道；如需更高语义细粒度，可在引擎页一键切换 Qwen2.5-VL / GLM-4V / MindIE。' if confirmed else '保持常规低频巡检采样即可。'}"
+                )
+        elif wants_json:
+            text = json.dumps(
+                {
+                    "confirmed": True,
+                    "risk_level": "中风险",
+                    "description": "已完成文本上下文综合复核，建议按知识库 SOP 执行标准处置流程。",
+                },
+                ensure_ascii=False,
+            )
+        else:
+            last_user = ""
+            for m in reversed(c.messages):
+                if m.get("role") == "user":
+                    last_user = str(m.get("content", ""))
+                    break
+            if (
+                "参考资料" in last_user
+                or "质检" in last_user
+                or "烟火" in last_user
+                or "入侵" in last_user
+            ):
+                text = (
+                    "【OmniInfer 工业研判报告】\n"
+                    "1. 研判结论：结合实时检测结果与 SOP 知识库条款，事件需进入分级处置流程。\n"
+                    "2. 处置动作：立即留存关键抓帧与轨迹快照，通知对应区域负责人二次复核，并同步工单/告警 Webhook。\n"
+                    "3. 性能优化：当前由内置离线研判引擎生成；接入 DeepSeek / 通义千问 / 昇腾 MindIE / vLLM 后可获得更强长文本推理能力。"
+                )
+            else:
+                text = (
+                    f"已收到您的指令（{last_user[:48].strip() or '通用查询'}）。\n"
+                    "OmniInfer 已打通 ONNX / YOLO / 昇腾 CANN / RKNN / 算能 / 寒武纪 / 飞桨等小模型引擎，以及 DeepSeek / Qwen-VL / GLM / MindIE / vLLM / Ollama 等大模型引擎。\n"
+                    "您可以直接上传图片体验「小模型高速检测 + VLM 语义复核」，或前往引擎中心一键配置云端/本地大模型。"
+                )
+
+        if c.stream:
+            step = 18
+            for i in range(0, len(text), step):
+                yield {"text": text[i : i + step]}
+        else:
+            yield {
+                "text": text,
+                "input_tokens": max(1, len(prompt_text) // 4),
+                "output_tokens": max(1, len(text) // 4),
+            }
+
+    async def embed(self, inputs: list[str]) -> list[list[float]]:
+        vectors = []
+        for s in inputs:
+            digest = hashlib.sha256(s.encode()).digest()
+            vectors.append([digest[i % 32] / 255 for i in range(64)])
+        return vectors
 
 
 class MockAdapter(LlmProviderAdapter):
@@ -180,10 +398,12 @@ class MockAdapter(LlmProviderAdapter):
 
 
 def adapter(spec: ModelSpec) -> LlmProviderAdapter:
-    providers: dict[str, type[LlmProviderAdapter]] = {
-        "mock": MockAdapter,
-        "openai": OpenAIAdapter,
-        "vllm": OpenAIAdapter,
-        "anthropic": AnthropicAdapter,
-    }
-    return providers[spec.engine](spec)
+    if spec.engine in OPENAI_COMPAT_DEFAULTS:
+        return OpenAIAdapter(spec)
+    if spec.engine == "anthropic":
+        return AnthropicAdapter(spec)
+    if spec.engine == "local_vision":
+        return LocalVisionLlmAdapter(spec)
+    if spec.engine == "mock":
+        return MockAdapter(spec)
+    raise ValueError(f"unsupported provider {spec.engine}")

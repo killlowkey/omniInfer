@@ -47,6 +47,7 @@ import {
   time,
   useConsole,
 } from './ui'
+import { ClusterScaleManager, ClusterStreamsExplorer } from './ClusterPanel'
 
 export const online = isWorkerOnline
 
@@ -205,6 +206,7 @@ export function Nodes() {
 
   return (
     <div className="stack">
+      <ClusterScaleManager />
       <section className="kpi-grid">
         <div className="kpi-card">
           <div className="kpi-label">
@@ -600,6 +602,8 @@ export function Streams() {
         </div>
       )}
 
+      <ClusterStreamsExplorer />
+
       <Logs />
 
       {expanded && (
@@ -637,21 +641,44 @@ export function Streams() {
             <Identity item={item ?? undefined} idPlaceholder="如：gate-cam-01" />
             <label>
               <div className="row-between">
-                <span>视频流地址</span>
-                <button
-                  type="button"
-                  className="btn-sm ghost"
-                  onClick={() => setUrlDraft('synthetic')}
-                >
-                  使用演示流 synthetic
-                </button>
+                <span>视频流地址（支持 RTSP / GB28181 / 内置真实样本流）</span>
+                <div className="row" style={{ gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn-sm ghost"
+                    onClick={() => setUrlDraft('sample://cctv_pedestrians.mp4')}
+                  >
+                    园区安防流
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm ghost"
+                    onClick={() => setUrlDraft('sample://worker_safety.mp4')}
+                  >
+                    车间作业流
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm ghost"
+                    onClick={() => setUrlDraft('sample://factory_conveyor.mp4')}
+                  >
+                    产线质检流
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm ghost"
+                    onClick={() => setUrlDraft('synthetic')}
+                  >
+                    synthetic
+                  </button>
+                </div>
               </div>
               <input
                 name="url"
                 required
                 value={urlDraft}
                 onChange={(e) => setUrlDraft(e.target.value)}
-                placeholder="rtsp://... 或 synthetic"
+                placeholder="rtsp://... 或 sample://cctv_pedestrians.mp4 或 synthetic"
               />
             </label>
             <div className="pair">

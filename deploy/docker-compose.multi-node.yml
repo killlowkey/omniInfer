@@ -1,8 +1,30 @@
 services:
-  worker2:
+  worker-ascend:
     extends:
       file: docker-compose.yml
       service: worker
     environment:
-      OMNI_WORKER_ID: edge-02
-      OMNI_WORKER_URL: http://worker2:8090
+      OMNI_WORKER_ID: ascend-pool-01
+      OMNI_WORKER_ZONE: cn-north-1
+      OMNI_WORKER_URL: http://worker-ascend:8090
+      OMNI_WORKER_MAX_STREAMS: "10000"
+
+  worker-gpu:
+    extends:
+      file: docker-compose.yml
+      service: worker
+    environment:
+      OMNI_WORKER_ID: gpu-pool-02
+      OMNI_WORKER_ZONE: cn-east-1
+      OMNI_WORKER_URL: http://worker-gpu:8090
+      OMNI_WORKER_MAX_STREAMS: "10000"
+
+  worker-edge:
+    extends:
+      file: docker-compose.yml
+      service: worker
+    environment:
+      OMNI_WORKER_ID: edge-rknn-03
+      OMNI_WORKER_ZONE: cn-south-1
+      OMNI_WORKER_URL: http://worker-edge:8090
+      OMNI_WORKER_MAX_STREAMS: "5000"

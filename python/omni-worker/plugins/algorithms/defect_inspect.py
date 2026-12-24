@@ -1,0 +1,71 @@
+from typing import Any, ClassVar
+
+import cv2
+import numpy as np
+
+from omni_worker.engines import AlgorithmPlugin, Data, annotate_frame, decode, encode
+
+
+class Plugin(AlgorithmPlugin):
+    """工业表面缺陷检测：基于自适应边缘异常与局部对比度轮廓提取表面划痕与异物。"""
+
+    name = "defect_inspect"
+    description = "工业产线表面划痕/异物异常检测与质量分级"
+    version = "2.0.0"
+    params_schema: ClassVar[dict[str, Any]] = {
+        "sensitivity": {"type": "number", "default": 42, "label": "局部对比度阈值"},
+        "min_defect_area": {
+            "type": "number",
+            "default": 180,
+            "label": "最小缺陷像素面积",
+        },
+    }
+
+    def infer(self, data: Data) -> Data:
+        if not data.get("image"):
+            return {"detections": [], "score": 0.0, "grade": "A"}
+        frame = decode(data["image"])
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (21, 21), 0)
+        diff = cv2.absdiff(gray, blur)
+        sens = int((self.spec.params or {}).get("sensitivity", 42))
+        min_area = int((self.spec.params or {}).get("min_defect_area", 180))
+        _, mask = cv2.threshold(diff, sens, 255, cv2.THRESH_BINARY)
+        kernel = np.ones((3, 3), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        detections: list[Data] = []
+        for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:12]:
+            area = cv2.contourArea(cnt)
+            if area < min_area:
+                continue
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            ratio = max(bw, bh) / max(1, min(bw, bh))
+            label = "scratch" if ratio >= 3.0 else "surface_anomaly"
+            conf = min(0.96, 0.52 + min(0.42, area / 4000.0))
+            detections.append(
+                {
+                    "label": label,
+                    "score": round(float(conf), 3),
+                    "box": [float(x), float(y), float(x + bw), float(y + bh)],
+                }
+            )
+
+        grade = "C" if len(detections) >= 4 else ("B" if detections else "A")
+        out: Data = {
+            "detections": detections,
+            "score": max((float(d["score"]) for d in detections), default=0.0),
+            "grade": grade,
+            "defect_count": len(detections),
+            "engine": "plugin:defect_inspect",
+        }
+        if data.get("annotate") or self.spec.annotate:
+            out["annotated_image"] = encode(
+                annotate_frame(
+                    frame,
+                    detections,
+                    hud_text=f"DEFECT · Grade {grade} · {len(detections)} issue(s)",
+                )
+            )
+        return out

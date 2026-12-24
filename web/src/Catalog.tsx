@@ -46,11 +46,52 @@ import {
   Upload,
   useConsole,
 } from './ui'
+import { EngineMatrix, PluginStudio } from './EnginesAndPlugins'
 
 type Kind = 'models' | 'algorithms'
 type Item = Model | Algorithm
 
-const cvEngines = ['onnx', 'ultralytics']
+const cvEngines = [
+  'onnx',
+  'ultralytics',
+  'tensorrt',
+  'openvino',
+  'opencv_dnn',
+  'pytorch',
+  'paddle',
+  'ascend_cann',
+  'mindspore',
+  'rknn',
+  'sophgo',
+  'cambricon',
+  'horizon_bpu',
+  'musa',
+  'metax',
+  'hygon_dcu',
+]
+
+const llmEngines = [
+  'local_vision',
+  'deepseek',
+  'dashscope',
+  'zhipu',
+  'volcengine',
+  'moonshot',
+  'siliconflow',
+  'spark',
+  'mindie',
+  'vllm',
+  'sglang',
+  'lmdeploy',
+  'ollama',
+  'xinference',
+  'tensorrt_llm',
+  'llama_cpp',
+  'openai',
+  'anthropic',
+]
+
+const WEIGHT_ACCEPT = '.onnx,.pt,.pth,.engine,.plan,.om,.rknn,.bmodel,.mindir,.ms,.xml,.pdmodel,.bin,.mm'
 
 function formatSize(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
@@ -98,15 +139,15 @@ function WeightsModal({ close }: { close: () => void }) {
   }
 
   return (
-    <Modal title="权重文件管理 (.onnx / .pt)" size="lg" close={close}>
+    <Modal title="权重文件管理 (.onnx / .pt / .om / .rknn / .bmodel / .engine)" size="lg" close={close}>
       <div className="stack-sm">
         <div className="row-between">
-          <small>上传的权重会直接同步至在线 Worker 节点的 weights 目录，供 ONNX / YOLO 模型和算法复用。</small>
+          <small>支持国际通用与国产算力权重（ONNX / YOLO / 昇腾 OM / 瑞芯微 RKNN / 算能 BMODEL / TensorRT / 飞桨等），直接同步至在线 Worker。</small>
           <div className="row">
             <input
               ref={fileRef}
               type="file"
-              accept=".onnx,.pt"
+              accept={WEIGHT_ACCEPT}
               style={{ display: 'none' }}
               onChange={(e) => {
                 void onPick(e.target.files?.[0])
@@ -191,8 +232,8 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
   const fileRef = useRef<HTMLInputElement>(null)
   const isWeights = cvEngines.includes(engine)
   const engines = isModel
-    ? ['openai', 'anthropic', 'vllm', ...cvEngines, 'mock']
-    : [...cvEngines, 'plugin', 'http', 'mock']
+    ? [...llmEngines, ...cvEngines, 'mock']
+    : [...cvEngines, 'triton', 'plugin', 'http', 'mock']
 
   const availablePlugins = [...new Set(data.nodes.flatMap((n) => n.plugins))]
 
@@ -287,10 +328,21 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
           </label>
           {isWeights && (
             <label>
-              <span>运行设备</span>
-              <select name="device" defaultValue={item?.device ?? 'cpu'}>
+              <span>运行设备 / 国产算力卡</span>
+              <select name="device" defaultValue={item?.device ?? 'auto'}>
+                <option value="auto">自动选择 (Auto)</option>
                 <option value="cpu">CPU</option>
-                <option value="cuda">CUDA GPU</option>
+                <option value="cuda">NVIDIA CUDA GPU</option>
+                <option value="ascend">华为昇腾 Ascend NPU</option>
+                <option value="rknn">瑞芯微 RKNN NPU</option>
+                <option value="sophgo">算能 Sophgo TPU</option>
+                <option value="cambricon">寒武纪 MLU</option>
+                <option value="hygon">海光 DCU</option>
+                <option value="musa">摩尔线程 MUSA</option>
+                <option value="metax">沐曦 MACA</option>
+                <option value="bpu">地平线 BPU</option>
+                <option value="openvino">Intel OpenVINO</option>
+                <option value="directml">Windows DirectML</option>
               </select>
             </label>
           )}
@@ -316,7 +368,7 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
                   <input
                     ref={fileRef}
                     type="file"
-                    accept=".onnx,.pt"
+                    accept={WEIGHT_ACCEPT}
                     style={{ display: 'none' }}
                     onChange={(e) => {
                       void handleWeightUpload(e.target.files?.[0])
@@ -330,7 +382,7 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
                     onClick={() => fileRef.current?.click()}
                   >
                     <FileUp />
-                    {uploading ? '正在上传…' : '上传 .onnx / .pt'}
+                    {uploading ? '正在上传…' : '上传权重文件'}
                   </button>
                 </div>
               </div>
@@ -652,6 +704,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
 
   return (
     <div className="stack">
+      {isModel ? <EngineMatrix /> : <PluginStudio />}
       <section className="surface surface-tight">
         <div className="toolbar">
           <div className="row">
