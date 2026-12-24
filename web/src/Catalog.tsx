@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCcw,
   Search,
+  Sparkles,
   Square,
 } from 'lucide-react'
 import { request, save, type Algorithm, type Detection, type Model } from './api'
@@ -118,7 +119,7 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
           )}
           {isModel && !isWeights && (
             <label>
-              <span>模型能力类型</span>
+              <span>能力类型</span>
               <select name="type" defaultValue={m?.type ?? 'llm'}>
                 <option value="llm">语言模型 (LLM)</option>
                 <option value="vlm">多模态视觉 (VLM)</option>
@@ -132,7 +133,7 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
         {isWeights && (
           <>
             <label>
-              <span>Worker 节点权重路径</span>
+              <span>Worker 权重路径</span>
               <input
                 required
                 name="path"
@@ -141,7 +142,7 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
               />
             </label>
             <label>
-              <span>分类标签（逗号分隔，按模型输出索引顺序）</span>
+              <span>分类标签（逗号分隔）</span>
               <input
                 name="labels"
                 placeholder="person, helmet, fire, smoke"
@@ -164,12 +165,12 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
             </label>
             <div className="pair">
               <label>
-                <span>API 服务地址（可选）</span>
+                <span>API 地址（可选）</span>
                 <input
                   name="base_url"
                   type="url"
                   defaultValue={m?.base_url}
-                  placeholder="留空使用引擎默认地址"
+                  placeholder="留空使用默认地址"
                 />
               </label>
               <label>
@@ -187,7 +188,7 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
 
         {isModel && !isWeights && (
           <label>
-            <span>容灾备用模型（主模型异常时自动切换）</span>
+            <span>容灾备用模型</span>
             <select name="fallback_id" defaultValue={m?.fallback_id ?? ''}>
               <option value="">不启用备用模型</option>
               <Options items={data.models.filter((x) => x.id !== item?.id)} />
@@ -211,14 +212,14 @@ function Editor({ kind, item, close }: { kind: Kind; item?: Item; close: () => v
               ))}
             </datalist>
             <small>
-              当前在线节点已上报插件：{availablePlugins.length ? availablePlugins.join('、') : '暂无'}
+              已上报插件：{availablePlugins.length ? availablePlugins.join('、') : '暂无'}
             </small>
           </label>
         )}
 
         {engine === 'http' && (
           <label>
-            <span>HTTP 推理接口地址</span>
+            <span>HTTP 推理地址</span>
             <input
               type="url"
               name="url"
@@ -259,13 +260,12 @@ function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () =>
     (
       result as {
         choices?: { message?: { content?: string } }[]
-        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }
       }
     )?.choices?.[0]?.message?.content
 
   const chatUsage = (
     result as {
-      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }
+      usage?: { prompt_tokens?: number; completion_tokens?: number }
     }
   )?.usage
 
@@ -278,7 +278,7 @@ function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () =>
   return (
     <Modal title={`在线测试 · ${item.name}`} size="lg" close={close}>
       <Form
-        label="发送测试请求"
+        label="发送请求"
         cancel={close}
         submit={async (f) => {
           setResult(undefined)
@@ -340,11 +340,11 @@ function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () =>
           {chatReply !== undefined && (
             <div className="result-block result-answer">
               <div className="result-block-head">
-                <strong>模型回复</strong>
+                <strong>回复</strong>
                 <div className="row">
                   {chatUsage && (
                     <Badge tone="neutral">
-                      Token: {chatUsage.prompt_tokens ?? 0} 入 / {chatUsage.completion_tokens ?? 0} 出
+                      Token {chatUsage.prompt_tokens ?? 0} / {chatUsage.completion_tokens ?? 0}
                     </Badge>
                   )}
                   <CopyButton text={chatReply} label="复制" />
@@ -358,7 +358,7 @@ function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () =>
             <div className="result-block">
               <div className="result-block-head">
                 <strong>向量输出</strong>
-                <Badge tone="info">维度 {embedVec.length}</Badge>
+                <Badge tone="info">{embedVec.length} 维</Badge>
               </div>
               <code className="muted-code">
                 [{embedVec.slice(0, 8).map((n) => n.toFixed(4)).join(', ')}
@@ -367,7 +367,7 @@ function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () =>
             </div>
           )}
 
-          <Json value={result} collapsible label="查看原始接口返回" />
+          <Json value={result} collapsible label="查看原始返回" />
         </div>
       )}
     </Modal>
@@ -458,15 +458,15 @@ export default function Catalog({ kind }: { kind: Kind }) {
                 size="sm"
                 run={async () => {
                   const r = await request<{ plugins: string[] }>('algorithms/reload', {})
-                  notice('已重载插件：' + (r.plugins.join('、') || '无可用插件'), 'success')
+                  notice('已重载插件：' + (r.plugins.join('、') || '无'), 'success')
                   refresh()
                 }}
               >
                 <RefreshCcw />
-                重载 Worker 插件
+                重载插件
               </Action>
             )}
-            <button type="button" className="primary btn-sm" onClick={() => setEditor(null)}>
+            <button type="button" className="primary pill btn-sm" onClick={() => setEditor(null)}>
               <Plus />
               接入{label}
             </button>
@@ -479,10 +479,11 @@ export default function Catalog({ kind }: { kind: Kind }) {
               const m = i as Model
               const a = i as Algorithm
               const deployable = isModel && (m.type === 'cv' || cvEngines.includes(m.engine))
+              const isChatModel = isModel && (!m.type || m.type === 'llm' || m.type === 'vlm')
               const locked = Boolean(isModel && m.deployed_on)
               return (
                 <div className="list-row" key={i.id}>
-                  <span className={`tile ${isModel ? 'tile-indigo' : ''}`}>
+                  <span className="glyph">
                     <Icon />
                   </span>
                   <div className="grow">
@@ -491,23 +492,23 @@ export default function Catalog({ kind }: { kind: Kind }) {
                       <span className="mono-pill">{i.id}</span>
                       <Badge tone="info">{ENGINE_LABEL[i.engine] ?? i.engine}</Badge>
                       {isModel && m.type && (
-                        <Badge tone="indigo">{MODEL_TYPE_LABEL[m.type] ?? m.type.toUpperCase()}</Badge>
+                        <Badge tone="neutral">{MODEL_TYPE_LABEL[m.type] ?? m.type.toUpperCase()}</Badge>
                       )}
                       {locked && <Badge tone="success">已部署 · {m.deployed_on}</Badge>}
                     </div>
                     <div className="list-meta">
                       {isModel ? (
                         <>
-                          {m.model && <small>上游：{m.model}</small>}
-                          {m.path && <small>权重：{m.path}</small>}
+                          {m.model && <small>上游 {m.model}</small>}
+                          {m.path && <small>权重 {m.path}</small>}
                           {m.base_url && <small>{m.base_url}</small>}
-                          {m.fallback_id && <small>备用：{m.fallback_id}</small>}
+                          {m.fallback_id && <small>备用 {m.fallback_id}</small>}
                         </>
                       ) : (
                         <>
-                          {a.plugin && <small>插件：{a.plugin}</small>}
+                          {a.plugin && <small>插件 {a.plugin}</small>}
                           {a.url && <small>{a.url}</small>}
-                          {a.path && <small>权重：{a.path}</small>}
+                          {a.path && <small>权重 {a.path}</small>}
                           {a.device && <small>{a.device.toUpperCase()}</small>}
                           {a.threshold !== undefined && <small>阈值 {a.threshold}</small>}
                         </>
@@ -522,20 +523,26 @@ export default function Catalog({ kind }: { kind: Kind }) {
                         run={async () => {
                           await request('models/' + i.id + (m.deployed_on ? '/unload' : '/load'), {})
                           refresh()
-                          notice(m.deployed_on ? `已从节点卸载 ${i.name}` : `已部署 ${i.name} 到推理节点`, 'success')
+                          notice(m.deployed_on ? `已卸载 ${i.name}` : `已部署 ${i.name}`, 'success')
                         }}
                       >
                         {m.deployed_on ? <Square /> : <Play />}
-                        {m.deployed_on ? '卸载' : '部署到节点'}
+                        {m.deployed_on ? '卸载' : '部署'}
                       </Action>
                     )}
-                    <button type="button" className="btn-sm" onClick={() => setTest(i)}>
+                    {isChatModel && (
+                      <a className="button btn-sm" href={'#playground/' + i.id}>
+                        <Sparkles />
+                        实验室
+                      </a>
+                    )}
+                    <button type="button" className="btn-sm ghost" onClick={() => setTest(i)}>
                       <FlaskConical />
-                      在线测试
+                      单次测试
                     </button>
                     <button
                       type="button"
-                      className="btn-sm"
+                      className="btn-sm ghost"
                       disabled={locked}
                       title={locked ? '模型部署中，请先卸载后再编辑' : '编辑配置'}
                       onClick={() => setEditor(i)}
@@ -559,7 +566,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
             title={filter || tab !== 'all' ? `没有匹配的${label}` : `暂无${label}`}
             action={
               !filter && tab === 'all' ? (
-                <button type="button" className="primary" onClick={() => setEditor(null)}>
+                <button type="button" className="primary pill" onClick={() => setEditor(null)}>
                   <Plus />
                   接入{label}
                 </button>

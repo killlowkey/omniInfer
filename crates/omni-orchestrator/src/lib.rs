@@ -20,10 +20,10 @@ fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 }
 // A path carries only its ancestors' writes. Replay in topological order
 // (edge declaration order breaks ties), so siblings cannot reset unrelated fields.
-type Writes = std::collections::BTreeMap<usize,serde_json::Map<String,Value>>;
-fn materialize(base:&Value,writes:&Writes)->Value {
-    let mut state=base.clone();
-    for changes in writes.values(){
+type Writes = std::collections::BTreeMap<usize, serde_json::Map<String, Value>>;
+fn materialize(base: &Value, writes: &Writes) -> Value {
+    let mut state = base.clone();
+    for changes in writes.values() {
         state.as_object_mut().unwrap().extend(changes.clone());
     }
     state
@@ -107,16 +107,20 @@ impl<'a> Graph<'a> {
     pub async fn run(&self, executor: &impl NodeExecutor, mut state: Value) -> Result<Value> {
         ensure!(state.is_object(), "input must be an object");
         state.as_object_mut().unwrap().remove("confirmed");
-        let mut active=HashMap::from([(string(self.nodes[0],"id")?,Writes::new())]);
-        let mut trace=vec![];
-        let mut completed=Writes::new();
-        let mut rejected=Writes::new();
-        let mut success=false;
-        for (index,n) in self.nodes.iter().enumerate() {
-            let id=string(n,"id")?;
-            let Some(mut writes)=active.remove(id) else {continue};
-            let mut branch=materialize(&state,&writes);
+        let mut active = HashMap::from([(string(self.nodes[0], "id")?, Writes::new())]);
+        let mut trace = vec![];
+        let mut completed = Writes::new();
+        let mut rejected = Writes::new();
+        let mut success = false;
+        for (index, n) in self.nodes.iter().enumerate() {
+            let id = string(n, "id")?;
+            let Some(mut writes) = active.remove(id) else {
+                continue;
+            };
+            let mut branch = materialize(&state, &writes);
             let mut condition = None;
+            let mut step_output = Value::Null;
+            let started = std::time::Instant::now();
             match string(n, "type")? {
                 "input" => {}
                 "condition" => {
@@ -129,17 +133,52 @@ impl<'a> Graph<'a> {
                             .zip(right.as_f64())
                             .is_some_and(|(a, b)| a >= b)
                     });
+                    step_output = json!({"field": n["field"], "actual": left, "passed": condition});
                 }
                 kind => {
-                    let before=branch.clone();
-                    executor.execute(n,&mut branch).await.with_context(||format!("node {id}"))?;
-                    let changes=branch.as_object().context("node output")?.iter()
-                        .filter(|(k,v)| if k.as_str()=="confirmed"{kind=="vlm_analyze"}else{before.get(*k)!=Some(*v)})
-                        .map(|(k,v)|(k.clone(),v.clone())).collect();
-                    writes.insert(index,changes);
+                    let before = branch.clone();
+                    executor
+                        .execute(n, &mut branch)
+                        .await
+                        .with_context(|| format!("node {id}"))?;
+                    let changes: serde_json::Map<String, Value> = branch
+                        .as_object()
+                        .context("node output")?
+                        .iter()
+                        .filter(|(k, v)| {
+                            if k.as_str() == "confirmed" {
+                                kind == "vlm_analyze"
+                            } else {
+                                before.get(*k) != Some(*v)
+                            }
+                        })
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let mut summary = serde_json::Map::new();
+                    for (k, v) in &changes {
+                        if k == "image" {
+                            summary.insert("image_updated".into(), json!(true));
+                        } else if k == "citations" {
+                            if let Some(arr) = v.as_array() {
+                                summary.insert("citations_count".into(), json!(arr.len()));
+                            }
+                        } else {
+                            summary.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if !summary.is_empty() {
+                        step_output = Value::Object(summary);
+                    }
+                    writes.insert(index, changes);
                 }
             }
-            trace.push(json!({"id":id,"type":n["type"],"condition":condition}));
+            trace.push(json!({
+                "id": id,
+                "type": n["type"],
+                "condition": condition,
+                "duration_ms": started.elapsed().as_millis() as u64,
+                "output": step_output,
+            }));
             let mut followed = false;
             for (to, when) in self.edges.get(id).into_iter().flatten() {
                 if condition.is_none() || condition == Some(when.unwrap_or(true)) {
@@ -148,17 +187,17 @@ impl<'a> Graph<'a> {
                 }
             }
             if !followed {
-                if condition==Some(false) || self.edges.contains_key(id) {
+                if condition == Some(false) || self.edges.contains_key(id) {
                     rejected.extend(writes);
                 } else {
-                    success=true;
+                    success = true;
                     completed.extend(writes);
                 }
             }
         }
-        let filtered=!success;
-        state=materialize(&state,if success {&completed}else{&rejected});
-        if filtered && state["confirmed"]==true {
+        let filtered = !success;
+        state = materialize(&state, if success { &completed } else { &rejected });
+        if filtered && state["confirmed"] == true {
             state.as_object_mut().unwrap().remove("confirmed");
         }
         state["trace"] = json!(trace);

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   AlertCircle,
@@ -14,15 +14,31 @@ import {
   LayoutDashboard,
   LoaderCircle,
   Menu,
+  Monitor,
+  Moon,
   Network,
   RefreshCw,
+  Search,
   Server,
+  Sparkles,
+  Sun,
   Workflow,
   X,
 } from 'lucide-react'
 import { eventStream, isLocalHost, load, setToken, token, type Data, type Log } from './api'
-import { Console, Form, isWorkerOnline, Modal, str, type Toast } from './ui'
+import {
+  Console,
+  Form,
+  isWorkerOnline,
+  Modal,
+  Spotlight,
+  str,
+  type SpotlightAction,
+  type ThemePref,
+  type Toast,
+} from './ui'
 import Overview from './Overview'
+import Playground from './Playground'
 import Catalog from './Catalog'
 import Knowledge from './Knowledge'
 import { Nodes, Streams } from './Operations'
@@ -33,6 +49,7 @@ const Flows = lazy(() => import('./Flows'))
 
 type PageId =
   | 'overview'
+  | 'playground'
   | 'pipelines'
   | 'streams'
   | 'models'
@@ -43,26 +60,39 @@ type PageId =
 
 const PAGE_META: Record<
   PageId,
-  { title: string; group: string; icon: typeof LayoutDashboard }
+  { title: string; subtitle: string; group: string; icon: typeof LayoutDashboard }
 > = {
-  overview: { title: '运行总览', group: '工作台', icon: LayoutDashboard },
-  pipelines: { title: '流程编排', group: '推理编排', icon: Workflow },
-  streams: { title: '视频流与告警', group: '推理编排', icon: Cctv },
-  models: { title: '模型管理', group: '能力资产', icon: Boxes },
-  algorithms: { title: '算法管理', group: '能力资产', icon: Cpu },
-  knowledge: { title: '知识库', group: '能力资产', icon: BookOpen },
-  platform: { title: '开放平台', group: '开放与算力', icon: Cable },
-  nodes: { title: '计算节点', group: '开放与算力', icon: Server },
+  overview: { title: '总览', subtitle: '推理吞吐、节点状态与近期活跃轨迹', group: '工作台', icon: LayoutDashboard },
+  playground: { title: '推理实验室', subtitle: '多轮流式对话与多模态视觉实时调试', group: '工作台', icon: Sparkles },
+  pipelines: { title: '流程编排', subtitle: '可视化 DAG 编排、拖拽连线与单步轨迹透视', group: '编排与视觉', icon: Workflow },
+  streams: { title: '视频流监控', subtitle: '实时画面采样、检测框叠加与告警事件流', group: '编排与视觉', icon: Cctv },
+  models: { title: '模型', subtitle: '云端大模型、本地权重与容灾路由管理', group: '资产中心', icon: Boxes },
+  algorithms: { title: '算法', subtitle: '视觉检测权重、Worker 插件与 HTTP 推理服务', group: '资产中心', icon: Cpu },
+  knowledge: { title: '知识库', subtitle: '文档切片管理、混合检索与带引用问答', group: '资产中心', icon: BookOpen },
+  platform: { title: '开放平台', subtitle: '应用密钥、签名 Webhook 与异步任务队列', group: '平台与算力', icon: Cable },
+  nodes: { title: '计算节点', subtitle: 'Worker 算力设备、负载监控与连通性探针', group: '平台与算力', icon: Server },
 }
 
 const NAV_GROUPS: { label: string; items: PageId[] }[] = [
-  { label: '工作台', items: ['overview'] },
-  { label: '推理编排', items: ['pipelines', 'streams'] },
-  { label: '能力资产', items: ['models', 'algorithms', 'knowledge'] },
-  { label: '开放与算力', items: ['platform', 'nodes'] },
+  { label: '工作台', items: ['overview', 'playground'] },
+  { label: '编排与视觉', items: ['pipelines', 'streams'] },
+  { label: '资产中心', items: ['models', 'algorithms', 'knowledge'] },
+  { label: '平台与算力', items: ['platform', 'nodes'] },
 ]
 
 const PAGE_IDS = Object.keys(PAGE_META) as PageId[]
+
+function readThemePref(): ThemePref {
+  const saved = localStorage.getItem('omni-theme')
+  return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system'
+}
+
+function applyTheme(pref: ThemePref) {
+  const dark =
+    pref === 'dark' ||
+    (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+}
 
 function App() {
   const [route, setRoute] = useState(location.hash.slice(1))
@@ -74,7 +104,35 @@ function App() {
   const [pending, setPending] = useState(false)
   const [live, setLive] = useState<'connected' | 'connecting' | 'reconnecting'>('connecting')
   const [authModal, setAuthModal] = useState(false)
+  const [spotlightOpen, setSpotlightOpen] = useState(false)
   const [menu, setMenu] = useState(false)
+  const [theme, setThemeState] = useState<ThemePref>(readThemePref)
+
+  const setTheme = useCallback((pref: ThemePref) => {
+    setThemeState(pref)
+    localStorage.setItem('omni-theme', pref)
+    applyTheme(pref)
+  }, [])
+
+  useEffect(() => {
+    applyTheme(theme)
+    if (theme !== 'system') return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const listener = () => applyTheme('system')
+    mq.addEventListener('change', listener)
+    return () => mq.removeEventListener('change', listener)
+  }, [theme])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setSpotlightOpen((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   const refresh = useCallback(() => setVersion((v) => v + 1), [])
   const notice = useCallback((message: string, tone: Toast['tone'] = 'info') => {
@@ -90,6 +148,7 @@ function App() {
     const go = () => {
       setRoute(location.hash.slice(1))
       setMenu(false)
+      window.scrollTo(0, 0)
     }
     window.addEventListener('hashchange', go)
     return () => window.removeEventListener('hashchange', go)
@@ -97,7 +156,7 @@ function App() {
 
   useEffect(() => {
     if (!toast) return
-    const t = setTimeout(() => setToast(null), 3600)
+    const t = setTimeout(() => setToast(null), 3200)
     return () => clearTimeout(t)
   }, [toast])
 
@@ -157,6 +216,52 @@ function App() {
     }
   }, [active])
 
+  const spotlightActions = useMemo<SpotlightAction[]>(() => {
+    const list: SpotlightAction[] = PAGE_IDS.map((id) => ({
+      id: `page:${id}`,
+      label: PAGE_META[id].title,
+      meta: PAGE_META[id].group,
+      keywords: `${id} ${PAGE_META[id].subtitle}`,
+      run: () => navigate('#' + id),
+    }))
+    list.push(
+      { id: 'theme:light', label: '切换至浅色外观', meta: '外观', keywords: 'light theme', run: () => setTheme('light') },
+      { id: 'theme:dark', label: '切换至深色外观', meta: '外观', keywords: 'dark theme', run: () => setTheme('dark') },
+      { id: 'theme:system', label: '外观跟随系统', meta: '外观', keywords: 'auto system theme', run: () => setTheme('system') },
+      { id: 'action:refresh', label: '立即刷新平台数据', meta: '操作', keywords: 'sync reload', run: refresh },
+    )
+    if (data) {
+      for (const p of data.pipelines) {
+        list.push({
+          id: `pipe:${p.id}`,
+          label: `打开流程 · ${p.name}`,
+          meta: p.id,
+          keywords: 'pipeline flow',
+          run: () => navigate('#pipelines/' + p.id),
+        })
+      }
+      for (const m of data.models) {
+        list.push({
+          id: `model:${m.id}`,
+          label: `模型 · ${m.name}`,
+          meta: m.engine,
+          keywords: `${m.id} playground`,
+          run: () => navigate('#playground/' + m.id),
+        })
+      }
+      for (const kb of data['knowledge-bases']) {
+        list.push({
+          id: `kb:${kb.id}`,
+          label: `知识库 · ${kb.name}`,
+          meta: kb.id,
+          keywords: 'knowledge rag',
+          run: () => navigate('#knowledge'),
+        })
+      }
+    }
+    return list
+  }, [data, navigate, refresh, setTheme])
+
   function badgeCount(id: PageId): string | undefined {
     if (!data) return undefined
     if (id === 'pipelines') return String(data.pipelines.length)
@@ -182,6 +287,7 @@ function App() {
           <img src="/mark.svg" alt="OmniInfer" />
           <div className="rail-brand-text">
             <strong>OmniInfer</strong>
+            <small>Multimodal Console</small>
           </div>
           <button
             type="button"
@@ -217,6 +323,26 @@ function App() {
         ))}
 
         <div className="rail-footer">
+          <div className="theme-switch" role="group" aria-label="外观模式">
+            {(
+              [
+                ['light', '浅色', Sun],
+                ['dark', '深色', Moon],
+                ['system', '自动', Monitor],
+              ] as const
+            ).map(([val, label, Icon]) => (
+              <button
+                key={val}
+                type="button"
+                aria-pressed={theme === val}
+                onClick={() => setTheme(val)}
+              >
+                <Icon />
+                {label}
+              </button>
+            ))}
+          </div>
+
           <div className="rail-status">
             <span
               className={`dot ${
@@ -227,14 +353,15 @@ function App() {
               {error
                 ? '控制面异常'
                 : live === 'connected'
-                  ? `实时推送已连接 · ${onlineWorkers} 节点`
-                  : '等待实时推送'}
+                  ? `实时推送 · ${onlineWorkers} 节点在线`
+                  : '正在连接实时推送'}
             </span>
           </div>
+
           <a href="/openapi.json" target="_blank" rel="noreferrer" className="rail-link">
             <Network />
-            <span>OpenAPI 规范</span>
-            <ArrowUpRight style={{ marginLeft: 'auto', opacity: 0.6 }} />
+            <span>OpenAPI 3.1</span>
+            <ArrowUpRight style={{ marginLeft: 'auto', opacity: 0.55 }} />
           </a>
         </div>
       </aside>
@@ -258,19 +385,28 @@ function App() {
           </div>
 
           <div className="topbar-right">
+            <button
+              type="button"
+              className="spotlight-trigger"
+              onClick={() => setSpotlightOpen(true)}
+            >
+              <Search style={{ width: 14, height: 14 }} />
+              <span className="hide-sm">搜索指令或资源</span>
+              <span className="kbd hide-sm">⌘K</span>
+            </button>
             <span className="status-pill hide-sm">
               <i className={`dot ${error ? 'bad' : data ? '' : 'warn'}`} />
-              {error ? '连接异常' : data ? '控制面正常' : '未连接'}
+              {error ? '连接异常' : data ? '在线' : '连接中'}
             </span>
             <button
               type="button"
-              className="btn-sm"
+              className="icon-btn btn-sm"
               disabled={pending || !token}
               onClick={refresh}
-              title="立即同步最新状态"
+              title="立即刷新"
+              aria-label="立即刷新"
             >
               <RefreshCw className={pending ? 'animate-spin' : ''} />
-              <span className="hide-sm">刷新</span>
             </button>
             <button
               type="button"
@@ -279,7 +415,7 @@ function App() {
               aria-label="管理密钥"
             >
               <KeyRound />
-              <span className="hide-sm">管理密钥</span>
+              <span className="hide-sm">密钥</span>
             </button>
           </div>
         </header>
@@ -287,12 +423,13 @@ function App() {
         {!token ? (
           <div className="auth-screen">
             <div className="auth-card">
-              <div className="row" style={{ gap: 12 }}>
-                <img src="/mark.svg" alt="" style={{ width: 34, height: 34 }} />
-                <h1 style={{ fontSize: 20 }}>连接 OmniInfer</h1>
+              <div className="auth-hero">
+                <img src="/mark.svg" alt="OmniInfer" />
+                <h1 style={{ fontSize: 22 }}>连接 OmniInfer</h1>
+                <small>输入控制面管理密钥以进入多模态推理控制台</small>
               </div>
               <Form
-                label="连接"
+                label="继续"
                 submit={async (f) => {
                   const key = str(f, 'token')
                   if (!key) throw Error('请输入管理密钥')
@@ -308,6 +445,7 @@ function App() {
                     name="token"
                     required
                     autoFocus
+                    defaultValue={isLocalHost ? 'local-admin' : ''}
                     placeholder={isLocalHost ? '默认 local-admin' : 'OMNI_ADMIN_KEY'}
                   />
                 </label>
@@ -317,16 +455,19 @@ function App() {
         ) : (
           <div className={`page-wrap ${page === 'pipelines' ? 'page-wide' : ''}`}>
             <div className="page-head">
-              <h1>{meta.title}</h1>
+              <div className="page-head-copy">
+                <h1>{meta.title}</h1>
+                <small>{meta.subtitle}</small>
+              </div>
               {page === 'overview' && (
                 <div className="row">
-                  <a className="button" href="#streams">
-                    <Cctv />
-                    视频流监控
+                  <a className="button pill" href="#playground">
+                    <Sparkles />
+                    推理实验室
                   </a>
-                  <a className="button primary" href="#pipelines">
+                  <a className="button primary pill" href="#pipelines">
                     <Workflow />
-                    编排推理流程
+                    打开编排画布
                   </a>
                 </div>
               )}
@@ -337,7 +478,7 @@ function App() {
                 <AlertCircle />
                 <span className="grow">{error}</span>
                 <button type="button" className="btn-sm" onClick={refresh}>
-                  重试连接
+                  重试
                 </button>
                 <button type="button" className="btn-sm" onClick={() => setAuthModal(true)}>
                   更换密钥
@@ -346,17 +487,19 @@ function App() {
             )}
 
             {data ? (
-              <Console.Provider value={{ data, refresh, notice, live, navigate }}>
+              <Console.Provider value={{ data, refresh, notice, live, navigate, theme, setTheme }}>
                 <Suspense
                   fallback={
-                    <div className="surface row" style={{ justifyContent: 'center', padding: 48 }}>
+                    <div className="surface row" style={{ justifyContent: 'center', padding: 56 }}>
                       <LoaderCircle className="animate-spin" />
-                      <span>正在加载流程编排画布…</span>
+                      <span>正在加载编排工作区…</span>
                     </div>
                   }
                 >
                   {page === 'overview' ? (
                     <Overview />
+                  ) : page === 'playground' ? (
+                    <Playground key={route} />
                   ) : page === 'pipelines' ? (
                     <Flows key={route} />
                   ) : page === 'streams' ? (
@@ -374,9 +517,9 @@ function App() {
               </Console.Provider>
             ) : (
               !error && (
-                <div className="surface row" style={{ justifyContent: 'center', padding: 48 }}>
+                <div className="surface row" style={{ justifyContent: 'center', padding: 56 }}>
                   <LoaderCircle className="animate-spin" />
-                  <span>正在同步平台资源与运行指标…</span>
+                  <span>正在同步平台状态…</span>
                 </div>
               )
             )}
@@ -385,7 +528,7 @@ function App() {
       </div>
 
       {authModal && (
-        <Modal title="管理密钥" size="sm" close={() => setAuthModal(false)}>
+        <Modal title="管理密钥" subtitle="保存在当前会话存储中" size="sm" close={() => setAuthModal(false)}>
           <Form
             label="保存并重连"
             cancel={() => setAuthModal(false)}
@@ -412,6 +555,10 @@ function App() {
             </label>
           </Form>
         </Modal>
+      )}
+
+      {spotlightOpen && (
+        <Spotlight actions={spotlightActions} close={() => setSpotlightOpen(false)} />
       )}
 
       {toast && (

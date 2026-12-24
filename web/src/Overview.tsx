@@ -1,10 +1,8 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   Activity,
-  ArrowRight,
   Bell,
   BookOpen,
-  Check,
   ChevronRight,
   Eye,
   PackageCheck,
@@ -17,10 +15,10 @@ import {
 import { request, type Pipeline, type PipelineRunResult, type RunRecord } from './api'
 import {
   Badge,
+  Drawer,
   Empty,
   Form,
   isWorkerOnline,
-  Modal,
   readImage,
   relativeTime,
   RunResultView,
@@ -32,7 +30,7 @@ import {
 } from './ui'
 import { Logs } from './Operations'
 
-function QuickRunModal({ pipeline, close }: { pipeline: Pipeline; close: () => void }) {
+function QuickRunDrawer({ pipeline, close }: { pipeline: Pipeline; close: () => void }) {
   const { refresh, notice } = useConsole()
   const [result, setResult] = useState<PipelineRunResult>()
   const [preview, setPreview] = useState<string>()
@@ -45,7 +43,7 @@ function QuickRunModal({ pipeline, close }: { pipeline: Pipeline; close: () => v
         : '监控区域发现疑似人员入侵，请复核并给出处置建议。'
 
   return (
-    <Modal title={`试跑 · ${pipeline.name}`} size="lg" close={close}>
+    <Drawer title={`试跑 · ${pipeline.name}`} subtitle={pipeline.id} close={close}>
       <Form
         label="执行流程"
         cancel={close}
@@ -67,12 +65,12 @@ function QuickRunModal({ pipeline, close }: { pipeline: Pipeline; close: () => v
         {needsImage && <Upload label="输入图片" onPreview={setPreview} />}
       </Form>
       {result && <RunResultView result={result} previewUrl={preview} />}
-    </Modal>
+    </Drawer>
   )
 }
 
 export default function Overview() {
-  const { data, navigate } = useConsole()
+  const { data } = useConsole()
   const [runningPipeline, setRunningPipeline] = useState<Pipeline>()
   const [inspectRun, setInspectRun] = useState<RunRecord>()
 
@@ -87,38 +85,7 @@ export default function Overview() {
   const delivered = m.delivered ?? 0
   const failed = m.failed ?? 0
   const deliveryTotal = delivered + failed
-  const deliveryRate = deliveryTotal ? ((delivered / deliveryTotal) * 100).toFixed(0) + '%' : '暂无投递'
-
-  const journey = [
-    {
-      num: 1,
-      title: '算力节点上线',
-      desc: onlineNodes > 0 ? `${onlineNodes} 个 Worker 在线可调度` : '尚未检测到在线 Worker',
-      done: onlineNodes > 0,
-      href: '#nodes',
-    },
-    {
-      num: 2,
-      title: '接入模型与知识库',
-      desc: `${data.models.length} 模型 · ${data.algorithms.length} 算法 · ${data['knowledge-bases'].length} 知识库`,
-      done: data.models.length > 0 && data.algorithms.length > 0,
-      href: '#models',
-    },
-    {
-      num: 3,
-      title: '编排并验证流程',
-      desc: data.runs.length > 0 ? `已编排 ${data.pipelines.length} 条 · 累计运行 ${data.runs.length} 次` : `已内置 ${data.pipelines.length} 条场景模板`,
-      done: data.runs.length > 0,
-      href: '#pipelines',
-    },
-    {
-      num: 4,
-      title: '视频流或 API 投产',
-      desc: `${runningStreams} 路运行中视频流 · ${data.apps.length} 应用 · ${data.webhooks.length} 回调`,
-      done: runningStreams > 0 || data.apps.length > 0 || data.webhooks.length > 0,
-      href: '#streams',
-    },
-  ]
+  const deliveryRate = deliveryTotal ? `${Math.round((delivered / deliveryTotal) * 100)}%` : '—'
 
   const orderedPipelines = [...data.pipelines].sort((a, b) => {
     const rank = (id: string) => (id === 'security' ? 0 : id === 'quality' ? 1 : id === 'qa' ? 2 : 3)
@@ -127,27 +94,44 @@ export default function Overview() {
 
   const sceneIcon = (id: string) =>
     id === 'security' ? ShieldCheck : id === 'quality' ? ScanLine : id === 'qa' ? BookOpen : Workflow
-  const sceneTileClass = (id: string) =>
-    id === 'security' ? 'tile' : id === 'quality' ? 'tile tile-amber' : id === 'qa' ? 'tile tile-teal' : 'tile tile-indigo'
 
   const recentRuns = data.runs.slice(0, 6)
+
+  // Build 12-bucket recent activity spark chart from runs & events
+  const activityBuckets = useMemo(() => {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const bucketSec = 300 // 5 min per bucket = last 60 min
+    const counts = Array.from({ length: 12 }, (_, i) => {
+      const end = nowSec - (11 - i) * bucketSec
+      const start = end - bucketSec
+      const d = new Date(end * 1000)
+      const label = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+      return { start, end, label, count: 0 }
+    })
+    for (const ev of data.events) {
+      const idx = counts.findIndex((b) => ev.created > b.start && ev.created <= b.end)
+      if (idx >= 0) counts[idx].count += 1
+    }
+    const max = Math.max(1, ...counts.map((b) => b.count))
+    return { counts, max, total: counts.reduce((s, b) => s + b.count, 0) }
+  }, [data.events])
 
   return (
     <div className="stack">
       {onlineNodes === 0 && (
         <div className="warn-banner">
-          <span>暂无在线 Worker 节点</span>
+          <span>当前没有在线的 Worker 计算节点，推理与视频流任务将无法调度</span>
           <a className="button btn-sm" href="#nodes">
-            计算节点
+            查看计算节点
           </a>
         </div>
       )}
 
-      <section className="kpi-strip" aria-label="核心运行指标">
-        <a className="kpi-cell" href="#models">
+      <section className="kpi-grid" aria-label="核心运行指标">
+        <a className="kpi-card" href="#models">
           <div className="kpi-label">
             <span>累计推理调用</span>
-            <Activity style={{ color: '#1d4ed8' }} />
+            <Activity />
           </div>
           <div className="kpi-value">{totalCalls.toLocaleString()}</div>
           <div className="kpi-sub">
@@ -155,65 +139,47 @@ export default function Overview() {
           </div>
         </a>
 
-        <a className="kpi-cell" href="#nodes">
+        <a className="kpi-card" href="#nodes">
           <div className="kpi-label">
-            <span>在线计算节点</span>
-            <Server style={{ color: onlineNodes > 0 ? '#059669' : '#d97706' }} />
+            <span>在线算力节点</span>
+            <Server />
           </div>
           <div className="kpi-value">{onlineNodes}</div>
           <div className="kpi-sub">
-            已注册 {data.nodes.length} 个节点 · {data.models.filter((x) => x.deployed_on).length} 个已部署模型
+            已注册 {data.nodes.length} 个 · 已部署 {data.models.filter((x) => x.deployed_on).length} 个模型
           </div>
         </a>
 
-        <a className="kpi-cell" href="#streams">
+        <a className="kpi-card" href="#streams">
           <div className="kpi-label">
             <span>确认告警</span>
-            <Bell style={{ color: (m.alerts ?? 0) > 0 ? '#dc2626' : '#64748b' }} />
+            <Bell />
           </div>
           <div className="kpi-value">{(m.alerts ?? 0).toLocaleString()}</div>
           <div className="kpi-sub">
-            运行中视频流 {runningStreams} / {data.streams.length}
+            视频流 {runningStreams} / {data.streams.length} 运行中
           </div>
         </a>
 
-        <a className="kpi-cell" href="#platform">
+        <a className="kpi-card" href="#platform">
           <div className="kpi-label">
-            <span>回调投递</span>
-            <PackageCheck style={{ color: failed > 0 ? '#d97706' : '#059669' }} />
+            <span>回调送达</span>
+            <PackageCheck />
           </div>
           <div className="kpi-value">{delivered.toLocaleString()}</div>
           <div className="kpi-sub">
-            成功率 {deliveryRate} · 失败 {failed} 次
+            成功率 {deliveryRate} · 失败 {failed}
           </div>
         </a>
-      </section>
-
-      <section className="surface">
-        <div className="surface-head">
-          <h2>业务状态</h2>
-          <button type="button" className="btn-sm" onClick={() => navigate('#pipelines')}>
-            编排画布
-            <ArrowRight />
-          </button>
-        </div>
-        <div className="journey-grid">
-          {journey.map((step) => (
-            <a key={step.num} href={step.href} className={`journey-step ${step.done ? 'done' : ''}`}>
-              <span className="journey-num">{step.done ? <Check style={{ width: 14, height: 14 }} /> : step.num}</span>
-              <div>
-                <strong>{step.title}</strong>
-                <small>{step.desc}</small>
-              </div>
-            </a>
-          ))}
-        </div>
       </section>
 
       <div className="split-wide">
         <section className="surface">
           <div className="surface-head">
-            <h2>推理流程 ({orderedPipelines.length})</h2>
+            <div>
+              <h2>推理流程 ({orderedPipelines.length})</h2>
+              <small>点「试跑」立即在侧边验证，或进入画布编排</small>
+            </div>
             <a href="#pipelines" className="row" style={{ fontSize: 13 }}>
               全部流程
               <ChevronRight />
@@ -226,7 +192,7 @@ export default function Overview() {
                 return (
                   <div className="scene-card" key={p.id}>
                     <div className="row" style={{ flex: 1, minWidth: 0, flexWrap: 'nowrap' }}>
-                      <span className={sceneTileClass(p.id)}>
+                      <span className="glyph">
                         <Icon />
                       </span>
                       <div style={{ minWidth: 0, flex: 1 }}>
@@ -235,25 +201,21 @@ export default function Overview() {
                           <span className="mono-pill">{p.id}</span>
                         </div>
                         <div className="pipeline-chain" style={{ marginTop: 6 }}>
-                          {p.nodes.slice(0, 5).map((n, idx) => {
+                          {p.nodes.slice(0, 4).map((n, idx) => {
                             const meta = STEP_META[n.type]
                             const Glyph = meta.icon
                             return (
                               <span key={n.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                 {idx > 0 && <ChevronRight className="chain-sep" />}
-                                <span
-                                  className="chain-chip"
-                                  style={{ background: meta.tint, color: meta.accent }}
-                                  title={meta.desc}
-                                >
+                                <span className="chain-chip" title={meta.desc}>
                                   <Glyph />
                                   {meta.label}
                                 </span>
                               </span>
                             )
                           })}
-                          {p.nodes.length > 5 && (
-                            <span className="muted-code">+{p.nodes.length - 5} 步</span>
+                          {p.nodes.length > 4 && (
+                            <span className="muted-code">+{p.nodes.length - 4}</span>
                           )}
                         </div>
                       </div>
@@ -261,10 +223,10 @@ export default function Overview() {
                     <div className="row" style={{ flexWrap: 'nowrap' }}>
                       <button
                         type="button"
-                        className="btn-sm primary"
+                        className="btn-sm primary pill"
                         onClick={() => setRunningPipeline(p)}
                       >
-                        <Play />
+                        <Play style={{ width: 12, height: 12 }} />
                         试跑
                       </button>
                       <a className="button btn-sm" href={'#pipelines/' + p.id}>
@@ -279,7 +241,7 @@ export default function Overview() {
             <Empty
               title="暂无流程"
               action={
-                <a className="button primary" href="#pipelines">
+                <a className="button primary pill" href="#pipelines">
                   创建流程
                 </a>
               }
@@ -290,48 +252,63 @@ export default function Overview() {
         <div className="stack">
           <section className="surface">
             <div className="surface-head">
-              <h2>调用分布</h2>
-              <small>{totalCalls.toLocaleString()} 次</small>
+              <div>
+                <h2>近一小时活跃度</h2>
+                <small>每 5 分钟事件与执行汇总 · 共 {activityBuckets.total} 次</small>
+              </div>
             </div>
-            <div className="dist-bar" aria-label="调用占比">
-              {totalCalls > 0 ? (
-                <>
-                  {chatCalls > 0 && (
-                    <div
-                      className="dist-seg"
-                      style={{ width: `${(chatCalls / totalCalls) * 100}%`, background: '#1d4ed8' }}
-                    />
-                  )}
-                  {embedCalls > 0 && (
-                    <div
-                      className="dist-seg"
-                      style={{ width: `${(embedCalls / totalCalls) * 100}%`, background: '#0d9488' }}
-                    />
-                  )}
-                  {algoCalls > 0 && (
-                    <div
-                      className="dist-seg"
-                      style={{ width: `${(algoCalls / totalCalls) * 100}%`, background: '#d97706' }}
-                    />
-                  )}
-                </>
-              ) : null}
-            </div>
-            <div className="dist-legend">
-              {[
-                { label: '语言 / 多模态推理', val: chatCalls, color: '#1d4ed8' },
-                { label: '向量嵌入检索', val: embedCalls, color: '#0d9488' },
-                { label: '视觉与算法检测', val: algoCalls, color: '#d97706' },
-              ].map((item) => (
-                <div className="dist-row" key={item.label}>
-                  <span className="dist-swatch" style={{ background: item.color }} />
-                  <span className="grow">{item.label}</span>
-                  <strong>{item.val.toLocaleString()}</strong>
-                  <small style={{ width: 46, textAlign: 'right' }}>
-                    {totalCalls ? ((item.val / totalCalls) * 100).toFixed(0) + '%' : '0%'}
-                  </small>
+            <div className="spark-bars" aria-label="近一小时活跃趋势">
+              {activityBuckets.counts.map((b, i) => (
+                <div className="spark-col" key={i} title={`${b.label} · ${b.count} 次事件`}>
+                  <div
+                    className={`spark-bar ${b.count === 0 ? 'is-zero' : ''}`}
+                    style={{ height: b.count === 0 ? '4px' : `${Math.max(14, (b.count / activityBuckets.max) * 100)}%` }}
+                  />
+                  {i % 3 === 2 && <span className="spark-label">{b.label}</span>}
                 </div>
               ))}
+            </div>
+            <div style={{ marginTop: 18 }}>
+              <div className="dist-bar" aria-label="调用占比">
+                {totalCalls > 0 && (
+                  <>
+                    {chatCalls > 0 && (
+                      <div
+                        className="dist-seg"
+                        style={{ width: `${(chatCalls / totalCalls) * 100}%`, background: 'var(--accent)' }}
+                      />
+                    )}
+                    {embedCalls > 0 && (
+                      <div
+                        className="dist-seg"
+                        style={{ width: `${(embedCalls / totalCalls) * 100}%`, background: 'var(--indigo)' }}
+                      />
+                    )}
+                    {algoCalls > 0 && (
+                      <div
+                        className="dist-seg"
+                        style={{ width: `${(algoCalls / totalCalls) * 100}%`, background: 'var(--ok-dot)' }}
+                      />
+                    )}
+                  </>
+                )}
+              </div>
+              <div className="dist-legend">
+                {[
+                  { label: '语言 / 多模态推理', val: chatCalls, color: 'var(--accent)' },
+                  { label: '向量嵌入检索', val: embedCalls, color: 'var(--indigo)' },
+                  { label: '视觉与算法检测', val: algoCalls, color: 'var(--ok-dot)' },
+                ].map((item) => (
+                  <div className="dist-row" key={item.label}>
+                    <span className="dist-swatch" style={{ background: item.color }} />
+                    <span className="grow">{item.label}</span>
+                    <strong>{item.val.toLocaleString()}</strong>
+                    <small style={{ width: 42, textAlign: 'right' }}>
+                      {totalCalls ? `${Math.round((item.val / totalCalls) * 100)}%` : '0%'}
+                    </small>
+                  </div>
+                ))}
+              </div>
             </div>
           </section>
 
@@ -348,7 +325,7 @@ export default function Overview() {
                     r.error ??
                     r.result?.answer ??
                     r.result?.description ??
-                    (r.result?.filtered ? '规则条件未命中，已自动过滤' : '点击查看执行轨迹')
+                    (r.result?.filtered ? '条件分支未命中，已过滤' : '点击查看单步轨迹')
                   const statusBadge = r.error ? (
                     <Badge tone="danger">失败</Badge>
                   ) : r.result?.filtered ? (
@@ -379,7 +356,7 @@ export default function Overview() {
                       <small style={{ flex: 'none' }}>{relativeTime(r.created)}</small>
                       <button
                         type="button"
-                        className="btn-sm"
+                        className="btn-sm ghost"
                         onClick={() => setInspectRun(r)}
                       >
                         <Eye />
@@ -390,7 +367,7 @@ export default function Overview() {
                 })}
               </div>
             ) : (
-              <Empty description="暂无执行记录" />
+              <Empty description="运行一次推理流程后将展示在此处" />
             )}
           </section>
         </div>
@@ -399,18 +376,17 @@ export default function Overview() {
       <Logs short />
 
       {runningPipeline && (
-        <QuickRunModal pipeline={runningPipeline} close={() => setRunningPipeline(undefined)} />
+        <QuickRunDrawer pipeline={runningPipeline} close={() => setRunningPipeline(undefined)} />
       )}
 
       {inspectRun && (
-        <Modal
-          title="流程执行详情"
-          subtitle={`运行 ID: ${inspectRun.id} · ${time(inspectRun.created)}`}
-          size="lg"
+        <Drawer
+          title="执行详情"
+          subtitle={`${inspectRun.id.slice(0, 12)} · ${time(inspectRun.created)}`}
           close={() => setInspectRun(undefined)}
         >
           <RunResultView result={inspectRun.result} error={inspectRun.error} />
-        </Modal>
+        </Drawer>
       )}
     </div>
   )

@@ -24,6 +24,14 @@ export type Model = Entity &
 
 export type Base = Entity & { embedding_model?: string; created?: number }
 
+export type KbDocument = {
+  id: string
+  title: string
+  chunks: number
+  chars: number
+  preview: string
+}
+
 export type Chunk = {
   id: number
   title: string
@@ -81,6 +89,18 @@ export type Stream = Entity & {
   created?: number
 }
 
+export type StreamSnapshot = {
+  id: string
+  running: boolean
+  image?: string | null
+  detections?: Detection[]
+  score?: number
+  frames_sampled?: number
+  triggers?: number
+  updated_at?: number
+  error?: string | null
+}
+
 export type Log = {
   id: string
   event: string
@@ -92,6 +112,8 @@ export type TraceEntry = {
   id: string
   type: StepType | string
   condition?: boolean | null
+  duration_ms?: number
+  output?: Record<string, unknown> | null
 }
 
 export type Detection = {
@@ -157,6 +179,7 @@ export type AppKey = Entity & {
   callback_id?: string
   key?: string
   created?: number
+  rotated_at?: number
 }
 
 export type Delivery = {
@@ -238,6 +261,123 @@ export function save<K extends keyof Resources>(
 
 export function remove(kind: keyof Resources, id: string) {
   return request(kind + '/' + id, undefined, undefined, 'DELETE')
+}
+
+export function getStreamSnapshot(id: string, signal?: AbortSignal) {
+  return request<StreamSnapshot>(`streams/${id}/snapshot`, undefined, signal)
+}
+
+export function listKbDocuments(kbId: string, signal?: AbortSignal) {
+  return request<KbDocument[]>(`knowledge-bases/${kbId}/documents`, undefined, signal)
+}
+
+export function deleteKbDocument(kbId: string, docId: string) {
+  return request<{ ok: boolean; removed_chunks: number }>(
+    `knowledge-bases/${kbId}/documents/${docId}`,
+    undefined,
+    undefined,
+    'DELETE',
+  )
+}
+
+export function rotateAppKey(id: string) {
+  return request<AppKey>(`apps/${id}/rotate`, {})
+}
+
+export function pingNode(id: string) {
+  return request<{ ok: boolean; node_id: string; latency_ms: number }>(`nodes/${id}/ping`, {})
+}
+
+export function submitJob(pipeline_id: string, input: Record<string, unknown>) {
+  return request<JobRecord>('/open/v1/jobs', { pipeline_id, input })
+}
+
+export type ChatTurn = {
+  role: 'system' | 'user' | 'assistant'
+  content:
+    | string
+    | (
+        | { type: 'text'; text: string }
+        | { type: 'image_url'; image_url: { url: string } }
+      )[]
+}
+
+export async function streamChat({
+  protocol,
+  model,
+  messages,
+  temperature,
+  maxTokens,
+  signal,
+  onDelta,
+}: {
+  protocol: 'openai' | 'anthropic'
+  model: string
+  messages: ChatTurn[]
+  temperature: number
+  maxTokens: number
+  signal: AbortSignal
+  onDelta: (chunk: string) => void
+}) {
+  const path = protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions'
+  const res = await fetch(path, {
+    method: 'POST',
+    signal,
+    headers: {
+      Authorization: 'Bearer ' + token,
+      'Content-Type': 'application/json',
+      ...(protocol === 'anthropic' ? { 'anthropic-version': '2023-06-01' } : {}),
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+      temperature,
+      max_tokens: maxTokens,
+      stream: true,
+    }),
+  })
+  if (!res.ok || !res.body) {
+    const text = await res.text()
+    let message = res.statusText
+    try {
+      message = JSON.parse(text).error?.message ?? message
+    } catch {
+      if (text) message = text.slice(0, 200)
+    }
+    throw Error(message)
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buf = ''
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    const lines = (buf + value).split('\n')
+    buf = lines.pop() ?? ''
+    for (const raw of lines) {
+      const line = raw.trim()
+      if (!line.startsWith('data:')) continue
+      const payload = line.slice(5).trim()
+      if (!payload || payload === '[DONE]') continue
+      try {
+        const parsed = JSON.parse(payload)
+        if (parsed.type === 'error' || parsed.error) {
+          throw Error(parsed.error?.message ?? '推理流中断')
+        }
+        if (protocol === 'anthropic') {
+          if (parsed.type === 'content_block_delta' && typeof parsed.delta?.text === 'string') {
+            onDelta(parsed.delta.text)
+          }
+        } else {
+          const delta = parsed.choices?.[0]?.delta?.content
+          if (typeof delta === 'string' && delta) onDelta(delta)
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message !== 'Unexpected end of JSON input') {
+          if (payload.includes('"error"')) throw err
+        }
+      }
+    }
+  }
 }
 
 export async function load(signal: AbortSignal): Promise<Data> {

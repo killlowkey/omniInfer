@@ -95,6 +95,8 @@ pub trait VectorStore {
     ) -> Result<()>;
     fn search(&self, kb: &str, query: &str, vector: &[f32], limit: usize) -> Result<Vec<Value>>;
     fn chunks(&self, kb: &str) -> Result<Vec<Value>>;
+    fn documents(&self, kb: &str) -> Result<Vec<Value>>;
+    fn delete_document(&self, kb: &str, doc: &str) -> Result<usize>;
 }
 pub struct SqliteHybridVectorStore(pub Sqlite);
 fn item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -137,6 +139,58 @@ impl VectorStore for SqliteHybridVectorStore {
             Ok(stmt
                 .query_map([kb], item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+    fn documents(&self, kb: &str) -> Result<Vec<Value>> {
+        self.0.with(|db| {
+            let mut stmt = db.prepare(
+                "SELECT document,title,content FROM kb_chunks WHERE kb=? ORDER BY id ASC",
+            )?;
+            let mut order = Vec::<String>::new();
+            let mut map =
+                std::collections::HashMap::<String, (String, usize, usize, String)>::new();
+            for row in stmt.query_map([kb], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })? {
+                let (doc, title, content) = row?;
+                let chars = content.chars().count();
+                if let Some(entry) = map.get_mut(&doc) {
+                    entry.1 += 1;
+                    entry.2 += chars;
+                } else {
+                    order.push(doc.clone());
+                    let preview: String = content.chars().take(120).collect();
+                    map.insert(doc, (title, 1, chars, preview));
+                }
+            }
+            order.reverse();
+            Ok(order
+                .into_iter()
+                .filter_map(|doc| {
+                    map.remove(&doc).map(|(title, chunks, chars, preview)| {
+                        json!({
+                            "id": doc,
+                            "title": title,
+                            "chunks": chunks,
+                            "chars": chars,
+                            "preview": preview,
+                        })
+                    })
+                })
+                .collect())
+        })
+    }
+    fn delete_document(&self, kb: &str, doc: &str) -> Result<usize> {
+        self.0.with(|db| {
+            let removed = db.execute(
+                "DELETE FROM kb_chunks WHERE kb=? AND document=?",
+                params![kb, doc],
+            )?;
+            Ok(removed)
         })
     }
     fn search(&self, kb: &str, query: &str, vector: &[f32], limit: usize) -> Result<Vec<Value>> {
@@ -206,7 +260,10 @@ fn mixed_retrieval_and_isolation() {
     let results = store.search("a", "烟火", &local_vector("烟火"), 3).unwrap();
     assert_eq!(results[0]["document"], "a");
     assert!(results[0]["score"].as_f64().unwrap() > 0.03);
-    store.0.delete("knowledge-bases", "a").unwrap();
+    assert_eq!(store.documents("a").unwrap().len(), 1);
+    assert!(store.delete_document("a", "a").unwrap() > 0);
     assert!(store.chunks("a").unwrap().is_empty());
+    assert!(store.documents("a").unwrap().is_empty());
+    store.0.delete("knowledge-bases", "a").unwrap();
     assert!(!store.chunks("b").unwrap().is_empty());
 }

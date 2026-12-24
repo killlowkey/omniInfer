@@ -218,6 +218,21 @@ pub async fn documents(
     SqliteHybridVectorStore(app.db).add(&kb, &doc, field(&v, "title")?, &chunks, &vectors)?;
     Ok(Json(json!({"id":doc,"chunks":chunks.len()})))
 }
+pub async fn list_documents(State(app): State<App>, Path(kb): Path<String>) -> Api {
+    app.db.get("knowledge-bases", &kb)?;
+    Ok(Json(json!(SqliteHybridVectorStore(app.db).documents(&kb)?)))
+}
+pub async fn delete_document(
+    State(app): State<App>,
+    Path((kb, doc_id)): Path<(String, String)>,
+) -> Api {
+    app.db.get("knowledge-bases", &kb)?;
+    let removed = SqliteHybridVectorStore(app.db).delete_document(&kb, &doc_id)?;
+    if removed == 0 {
+        return Err(anyhow::anyhow!("document not found").into());
+    }
+    Ok(Json(json!({"ok": true, "removed_chunks": removed})))
+}
 pub async fn chunks(State(app): State<App>, Path(kb): Path<String>) -> Api {
     Ok(Json(json!(SqliteHybridVectorStore(app.db).chunks(&kb)?)))
 }

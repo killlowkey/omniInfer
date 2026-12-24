@@ -72,7 +72,12 @@ def test_mock(client):
 def test_stream_crop_plugin(client):
     assert client.post("/streams/start", json=STREAM).is_success
     assert client.event.wait(4)
+    snap = client.get("/streams/camera/snapshot")
+    assert snap.status_code == 200
+    snap_data = snap.json()
+    assert snap_data["image"] and snap_data["frames_sampled"] >= 1
     assert client.post("/streams/stop", json={"id": "camera"}).is_success
+    assert client.get("/streams/camera/snapshot").status_code == 404
     data = dict(client.messages)
     assert data["/internal/heartbeat"]["devices"][0]["kind"] == "cpu"
     event = data["/internal/trigger"]

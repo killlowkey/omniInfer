@@ -9,6 +9,22 @@ impl App {
             .next()
             .context("no compatible live worker")
     }
+    pub(crate) async fn get(&self, node: &Value, path: &str) -> anyhow::Result<reqwest::Response> {
+        let url = format!("{}{path}", field(node, "url")?.trim_end_matches('/'));
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(&self.worker)
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
+        ensure!(
+            response.status().is_success(),
+            "worker {path} returned {}",
+            response.status()
+        );
+        Ok(response)
+    }
     pub(crate) async fn post(
         &self,
         node: &Value,

@@ -191,6 +191,14 @@ async def stop(id: str = Body(embed=True)):
     return {"ok": True}
 
 
+@app.get("/streams/{stream_id}/snapshot")
+def stream_snapshot(stream_id: str) -> Response:
+    snap = app.state.streams.snapshot(stream_id)
+    if snap is None:
+        return JSONResponse({"detail": "stream not active"}, status_code=404)
+    return JSONResponse(snap)
+
+
 def main() -> None:
     uvicorn.run(
         app,

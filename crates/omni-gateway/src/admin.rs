@@ -163,6 +163,7 @@ pub async fn upsert(
     v["id"] = json!(key);
     validate(&app, &kind, &mut v)?;
     v["created"] = json!(now());
+    let mut is_new_app = true;
     if let Ok(old) = app.db.get(&kind, &key) {
         if kind == "streams" && old["running"] == true {
             return Err(anyhow::anyhow!("stop before editing").into());
@@ -175,13 +176,17 @@ pub async fn upsert(
         if kind == "webhooks" && v["secret"].is_null() {
             v["secret"] = old["secret"].clone();
         }
+        if kind == "apps" {
+            v["digest"] = old["digest"].clone();
+            is_new_app = false;
+        }
     }
     let api_key = format!("omni-{}", id());
-    if kind == "apps" {
+    if kind == "apps" && is_new_app {
         v["digest"] = json!(auth::hash(&api_key));
     }
     app.db.put(&kind, &v)?;
-    if kind == "apps" {
+    if kind == "apps" && is_new_app {
         v["key"] = json!(api_key);
     }
     Ok(Json(redact(&kind, v)))
@@ -311,6 +316,45 @@ pub async fn push(
         &key,
         &json!({"id":id(),"event":"webhook.test","created":now(),"data":{"ok":true}}),
     )?))
+}
+pub async fn rotate_app(State(app): State<App>, Path(key): Path<String>) -> Api {
+    let mut item = app.db.get("apps", &key)?;
+    let api_key = format!("omni-{}", id());
+    item["digest"] = json!(auth::hash(&api_key));
+    item["rotated_at"] = json!(now());
+    app.db.put("apps", &item)?;
+    item["key"] = json!(api_key);
+    Ok(Json(redact("apps", item)))
+}
+pub async fn ping_node(State(app): State<App>, Path(key): Path<String>) -> Api {
+    let node = app.db.get("nodes", &key)?;
+    let started = std::time::Instant::now();
+    app.get(&node, "/health").await.map_err(Error::upstream)?;
+    Ok(Json(json!({
+        "ok": true,
+        "node_id": key,
+        "latency_ms": started.elapsed().as_millis() as u64,
+    })))
+}
+pub async fn stream_snapshot(State(app): State<App>, Path(key): Path<String>) -> Api {
+    let s = app.db.get("streams", &key)?;
+    if s["running"] != true {
+        return Ok(Json(json!({"id": key, "running": false})));
+    }
+    let Some(node_id) = s["node_id"].as_str() else {
+        return Ok(Json(
+            json!({"id": key, "running": true, "image": null, "detections": []}),
+        ));
+    };
+    let node = app.db.get("nodes", node_id)?;
+    match app.get(&node, &format!("/streams/{key}/snapshot")).await {
+        Ok(resp) => Ok(Json(
+            resp.json::<Value>().await.map_err(anyhow::Error::from)?,
+        )),
+        Err(_) => Ok(Json(
+            json!({"id": key, "running": true, "image": null, "detections": []}),
+        )),
+    }
 }
 pub async fn events(State(app): State<App>) -> Response {
     let mut rx = app.events.subscribe();

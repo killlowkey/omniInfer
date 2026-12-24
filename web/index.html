@@ -3,8 +3,17 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>OmniInfer · 多模态推理编排控制台</title>
+    <title>OmniInfer</title>
     <link rel="icon" href="/mark.svg" />
+    <script>
+      ;(() => {
+        const pref = localStorage.getItem('omni-theme') || 'system'
+        const dark =
+          pref === 'dark' ||
+          (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -1,12 +1,21 @@
 import { useEffect, useMemo, useState } from 'react'
-import { BookOpen, FilePlus, FileText, Plus, Search, Sparkles } from 'lucide-react'
-import { request, save, type Base, type Chunk } from './api'
+import { FilePlus, FileText, Plus, Search, Sparkles, Trash2 } from 'lucide-react'
+import {
+  deleteKbDocument,
+  listKbDocuments,
+  request,
+  save,
+  type Base,
+  type Chunk,
+  type KbDocument,
+} from './api'
 import {
   Badge,
   CopyButton,
   Delete,
   Empty,
   Form,
+  formatRelevance,
   identity,
   Identity,
   Modal,
@@ -15,27 +24,36 @@ import {
   useConsole,
 } from './ui'
 
-const QUICK_PROMPTS = ['人员入侵后应如何处置？', '发现烟火时的现场应急步骤是什么？', '工业质检发现缺陷怎么分级与隔离？']
+const QUICK_PROMPTS = [
+  '人员入侵后应如何处置？',
+  '发现烟火时的现场应急步骤是什么？',
+  '工业质检发现缺陷怎么分级与隔离？',
+]
 
 function ChunkList({ items, emptyText }: { items: Chunk[]; emptyText: string }) {
   if (!items.length) return <Empty description={emptyText} />
   return (
     <div>
-      {items.map((c) => (
-        <article className="chunk-card" key={`${c.id}-${c.index}`}>
-          <div className="row-between">
-            <div className="row" style={{ gap: 6 }}>
-              <FileText style={{ color: '#0d9488' }} />
-              <strong>{c.title}</strong>
-              <Badge tone="neutral">片段 #{c.index + 1}</Badge>
+      {items.map((c) => {
+        const rel = formatRelevance(c.score)
+        return (
+          <article className="chunk-card" key={`${c.id}-${c.index}`}>
+            <div className="row-between">
+              <div className="row" style={{ gap: 6 }}>
+                <FileText style={{ color: 'var(--muted)' }} />
+                <strong>{c.title}</strong>
+                <Badge tone="neutral">片段 #{c.index + 1}</Badge>
+              </div>
+              {rel && (
+                <Badge tone="info" title={`RRF 混合得分 ${rel.raw}`}>
+                  匹配度 {rel.pct}
+                </Badge>
+              )}
             </div>
-            {c.score !== undefined && (
-              <Badge tone="info">相关度 {(c.score * 100).toFixed(1)}%</Badge>
-            )}
-          </div>
-          <p>{c.content}</p>
-        </article>
-      ))}
+            <p>{c.content}</p>
+          </article>
+        )
+      })}
     </div>
   )
 }
@@ -43,7 +61,9 @@ function ChunkList({ items, emptyText }: { items: Chunk[]; emptyText: string }) 
 function Documents({ base }: { base: Base }) {
   const { data, notice } = useConsole()
   const path = 'knowledge-bases/' + base.id + '/'
+  const [docs, setDocs] = useState<KbDocument[]>([])
   const [items, setItems] = useState<Chunk[]>()
+  const [selectedDoc, setSelectedDoc] = useState<string>('all')
   const [error, setError] = useState('')
   const [adding, setAdding] = useState(false)
   const [mode, setMode] = useState<'search' | 'ask'>('ask')
@@ -55,76 +75,154 @@ function Documents({ base }: { base: Base }) {
   useEffect(() => {
     const abort = new AbortController()
     setError('')
-    request<Chunk[]>(path + 'chunks', undefined, abort.signal)
-      .then(setItems)
+    Promise.all([
+      listKbDocuments(base.id, abort.signal),
+      request<Chunk[]>(path + 'chunks', undefined, abort.signal),
+    ])
+      .then(([docList, chunkList]) => {
+        setDocs(docList)
+        setItems(chunkList)
+        if (selectedDoc !== 'all' && !docList.some((d) => d.id === selectedDoc)) {
+          setSelectedDoc('all')
+        }
+      })
       .catch((e) => {
         if (!abort.signal.aborted) setError(e instanceof Error ? e.message : String(e))
       })
     return () => abort.abort()
-  }, [path, version])
+  }, [base.id, path, version])
 
-  const docCount = useMemo(() => new Set((items ?? []).map((c) => c.document)).size, [items])
   const filteredChunks = useMemo(() => {
     if (!items) return []
-    if (!chunkFilter.trim()) return items
-    const q = chunkFilter.toLowerCase()
-    return items.filter(
-      (c) => c.title.toLowerCase().includes(q) || c.content.toLowerCase().includes(q),
-    )
-  }, [items, chunkFilter])
+    return items.filter((c) => {
+      if (selectedDoc !== 'all' && c.document !== selectedDoc) return false
+      if (!chunkFilter.trim()) return true
+      const q = chunkFilter.toLowerCase()
+      return c.title.toLowerCase().includes(q) || c.content.toLowerCase().includes(q)
+    })
+  }, [items, selectedDoc, chunkFilter])
 
   const chatModels = data.models.filter((m) => !m.type || ['llm', 'vlm'].includes(m.type))
 
+  async function removeDoc(doc: KbDocument) {
+    try {
+      const res = await deleteKbDocument(base.id, doc.id)
+      notice(`已删除「${doc.title}」（${res.removed_chunks} 个片段）`, 'success')
+      if (selectedDoc === doc.id) setSelectedDoc('all')
+      update((v) => v + 1)
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e), 'error')
+    }
+  }
+
   return (
     <div className="kb-grid">
-      <section className="surface surface-tight">
-        <div className="surface-head">
-          <div>
-            <h2>
-              已入库片段 ({items?.length ?? 0})
-            </h2>
-            <small>
-              共 {docCount} 篇文档 · 向量方式：{base.embedding_model || '本地哈希索引'}
-            </small>
+      <div className="stack">
+        <section className="surface surface-tight">
+          <div className="surface-head">
+            <div>
+              <h2>文档目录 ({docs.length})</h2>
+              <small>向量引擎：{base.embedding_model || '本地哈希混合检索'}</small>
+            </div>
+            <button type="button" className="primary pill btn-sm" onClick={() => setAdding(true)}>
+              <FilePlus />
+              导入文档
+            </button>
           </div>
-          <button type="button" className="primary btn-sm" onClick={() => setAdding(true)}>
-            <FilePlus />
-            导入文档
-          </button>
-        </div>
 
-        <div className="toolbar">
-          <div className="search-box" style={{ flex: 1 }}>
-            <Search />
-            <input
-              type="search"
-              style={{ width: '100%' }}
-              placeholder="筛选文档标题或正文关键词"
-              aria-label="筛选文档片段"
-              value={chunkFilter}
-              onChange={(e) => setChunkFilter(e.target.value)}
-            />
-          </div>
-        </div>
+          {docs.length > 0 ? (
+            <div>
+              <div
+                className={`doc-item ${selectedDoc === 'all' ? 'active' : ''}`}
+                onClick={() => setSelectedDoc('all')}
+              >
+                <div>
+                  <strong>全部文档</strong>
+                  <small>{items?.length ?? 0} 个知识片段</small>
+                </div>
+                <Badge tone="neutral">{docs.length} 篇</Badge>
+              </div>
+              {docs.map((doc) => (
+                <div
+                  key={doc.id}
+                  className={`doc-item ${selectedDoc === doc.id ? 'active' : ''}`}
+                  onClick={() => setSelectedDoc(doc.id)}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="row" style={{ gap: 6 }}>
+                      <strong>{doc.title}</strong>
+                      <Badge tone="neutral">{doc.chunks} 片段</Badge>
+                      <small>{doc.chars} 字</small>
+                    </div>
+                    <small
+                      style={{
+                        marginTop: 2,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {doc.preview}
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn danger-ghost btn-sm"
+                    title={`删除文档 ${doc.title}`}
+                    aria-label={`删除文档 ${doc.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void removeDoc(doc)
+                    }}
+                  >
+                    <Trash2 />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <Empty description="暂无文档，点击右上角导入" />
+          )}
+        </section>
 
-        {error && (
-          <div style={{ padding: 14 }}>
-            <div className="inline-alert" role="alert">
-              {error}
+        <section className="surface surface-tight">
+          <div className="toolbar">
+            <strong style={{ fontSize: 13.5 }}>
+              {selectedDoc === 'all'
+                ? `全部片段 (${filteredChunks.length})`
+                : `${docs.find((d) => d.id === selectedDoc)?.title ?? '文档'} (${filteredChunks.length})`}
+            </strong>
+            <div className="search-box">
+              <Search />
+              <input
+                type="search"
+                placeholder="筛选切片内容"
+                aria-label="筛选文档片段"
+                value={chunkFilter}
+                onChange={(e) => setChunkFilter(e.target.value)}
+              />
             </div>
           </div>
-        )}
-        {items ? (
-          <ChunkList
-            items={filteredChunks}
-            emptyText={chunkFilter ? '无匹配片段' : '暂无文档片段'}
-          />
-        ) : (
-          <div style={{ padding: 28, textAlign: 'center' }}>
-            <small>正在加载文档片段…</small>
-          </div>
-        )}
-      </section>
+
+          {error && (
+            <div style={{ padding: 14 }}>
+              <div className="inline-alert" role="alert">
+                {error}
+              </div>
+            </div>
+          )}
+          {items ? (
+            <ChunkList
+              items={filteredChunks}
+              emptyText={chunkFilter ? '无匹配片段' : '暂无文档片段'}
+            />
+          ) : (
+            <div style={{ padding: 28, textAlign: 'center' }}>
+              <small>正在加载文档片段…</small>
+            </div>
+          )}
+        </section>
+      </div>
 
       <section className="surface stack">
         <div className="row-between">
@@ -154,7 +252,7 @@ function Documents({ base }: { base: Base }) {
               }}
             >
               <Search />
-              纯检索
+              混合检索
             </button>
           </div>
         </div>
@@ -164,8 +262,8 @@ function Documents({ base }: { base: Base }) {
             <button
               key={q}
               type="button"
-              className="btn-sm ghost"
-              style={{ border: '1px solid var(--line)', fontSize: 12 }}
+              className="btn-sm"
+              style={{ fontSize: 12 }}
               onClick={() => setQueryText(q)}
             >
               {q.slice(0, 12)}…
@@ -207,7 +305,7 @@ function Documents({ base }: { base: Base }) {
             </label>
             {mode === 'ask' && (
               <label>
-                <span>问答大模型</span>
+                <span>问答模型</span>
                 <select name="model" required>
                   <Options items={chatModels} />
                 </select>
@@ -221,8 +319,8 @@ function Documents({ base }: { base: Base }) {
             {answer.answer && (
               <div className="result-block result-answer">
                 <div className="result-block-head">
-                  <strong>知识问答结论</strong>
-                  <CopyButton text={answer.answer} label="复制回答" />
+                  <strong>回答</strong>
+                  <CopyButton text={answer.answer} label="复制" />
                 </div>
                 <p className="whitespace-pre-wrap">{answer.answer}</p>
               </div>
@@ -240,7 +338,7 @@ function Documents({ base }: { base: Base }) {
       {adding && (
         <Modal title={`导入文档 · ${base.name}`} close={() => setAdding(false)}>
           <Form
-            label="导入"
+            label="导入并切片"
             cancel={() => setAdding(false)}
             submit={async (f) => {
               const file = f.get('file')
@@ -264,12 +362,12 @@ function Documents({ base }: { base: Base }) {
               <input name="title" placeholder="留空使用文件名" />
             </label>
             <label>
-              <span>正文</span>
-              <textarea name="content" rows={5} />
+              <span>上传文件（.txt / .md / .json / .csv）</span>
+              <input type="file" name="file" accept=".txt,.md,.json,.csv" />
             </label>
             <label>
-              <span>上传文件</span>
-              <input type="file" name="file" accept=".txt,.md,.json" />
+              <span>或直接粘贴正文</span>
+              <textarea name="content" rows={5} placeholder="支持长文本自动按段落与句号切分…" />
             </label>
             <div className="pair">
               <label>
@@ -298,7 +396,7 @@ export default function Knowledge() {
   return (
     <div className="stack">
       <div className="row-between">
-        <div className="kb-card-strip" style={{ flex: 1 }}>
+        <div className="kb-strip">
           {bases.map((b) => {
             const active = b.id === base?.id
             return (
@@ -308,13 +406,7 @@ export default function Knowledge() {
                 className={`kb-pill ${active ? 'active' : ''}`}
                 onClick={() => setSelectedId(b.id)}
               >
-                <span className="tile tile-teal" style={{ width: 32, height: 32 }}>
-                  <BookOpen style={{ width: 16, height: 16 }} />
-                </span>
-                <div style={{ minWidth: 0 }}>
-                  <strong style={{ display: 'block', fontSize: 13.5 }}>{b.name}</strong>
-                  <small className="mono">{b.embedding_model || '本地哈希'}</small>
-                </div>
+                <span>{b.name}</span>
               </button>
             )
           })}
@@ -322,7 +414,7 @@ export default function Knowledge() {
 
         <div className="row">
           {base && <Delete kind="knowledge-bases" item={base} />}
-          <button type="button" className="primary btn-sm" onClick={() => setCreateOpen(true)}>
+          <button type="button" className="primary pill btn-sm" onClick={() => setCreateOpen(true)}>
             <Plus />
             新建知识库
           </button>
@@ -336,7 +428,7 @@ export default function Knowledge() {
           <Empty
             title="暂无知识库"
             action={
-              <button type="button" className="primary" onClick={() => setCreateOpen(true)}>
+              <button type="button" className="primary pill" onClick={() => setCreateOpen(true)}>
                 <Plus />
                 新建知识库
               </button>
@@ -365,7 +457,7 @@ export default function Knowledge() {
             <label>
               <span>向量模型</span>
               <select name="model">
-                <option value="">本地哈希</option>
+                <option value="">本地哈希混合检索</option>
                 <Options
                   items={data.models.filter((m) => m.type === 'embedding' || m.engine === 'mock')}
                 />

@@ -18,13 +18,23 @@ sh deploy/install.sh
 
 ## 本地开发
 
-需要稳定版 Rust 和 C/C++ 工具链、uv、Python 3.12、Node.js 24 和 npm。执行以下命令安装锁定依赖、编译界面和服务、启动两个进程。按 Ctrl+C 停止。
+需要稳定版 Rust 和 C/C++ 工具链、uv、Python 3.12、Node.js 24 和 npm。在仓库根目录直接运行 Makefile 一键启动（自动按需安装依赖、构建界面和服务并拉起控制面与 Worker，按 Ctrl+C 停止）：
 
 ```sh
-python scripts/dev.py
+make
 ```
 
-原生开发默认仅监听 127.0.0.1，控制面端口 8080、Worker 端口 8090，演示管理密钥为 `local-admin`。在 Windows 上如遇 GNU 工具链冲突，可在当前终端设置 `$env:RUSTUP_TOOLCHAIN = "stable-x86_64-pc-windows-msvc"`。生产环境配置两个不同的长随机密钥 `OMNI_ADMIN_KEY` 和 `OMNI_WORKER_TOKEN`，后者在两端相同。服务端非回环监听时要求两项至少各 24 字符。
+更多常用命令：
+
+```sh
+make run    # 一键启动生产控制台 (http://127.0.0.1:8080) 与 Worker (8090)
+make dev    # 前端热更新开发模式 (Vite HMR http://127.0.0.1:5173 + 控制面 + Worker)
+make check  # 全栈格式校验、Clippy、Ruff、Mypy、TypeScript 与单元测试
+make smoke  # 跨服务离线端到端冒烟测试
+make help   # 查看全部命令
+```
+
+也可直接运行 `python scripts/dev.py`。原生开发默认仅监听 127.0.0.1，控制面端口 8080、Worker 端口 8090，演示管理密钥为 `local-admin`（Windows 下会自动识别并优先使用 `stable-x86_64-pc-windows-msvc` 工具链以避免 GNU 冲突）。生产环境配置两个不同的长随机密钥 `OMNI_ADMIN_KEY` 和 `OMNI_WORKER_TOKEN`，后者在两端相同。服务端非回环监听时要求两项至少各 24 字符。
 
 ## 试跑
 

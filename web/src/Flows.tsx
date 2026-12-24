@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
 import {
   ReactFlow,
   Background,
@@ -14,21 +14,26 @@ import {
   type Edge,
   type Node,
   type NodeProps,
+  type ReactFlowInstance,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import {
   AlertTriangle,
   CheckCircle2,
   Copy,
+  Download,
   Eye,
   History,
   LayoutGrid,
   Play,
   Plus,
+  Redo2,
   Save,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Undo2,
+  Upload as UploadIcon,
 } from 'lucide-react'
 import {
   request,
@@ -46,8 +51,10 @@ import {
   Action,
   Badge,
   Delete,
+  Drawer,
   Empty,
   Form,
+  Json,
   Modal,
   Options,
   readImage,
@@ -65,10 +72,12 @@ type NodeDisplayData = {
   summary: string
   missing: boolean
   traceState?: 'ok' | 'false'
+  durationMs?: number
 }
 
 type FlowNode = Node<NodeDisplayData, 'omni'>
 type FlowEdge = Edge<{ when?: boolean }>
+type Snapshot = { nodes: FlowNode[]; edges: FlowEdge[] }
 
 const PALETTE_GROUPS: { title: string; types: StepType[] }[] = [
   { title: '入口与视觉', types: ['input', 'algorithm', 'roi_crop'] },
@@ -123,33 +132,29 @@ function computeAutoLayout(steps: Step[], edges: PipelineEdge[]): Map<string, { 
   const maxCol = Math.max(0, ...columns.keys())
   const maxPerCol = Math.max(1, ...Array.from(columns.values(), (list) => list.length))
 
-  // Wrap long linear chains into clean 4-column rows so fitView stays crisp and readable
   if (maxPerCol === 1 && maxCol >= 4) {
     const ordered = Array.from(columns.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([, list]) => list[0])
     const colsPerRow = 4
-    const COL_GAP = 270
-    const ROW_GAP = 165
+    const COL_GAP = 276
+    const ROW_GAP = 160
     ordered.forEach((s, idx) => {
       const row = Math.floor(idx / colsPerRow)
       const col = idx % colsPerRow
-      positions.set(s.id, {
-        x: 40 + col * COL_GAP,
-        y: 60 + row * ROW_GAP,
-      })
+      positions.set(s.id, { x: 44 + col * COL_GAP, y: 60 + row * ROW_GAP })
     })
     return positions
   }
 
-  const COL_GAP = 270
+  const COL_GAP = 276
   const ROW_GAP = 128
   for (const [col, list] of columns.entries()) {
     const totalH = (list.length - 1) * ROW_GAP
     list.forEach((s, idx) => {
       positions.set(s.id, {
-        x: 40 + col * COL_GAP,
-        y: 120 + idx * ROW_GAP - totalH / 2,
+        x: 44 + col * COL_GAP,
+        y: 130 + idx * ROW_GAP - totalH / 2,
       })
     })
   }
@@ -159,14 +164,14 @@ function computeAutoLayout(steps: Step[], edges: PipelineEdge[]): Map<string, { 
 function describeStep(step: Step, data: Data): { summary: string; missing: boolean } {
   switch (step.type) {
     case 'input':
-      return { summary: '接收问题文本或图像帧', missing: false }
+      return { summary: '接收文本问题或图像帧', missing: false }
     case 'algorithm': {
       if (!step.algorithm_id) return { summary: '未选择检测算法', missing: true }
       const item = data.algorithms.find((a) => a.id === step.algorithm_id)
       return { summary: item ? item.name : step.algorithm_id, missing: false }
     }
     case 'roi_crop':
-      return { summary: '裁剪主目标边界框', missing: false }
+      return { summary: '按主目标框裁剪区域', missing: false }
     case 'condition': {
       if (step.field === 'confirmed') {
         return { summary: `视觉复核 = ${step.value ? '确认异常' : '非异常'}`, missing: false }
@@ -209,7 +214,6 @@ function OmniNode({ data, selected }: NodeProps<FlowNode>) {
   return (
     <div className={cls}>
       {data.step.type !== 'input' && <Handle type="target" position={Position.Left} />}
-      <div className="omni-node-accent" style={{ background: meta.accent }} />
       <div className="omni-node-body">
         <span className="omni-node-icon" style={{ background: meta.tint, color: meta.accent }}>
           <Icon />
@@ -217,8 +221,11 @@ function OmniNode({ data, selected }: NodeProps<FlowNode>) {
         <div className="omni-node-copy">
           <div className="omni-node-title">
             <span>{meta.label}</span>
-            {data.missing && <AlertTriangle style={{ width: 13, height: 13, color: '#d97706' }} />}
-            {data.traceState === 'ok' && <CheckCircle2 style={{ width: 13, height: 13, color: '#059669' }} />}
+            {data.missing && <AlertTriangle style={{ width: 13, height: 13, color: 'var(--warn-dot)' }} />}
+            {data.traceState === 'ok' && <CheckCircle2 style={{ width: 13, height: 13, color: 'var(--ok-dot)' }} />}
+            {data.durationMs !== undefined && (
+              <span className="omni-node-ms">{data.durationMs}ms</span>
+            )}
           </div>
           <div className={`omni-node-sub ${data.missing ? 'missing' : ''}`}>{data.summary}</div>
         </div>
@@ -244,7 +251,7 @@ function buildNodes(p: Pipeline, data: Data): FlowNode[] {
   const layout = hasAllCoords ? null : computeAutoLayout(p.nodes, p.edges)
   return p.nodes.map((step, i) => {
     const pos = layout?.get(step.id) ?? {
-      x: step.x ?? 40 + i * 260,
+      x: step.x ?? 44 + i * 270,
       y: step.y ?? 140,
     }
     const info = describeStep(step, data)
@@ -280,21 +287,54 @@ export default function Flows() {
   const [name, setName] = useState(initial.name)
   const [dirty, setDirty] = useState(false)
   const [viewKey, setViewKey] = useState(0)
-  const [inspectorTab, setInspectorTab] = useState<'config' | 'runs'>('config')
+  const [inspectorTab, setInspectorTab] = useState<'config' | 'run' | 'runs'>('config')
   const [pendingSwitch, setPendingSwitch] = useState<Pipeline | null>(null)
-  const [runOpen, setRunOpen] = useState(false)
   const [runResult, setRunResult] = useState<PipelineRunResult>()
   const [runPreview, setRunPreview] = useState<string>()
   const [activeTrace, setActiveTrace] = useState<TraceEntry[] | undefined>()
   const [inspectRun, setInspectRun] = useState<RunRecord>()
+  const [past, setPast] = useState<Snapshot[]>([])
+  const [future, setFuture] = useState<Snapshot[]>([])
 
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>(buildNodes(initial, data))
   const [edges, setEdges, onEdgesChange] = useEdgesState<FlowEdge>(buildEdges(initial))
+
+  const rfRef = useRef<ReactFlowInstance<FlowNode, FlowEdge> | null>(null)
+  const importRef = useRef<HTMLInputElement>(null)
 
   const selectedNode = nodes.find((n) => n.selected)
   const selectedStep = selectedNode?.data.step
   const selectedEdge = edges.find((e) => e.selected)
   const currentPipeline = list.find((p) => p.id === id)
+
+  const pushHistory = useCallback(() => {
+    setPast((p) => [...p.slice(-24), { nodes, edges }])
+    setFuture([])
+  }, [nodes, edges])
+
+  const undo = useCallback(() => {
+    setPast((p) => {
+      if (!p.length) return p
+      const prev = p[p.length - 1]
+      setFuture((f) => [{ nodes, edges }, ...f.slice(0, 24)])
+      setNodes(prev.nodes)
+      setEdges(prev.edges)
+      setDirty(true)
+      return p.slice(0, -1)
+    })
+  }, [nodes, edges, setEdges, setNodes])
+
+  const redo = useCallback(() => {
+    setFuture((f) => {
+      if (!f.length) return f
+      const next = f[0]
+      setPast((p) => [...p.slice(-24), { nodes, edges }])
+      setNodes(next.nodes)
+      setEdges(next.edges)
+      setDirty(true)
+      return f.slice(1)
+    })
+  }, [nodes, edges, setEdges, setNodes])
 
   const pipelineRuns = useMemo(
     () =>
@@ -310,8 +350,11 @@ export default function Flows() {
       setName(p.name)
       setNodes(buildNodes(p, data))
       setEdges(buildEdges(p))
+      setPast([])
+      setFuture([])
       setDirty(false)
       setActiveTrace(undefined)
+      setRunResult(undefined)
       setViewKey((v) => v + 1)
     },
     [data, setEdges, setNodes],
@@ -327,6 +370,7 @@ export default function Flows() {
 
   function patchStep(fields: Partial<Step>) {
     if (!selectedNode) return
+    pushHistory()
     setDirty(true)
     setNodes((ns) =>
       ns.map((n) => {
@@ -340,7 +384,7 @@ export default function Flows() {
     )
   }
 
-  function addNode(type: StepType) {
+  function createStep(type: StepType): Step {
     const newId = 'n' + Date.now().toString(36)
     const step: Step = { id: newId, type }
     if (type === 'algorithm') step.algorithm_id = data.algorithms[0]?.id
@@ -349,16 +393,22 @@ export default function Flows() {
     if (type === 'webhook_push')
       Object.assign(step, { webhook_id: data.webhooks[0]?.id, event: 'pipeline.push' })
     if (type === 'llm_reason' || type === 'vlm_analyze') {
-      step.model = data.models.find((m) => !m.type || ['llm', 'vlm'].includes(m.type))?.id ?? data.models[0]?.id
+      step.model =
+        data.models.find((m) => !m.type || ['llm', 'vlm'].includes(m.type))?.id ?? data.models[0]?.id
     }
+    return step
+  }
 
+  function addNode(type: StepType, position?: { x: number; y: number }, autoLink = true) {
+    pushHistory()
+    const step = createStep(type)
     const anchor = selectedNode ?? nodes[nodes.length - 1]
-    const pos = anchor
-      ? { x: anchor.position.x + 265, y: anchor.position.y }
-      : { x: 80, y: 140 }
+    const pos =
+      position ??
+      (anchor ? { x: anchor.position.x + 272, y: anchor.position.y } : { x: 80, y: 140 })
 
     const created: FlowNode = {
-      id: newId,
+      id: step.id,
       type: 'omni',
       position: pos,
       selected: true,
@@ -366,13 +416,13 @@ export default function Flows() {
     }
 
     setNodes((ns) => [...ns.map((n) => ({ ...n, selected: false })), created])
-    if (anchor && type !== 'input') {
+    if (autoLink && anchor && type !== 'input') {
       setEdges((es) => [
         ...es.map((e) => ({ ...e, selected: false })),
         {
-          id: `edge_${anchor.id}_${newId}`,
+          id: `edge_${anchor.id}_${step.id}`,
           source: anchor.id,
-          target: newId,
+          target: step.id,
           data: { when: anchor.data.step.type === 'condition' ? true : undefined },
         },
       ])
@@ -383,7 +433,21 @@ export default function Flows() {
     setInspectorTab('config')
   }
 
+  function onDragStart(e: DragEvent, type: StepType) {
+    e.dataTransfer.setData('application/omni-step', type)
+    e.dataTransfer.effectAllowed = 'move'
+  }
+
+  function onDrop(e: DragEvent) {
+    e.preventDefault()
+    const type = e.dataTransfer.getData('application/omni-step') as StepType
+    if (!type || !(type in STEP_META)) return
+    const pos = rfRef.current?.screenToFlowPosition({ x: e.clientX, y: e.clientY })
+    addNode(type, pos, false)
+  }
+
   function handleAutoLayout() {
+    pushHistory()
     const steps = nodes.map((n) => n.data.step)
     const links: PipelineEdge[] = edges.map((e) => ({
       source: e.source,
@@ -403,6 +467,7 @@ export default function Flows() {
   }
 
   function removeSelection() {
+    pushHistory()
     if (selectedNode) {
       setNodes((ns) => ns.filter((n) => n.id !== selectedNode.id))
       setEdges((es) => es.filter((e) => e.source !== selectedNode.id && e.target !== selectedNode.id))
@@ -413,7 +478,7 @@ export default function Flows() {
     }
   }
 
-  async function saveCurrent(): Promise<string> {
+  const saveCurrent = useCallback(async (): Promise<string> => {
     if (!name.trim()) throw Error('请输入流程名称')
     const saved = await save('pipelines', {
       id: id || undefined,
@@ -433,68 +498,138 @@ export default function Flows() {
     setDirty(false)
     refresh()
     return saved.id
+  }, [edges, id, name, nodes, refresh])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const editing =
+        target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        saveCurrent()
+          .then(() => notice('流程已保存', 'success'))
+          .catch((err) => notice(err instanceof Error ? err.message : String(err), 'error'))
+      } else if (!editing && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault()
+        if (e.shiftKey) redo()
+        else undo()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [notice, redo, saveCurrent, undo])
+
+  function exportJson() {
+    const payload = {
+      name: name.trim() || 'flow',
+      nodes: nodes.map((n) => ({
+        ...n.data.step,
+        x: Math.round(n.position.x),
+        y: Math.round(n.position.y),
+      })),
+      edges: edges.map((e) => ({
+        source: e.source,
+        target: e.target,
+        when: e.data?.when,
+      })),
+    }
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${id || 'pipeline'}.json`
+    a.click()
+    URL.revokeObjectURL(url)
+    notice('已导出流程 JSON', 'success')
   }
 
-  const traceMap = useMemo(() => {
-    const map = new Map<string, 'ok' | 'false'>()
-    for (const t of activeTrace ?? []) {
-      map.set(t.id, t.condition === false ? 'false' : 'ok')
+  async function importJson(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    try {
+      const parsed = JSON.parse(await file.text()) as Pipeline
+      if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
+        throw Error('缺少 nodes 或 edges 数组')
+      }
+      pushHistory()
+      setId('')
+      setName(parsed.name || file.name.replace(/\.json$/i, ''))
+      setNodes(buildNodes(parsed, data))
+      setEdges(buildEdges(parsed))
+      setDirty(true)
+      setViewKey((v) => v + 1)
+      notice('已导入流程，点击保存即可持久化', 'success')
+    } catch (err) {
+      notice(`导入失败：${err instanceof Error ? err.message : String(err)}`, 'error')
     }
+  }
+
+  const traceEntryMap = useMemo(() => {
+    const map = new Map<string, TraceEntry>()
+    for (const t of activeTrace ?? []) map.set(t.id, t)
     return map
   }, [activeTrace])
 
-  const renderedNodes = useMemo(
+  const renderedNodes = useMemo<FlowNode[]>(
     () =>
-      nodes.map((n) => ({
-        ...n,
-        data: {
-          ...n.data,
-          ...describeStep(n.data.step, data),
-          traceState: traceMap.get(n.id),
-        },
-      })),
-    [nodes, data, traceMap],
+      nodes.map((n) => {
+        const t = traceEntryMap.get(n.id)
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            ...describeStep(n.data.step, data),
+            traceState: t ? (t.condition === false ? 'false' : 'ok') : undefined,
+            durationMs: t?.duration_ms,
+          },
+        }
+      }),
+    [nodes, data, traceEntryMap],
   )
 
   const isConditionEdge = (e: FlowEdge) =>
     nodes.find((n) => n.id === e.source)?.data.step.type === 'condition'
 
-  const renderedEdges = useMemo(
+  const renderedEdges = useMemo<FlowEdge[]>(
     () =>
       edges.map((e) => {
         const cond = isConditionEdge(e)
         const whenFalse = e.data?.when === false
-        const color = cond ? (whenFalse ? '#d97706' : '#059669') : '#64748b'
+        const color = cond ? (whenFalse ? '#ff9500' : '#34c759') : '#8e8e93'
         return {
           ...e,
           type: 'smoothstep',
-          animated: Boolean(activeTrace && traceMap.has(e.source) && traceMap.has(e.target)),
+          animated: Boolean(activeTrace && traceEntryMap.has(e.source) && traceEntryMap.has(e.target)),
           label: cond ? (whenFalse ? '否 · 拦截' : '是 · 通过') : undefined,
           labelStyle: cond ? { fill: color, fontWeight: 600, fontSize: 11 } : undefined,
-          labelBgStyle: cond ? { fill: '#ffffff', fillOpacity: 0.92 } : undefined,
-          style: { stroke: color, strokeWidth: e.selected ? 2.4 : 1.8 },
+          labelBgStyle: cond ? { fill: 'var(--surface)', fillOpacity: 0.92 } : undefined,
+          style: { stroke: color, strokeWidth: e.selected ? 2.4 : 1.7 },
           markerEnd: { type: MarkerType.ArrowClosed, color },
         }
       }),
-    [edges, nodes, activeTrace, traceMap],
+    [edges, nodes, activeTrace, traceEntryMap],
   )
 
-  // Validation diagnostics
   const issues = useMemo(() => {
     const msgs: string[] = []
-    if (!nodes.some((n) => n.data.step.type === 'input')) {
-      msgs.push('缺少「流程入口」节点，建议添加一个入口节点')
-    }
+    const inputs = nodes.filter((n) => n.data.step.type === 'input')
+    if (inputs.length === 0) msgs.push('缺少「流程入口」节点')
+    if (inputs.length > 1) msgs.push('流程只能包含一个入口节点')
     const missing = renderedNodes.filter((n) => n.data.missing)
-    if (missing.length) {
-      msgs.push(`有 ${missing.length} 个节点尚未绑定算法/模型/知识库/回调`)
-    }
+    if (missing.length) msgs.push(`有 ${missing.length} 个节点尚未绑定算法/模型/知识库/回调`)
+    const connected = new Set(edges.flatMap((e) => [e.source, e.target]))
+    const orphans = nodes.filter((n) => n.data.step.type !== 'input' && !connected.has(n.id))
+    if (orphans.length) msgs.push(`有 ${orphans.length} 个节点未连线接入主流程`)
     return msgs
-  }, [nodes, renderedNodes])
+  }, [nodes, renderedNodes, edges])
 
   const needsImage = nodes.some((n) =>
     ['algorithm', 'roi_crop', 'vlm_analyze'].includes(n.data.step.type),
   )
+
+  const selectedTrace = selectedNode ? traceEntryMap.get(selectedNode.id) : undefined
 
   return (
     <div className="stack">
@@ -508,7 +643,7 @@ export default function Flows() {
                 const target = list.find((p) => p.id === e.target.value) ?? blankPipeline()
                 requestLoad(target)
               }}
-              style={{ minWidth: 190 }}
+              style={{ minWidth: 184 }}
             >
               <option value="">＋ 新建空白流程</option>
               <Options items={list} />
@@ -517,13 +652,13 @@ export default function Flows() {
               aria-label="流程名称"
               value={name}
               placeholder="输入流程名称"
-              style={{ width: 210 }}
+              style={{ width: 200 }}
               onChange={(e) => {
                 setName(e.target.value)
                 setDirty(true)
               }}
             />
-            {dirty && <Badge tone="warning">未保存修改</Badge>}
+            {dirty && <Badge tone="warning">未保存</Badge>}
             {activeTrace && (
               <button
                 type="button"
@@ -536,14 +671,61 @@ export default function Flows() {
           </div>
 
           <div className="row">
-            <button type="button" className="btn-sm" onClick={handleAutoLayout} title="按拓扑顺序自动整理画布">
+            <button
+              type="button"
+              className="icon-btn btn-sm"
+              disabled={!past.length}
+              title="撤销 (⌘Z)"
+              aria-label="撤销"
+              onClick={undo}
+            >
+              <Undo2 />
+            </button>
+            <button
+              type="button"
+              className="icon-btn btn-sm"
+              disabled={!future.length}
+              title="重做 (⌘⇧Z)"
+              aria-label="重做"
+              onClick={redo}
+            >
+              <Redo2 />
+            </button>
+            <button type="button" className="btn-sm" onClick={handleAutoLayout} title="按拓扑顺序整理">
               <LayoutGrid />
-              自动排版
+              整理排版
+            </button>
+            <input
+              ref={importRef}
+              type="file"
+              accept=".json"
+              style={{ display: 'none' }}
+              onChange={importJson}
+            />
+            <button
+              type="button"
+              className="icon-btn btn-sm"
+              title="导入流程 JSON"
+              aria-label="导入 JSON"
+              onClick={() => importRef.current?.click()}
+            >
+              <UploadIcon />
+            </button>
+            <button
+              type="button"
+              className="icon-btn btn-sm"
+              title="导出流程 JSON"
+              aria-label="导出 JSON"
+              onClick={exportJson}
+            >
+              <Download />
             </button>
             {currentPipeline && (
               <button
                 type="button"
-                className="btn-sm"
+                className="icon-btn btn-sm"
+                title="复制流程"
+                aria-label="复制流程"
                 onClick={() => {
                   setId('')
                   setName(name + ' 副本')
@@ -552,7 +734,6 @@ export default function Flows() {
                 }}
               >
                 <Copy />
-                复制
               </button>
             )}
             {currentPipeline && (
@@ -570,29 +751,25 @@ export default function Flows() {
               }}
             >
               <Save />
-              {dirty ? '保存修改' : '保存'}
+              保存
             </Action>
-            <Action
-              size="sm"
-              variant="primary"
-              run={async () => {
-                if (!id || dirty) {
-                  await saveCurrent()
-                  notice('已自动保存，准备运行流程', 'info')
-                }
-                setRunResult(undefined)
-                setRunOpen(true)
-              }}
+            <button
+              type="button"
+              className="btn-sm primary pill"
+              onClick={() => setInspectorTab('run')}
             >
-              <Play />
-              {!id || dirty ? '保存并试跑' : '试跑流程'}
-            </Action>
+              <Play style={{ width: 12, height: 12 }} />
+              试跑
+            </button>
           </div>
         </div>
 
         <div className="studio-grid">
           <div className="studio-palette">
-            <h3>节点组件</h3>
+            <div>
+              <h3>节点组件</h3>
+              <small>点击追加或拖入画布</small>
+            </div>
             {PALETTE_GROUPS.map((g) => (
               <div key={g.title}>
                 <div className="palette-group-label">{g.title}</div>
@@ -603,6 +780,8 @@ export default function Flows() {
                     <button
                       type="button"
                       key={t}
+                      draggable
+                      onDragStart={(e) => onDragStart(e, t)}
                       className="palette-item"
                       onClick={() => addNode(t)}
                     >
@@ -610,7 +789,7 @@ export default function Flows() {
                         <Icon />
                       </span>
                       <strong>{meta.label}</strong>
-                      <Plus style={{ marginLeft: 'auto', color: '#94a3b8' }} />
+                      <Plus style={{ marginLeft: 'auto', color: 'var(--tertiary)' }} />
                     </button>
                   )
                 })}
@@ -618,12 +797,22 @@ export default function Flows() {
             ))}
           </div>
 
-          <div className="studio-canvas">
+          <div
+            className="studio-canvas"
+            onDragOver={(e) => {
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'move'
+            }}
+            onDrop={onDrop}
+          >
             <ReactFlow
               key={viewKey}
               nodes={renderedNodes}
               edges={renderedEdges}
               nodeTypes={nodeTypes}
+              onInit={(inst) => {
+                rfRef.current = inst
+              }}
               onNodesChange={(cs) => {
                 onNodesChange(cs)
                 if (cs.some((c) => c.type === 'remove' || c.type === 'position')) setDirty(true)
@@ -633,6 +822,7 @@ export default function Flows() {
                 if (cs.some((c) => c.type === 'remove')) setDirty(true)
               }}
               onConnect={(c) => {
+                pushHistory()
                 const sourceNode = nodes.find((n) => n.id === c.source)
                 const isCond = sourceNode?.data.step.type === 'condition'
                 setEdges((es) =>
@@ -650,21 +840,21 @@ export default function Flows() {
               fitViewOptions={{ padding: 0.18, maxZoom: 1.05 }}
               deleteKeyCode={['Backspace', 'Delete']}
             >
-              <Background variant={BackgroundVariant.Dots} gap={18} size={1.2} color="#cbd5e1" />
+              <Background variant={BackgroundVariant.Dots} gap={20} size={1.1} color="var(--sep-strong)" />
               <Controls showInteractive={false} />
               <MiniMap
                 pannable
                 zoomable
                 nodeColor={(n) => {
                   const s = (n.data as NodeDisplayData | undefined)?.step
-                  return s ? STEP_META[s.type].accent : '#94a3b8'
+                  return s ? STEP_META[s.type].accent : '#8e8e93'
                 }}
               />
             </ReactFlow>
           </div>
 
           <aside className="studio-inspector">
-            <div className="tabs" role="tablist">
+            <div className="tabs tabs-3" role="tablist">
               <button
                 type="button"
                 role="tab"
@@ -673,7 +863,17 @@ export default function Flows() {
                 onClick={() => setInspectorTab('config')}
               >
                 <SlidersHorizontal />
-                属性配置
+                属性
+              </button>
+              <button
+                type="button"
+                role="tab"
+                className="tab-btn"
+                aria-selected={inspectorTab === 'run'}
+                onClick={() => setInspectorTab('run')}
+              >
+                <Play />
+                试跑
               </button>
               <button
                 type="button"
@@ -683,22 +883,58 @@ export default function Flows() {
                 onClick={() => setInspectorTab('runs')}
               >
                 <History />
-                运行记录 ({pipelineRuns.length})
+                记录 ({pipelineRuns.length})
               </button>
             </div>
 
-            {inspectorTab === 'runs' ? (
+            {inspectorTab === 'run' ? (
+              <div className="stack-sm">
+                <Form
+                  label={!id || dirty ? '保存并运行' : '运行流程'}
+                  submit={async (f) => {
+                    setRunResult(undefined)
+                    const activeId = !id || dirty ? await saveCurrent() : id
+                    const out = await request<PipelineRunResult>('pipelines/' + activeId + '/run', {
+                      query: str(f, 'query'),
+                      image: await readImage(f),
+                    })
+                    setRunResult(out)
+                    if (out.trace) setActiveTrace(out.trace)
+                    refresh()
+                    notice('流程执行完成，画布已高亮路径', 'success')
+                  }}
+                >
+                  <label>
+                    <span>输入文本</span>
+                    <textarea
+                      name="query"
+                      rows={3}
+                      defaultValue={
+                        id === 'quality'
+                          ? '产线检测到表面缺陷，应如何分级处理？'
+                          : id === 'qa'
+                            ? '发现烟火或人员入侵后如何按规范处置？'
+                            : '监控区域疑似人员入侵，请复核并给出处置建议。'
+                      }
+                    />
+                  </label>
+                  {needsImage && <Upload label="输入图片" onPreview={setRunPreview} />}
+                </Form>
+                {runResult && <RunResultView result={runResult} previewUrl={runPreview} />}
+              </div>
+            ) : inspectorTab === 'runs' ? (
               <div className="stack-sm">
                 {pipelineRuns.length ? (
                   pipelineRuns.map((r) => (
                     <div
                       key={r.id}
                       style={{
-                        border: '1px solid var(--line)',
-                        borderRadius: 8,
-                        padding: 10,
+                        border: '1px solid var(--sep)',
+                        borderRadius: 12,
+                        padding: 12,
                         display: 'grid',
                         gap: 6,
+                        background: 'var(--surface-2)',
                       }}
                     >
                       <div className="row-between">
@@ -772,13 +1008,29 @@ export default function Flows() {
                   <button
                     type="button"
                     className="icon-btn danger-ghost btn-sm"
-                    title="删除该节点"
-                    aria-label="删除该节点"
+                    title="删除节点"
+                    aria-label="删除节点"
                     onClick={removeSelection}
                   >
                     <Trash2 />
                   </button>
                 </div>
+
+                {selectedTrace && (
+                  <div className="result-block">
+                    <div className="result-block-head">
+                      <strong>本次轨迹产出</strong>
+                      {selectedTrace.duration_ms !== undefined && (
+                        <Badge tone="success">{selectedTrace.duration_ms} ms</Badge>
+                      )}
+                    </div>
+                    {selectedTrace.output ? (
+                      <Json value={selectedTrace.output} />
+                    ) : (
+                      <small>该节点无增量字段输出</small>
+                    )}
+                  </div>
+                )}
 
                 {selectedStep.type === 'algorithm' && (
                   <label>
@@ -808,7 +1060,7 @@ export default function Flows() {
                         }
                       >
                         <option value="score">算法最高置信度 (score)</option>
-                        <option value="confirmed">视觉复核确认状态 (confirmed)</option>
+                        <option value="confirmed">视觉复核状态 (confirmed)</option>
                       </select>
                     </label>
                     {selectedStep.field === 'confirmed' ? (
@@ -825,7 +1077,7 @@ export default function Flows() {
                     ) : (
                       <div className="pair">
                         <label>
-                          <span>比较规则</span>
+                          <span>规则</span>
                           <select
                             value={selectedStep.op ?? 'gte'}
                             onChange={(e) => patchStep({ op: e.target.value })}
@@ -835,7 +1087,7 @@ export default function Flows() {
                           </select>
                         </label>
                         <label>
-                          <span>置信度阈值</span>
+                          <span>阈值</span>
                           <input
                             type="number"
                             min="0"
@@ -928,8 +1180,8 @@ export default function Flows() {
                   </>
                 )}
 
-                {selectedStep.type === 'input' && <small>无额外参数</small>}
-                {selectedStep.type === 'roi_crop' && <small>按检测结果自动裁剪</small>}
+                {selectedStep.type === 'input' && <small>作为流程唯一起点，接收输入文本与图像</small>}
+                {selectedStep.type === 'roi_crop' && <small>按上游首个检测框坐标自动裁切 ROI 图像</small>}
               </div>
             ) : selectedEdge ? (
               <div className="form-stack">
@@ -938,8 +1190,8 @@ export default function Flows() {
                   <button
                     type="button"
                     className="icon-btn danger-ghost btn-sm"
-                    title="删除该连线"
-                    aria-label="删除该连线"
+                    title="删除连线"
+                    aria-label="删除连线"
                     onClick={removeSelection}
                   >
                     <Trash2 />
@@ -951,6 +1203,7 @@ export default function Flows() {
                     <select
                       value={String(selectedEdge.data?.when ?? true)}
                       onChange={(e) => {
+                        pushHistory()
                         const val = e.target.value === 'true'
                         setEdges((es) =>
                           es.map((x) => (x.id === selectedEdge.id ? { ...x, data: { when: val } } : x)),
@@ -963,7 +1216,7 @@ export default function Flows() {
                     </select>
                   </label>
                 ) : (
-                  <small>顺序连线</small>
+                  <small>顺序连接上游与下游节点</small>
                 )}
               </div>
             ) : (
@@ -971,10 +1224,10 @@ export default function Flows() {
                 <div>
                   <h3>流程概况</h3>
                   <small>
-                    {nodes.length} 节点 · {edges.length} 连线
+                    {nodes.length} 节点 · {edges.length} 连线 · 点击节点可配置参数或查看单步耗时
                   </small>
                 </div>
-                {issues.length > 0 && (
+                {issues.length > 0 ? (
                   <div className="warn-banner" style={{ padding: 12 }}>
                     <div className="stack-sm" style={{ gap: 4 }}>
                       {issues.map((msg) => (
@@ -982,6 +1235,10 @@ export default function Flows() {
                       ))}
                     </div>
                   </div>
+                ) : (
+                  <Badge tone="success">
+                    <CheckCircle2 /> 拓扑校验通过
+                  </Badge>
                 )}
               </div>
             )}
@@ -989,51 +1246,14 @@ export default function Flows() {
         </div>
       </section>
 
-      {runOpen && (
-        <Modal title={`试跑 · ${name}`} size="lg" close={() => setRunOpen(false)}>
-          <Form
-            label="开始执行"
-            cancel={() => setRunOpen(false)}
-            submit={async (f) => {
-              setRunResult(undefined)
-              const out = await request<PipelineRunResult>('pipelines/' + id + '/run', {
-                query: str(f, 'query'),
-                image: await readImage(f),
-              })
-              setRunResult(out)
-              if (out.trace) setActiveTrace(out.trace)
-              refresh()
-              notice('运行完成', 'success')
-            }}
-          >
-            <label>
-              <span>输入内容</span>
-              <textarea
-                name="query"
-                defaultValue={
-                  id === 'quality'
-                    ? '产线检测到表面缺陷，应如何分级处理？'
-                    : id === 'qa'
-                      ? '发现烟火或人员入侵后如何按规范处置？'
-                      : '监控区域疑似人员入侵，请复核并给出处置建议。'
-                }
-              />
-            </label>
-            {needsImage && <Upload label="输入图片" onPreview={setRunPreview} />}
-          </Form>
-          {runResult && <RunResultView result={runResult} previewUrl={runPreview} />}
-        </Modal>
-      )}
-
       {inspectRun && (
-        <Modal
+        <Drawer
           title="历史执行详情"
-          subtitle={`运行 ID: ${inspectRun.id} · ${time(inspectRun.created)}`}
-          size="lg"
+          subtitle={`${inspectRun.id.slice(0, 12)} · ${time(inspectRun.created)}`}
           close={() => setInspectRun(undefined)}
         >
           <RunResultView result={inspectRun.result} error={inspectRun.error} />
-        </Modal>
+        </Drawer>
       )}
 
       {pendingSwitch && (
