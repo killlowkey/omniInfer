@@ -17,7 +17,17 @@ class Plugin(AlgorithmPlugin):
     """工业园区与仓储烟火检测：基于高饱和明焰色域与灰白烟雾轮廓双特征提取。"""
 
     name = "fire_smoke"
-    description = "烟火融合检测（明焰色度亮度 + 灰白低饱和烟雾轮廓双校验）"
+    title = "烟火融合检测"
+    category = "消防安全"
+    description = "结合高饱和明焰色域与灰白低饱和烟雾轮廓双特征校验，实时识别初期明火与烟雾并触发火警。"
+    scene = "工业园区、仓储库房、配电间及施工现场火灾隐患监测（纯 CV 算法，无需额外检测权重）"
+    outputs: ClassVar[list[str]] = [
+        "fire（明火区域）",
+        "smoke（烟雾区域）",
+        "alarm（火警标志）",
+    ]
+    recommended_sample = "/samples/factory_worker_zone.jpg"
+    requires_base_model = False
     version = "2.1.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "min_area_ratio": {

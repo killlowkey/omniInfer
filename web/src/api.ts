@@ -480,11 +480,24 @@ export type EnginesResponse = {
   live_workers: number
 }
 
+export type PluginParamSpec = {
+  type?: string
+  default?: unknown
+  label?: string
+  description?: string
+}
+
 export type PluginInfo = {
   name: string
+  title?: string
+  category?: string
   description: string
+  scene?: string
+  outputs?: string[]
+  recommended_sample?: string
+  requires_base_model?: boolean
   version: string
-  params_schema?: Record<string, unknown>
+  params_schema?: Record<string, PluginParamSpec>
   editable: boolean
   code: string
 }

@@ -22,7 +22,17 @@ class Plugin(AlgorithmPlugin):
     """智慧交通与卡口车流统计：自动识别人车并评估道路密度与拥堵等级。"""
 
     name = "traffic_count"
-    description = "道路车流与人流统计及拥堵研判"
+    title = "道路车流统计与拥堵研判"
+    category = "智慧交通"
+    description = "自动识别画面或 ROI 内的行人、机动车与非机动车分类数量，并按拥堵阈值输出畅通 / 缓行 / 拥堵等级。"
+    scene = "城市主干道、园区出入口、卡口监控的车流密度监测与拥堵预警"
+    outputs: ClassVar[list[str]] = [
+        "counts（人车分类统计）",
+        "total（目标总数）",
+        "congestion（畅通/缓行/拥堵）",
+    ]
+    recommended_sample = "/samples/street_bus.jpg"
+    requires_base_model = True
     version = "2.1.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "congestion_threshold": {

@@ -32,6 +32,7 @@ import {
 import {
   deleteWeight,
   getEngines,
+  listPlugins,
   listWeights,
   request,
   save,
@@ -41,6 +42,7 @@ import {
   type Detection,
   type EngineDescriptor,
   type Model,
+  type PluginInfo,
   type WeightFile,
 } from './api'
 import {
@@ -64,7 +66,7 @@ import {
   Upload,
   useConsole,
 } from './ui'
-import { defaultModelForEngine, EngineMatrix, PluginStudio } from './EnginesAndPlugins'
+import { defaultModelForEngine, EngineMatrix, PluginStudio, resolvePluginMeta } from './EnginesAndPlugins'
 import { Pagination, usePagination } from './Pagination'
 
 type Kind = 'models' | 'algorithms'
@@ -151,7 +153,10 @@ function describeItem(kind: Kind, item: Item): string {
     return '通用大语言推理模型，兼容 OpenAI / Anthropic 接口并支持流程编排调用。'
   }
   const parts: string[] = []
-  if (a.plugin) parts.push(`自定义插件 ${a.plugin}`)
+  if (a.plugin) {
+    const pm = resolvePluginMeta(a.plugin)
+    parts.push(`${pm.title}（${a.plugin}）`)
+  }
   if (a.path) parts.push(`权重 ${a.path}`)
   if (a.url) parts.push(a.url)
   if (a.labels?.length) parts.push(`标签 ${a.labels.slice(0, 4).join('、')}`)
@@ -330,6 +335,8 @@ function Editor({
   const [disabledEngines, setDisabledEngines] = useState<Set<string>>(() => new Set(['dashscope']))
   const [weightPath, setWeightPath] = useState<string>(initial?.path ?? '')
   const [weights, setWeights] = useState<WeightFile[]>([])
+  const [pluginList, setPluginList] = useState<PluginInfo[]>([])
+  const [selectedPlugin, setSelectedPlugin] = useState<string>(a?.plugin ?? '')
   const [uploading, setUploading] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const isWeights = cvEngines.includes(engine)
@@ -337,7 +344,23 @@ function Editor({
     ? [...llmEngines, ...cvEngines, 'mock']
     : [...cvEngines, 'triton', 'plugin', 'http', 'mock']
 
-  const availablePlugins = [...new Set(data.nodes.flatMap((n) => n.plugins))]
+  const availablePlugins = [...new Set([...pluginList.map((p) => p.name), ...data.nodes.flatMap((n) => n.plugins)])]
+  const activePluginInfo = pluginList.find((p) => p.name === selectedPlugin)
+  const activePluginMeta = selectedPlugin ? resolvePluginMeta(selectedPlugin, activePluginInfo) : undefined
+
+  useEffect(() => {
+    if (isModel || engine !== 'plugin') return
+    const ctrl = new AbortController()
+    void listPlugins(ctrl.signal)
+      .then((list) => {
+        setPluginList(list)
+        if (!selectedPlugin && list[0]) {
+          setSelectedPlugin(list[0].name)
+        }
+      })
+      .catch(() => {})
+    return () => ctrl.abort()
+  }, [engine, isModel, selectedPlugin])
 
   useEffect(() => {
     if (!isModel) return
@@ -623,21 +646,43 @@ function Editor({
         )}
 
         {engine === 'plugin' && (
-          <label>
-            <span>插件名</span>
-            <input
-              list="plugins"
-              name="plugin"
-              defaultValue={a?.plugin}
-              placeholder={availablePlugins[0] ?? 'intrusion'}
-              required
-            />
-            <datalist id="plugins">
-              {availablePlugins.map((p) => (
-                <option key={p} value={p} />
-              ))}
-            </datalist>
-          </label>
+          <div className="stack-sm">
+            <label>
+              <span>算法插件</span>
+              {availablePlugins.length > 0 ? (
+                <select
+                  name="plugin"
+                  value={selectedPlugin || availablePlugins[0]}
+                  onChange={(e) => setSelectedPlugin(e.target.value)}
+                  required
+                >
+                  {availablePlugins.map((pName) => {
+                    const info = pluginList.find((x) => x.name === pName)
+                    const meta = resolvePluginMeta(pName, info)
+                    return (
+                      <option key={pName} value={pName}>
+                        {meta.title} ({pName}) · {meta.category}
+                      </option>
+                    )
+                  })}
+                </select>
+              ) : (
+                <input
+                  name="plugin"
+                  value={selectedPlugin}
+                  onChange={(e) => setSelectedPlugin(e.target.value)}
+                  placeholder="intrusion"
+                  required
+                />
+              )}
+            </label>
+            {activePluginMeta && (
+              <div className="plugin-picker-hint">
+                <strong>{activePluginMeta.title}</strong>
+                <span>{activePluginMeta.description}</span>
+              </div>
+            )}
+          </div>
         )}
 
         {(engine === 'http' || engine === 'triton') && (
@@ -1089,7 +1134,11 @@ export default function Catalog({ kind }: { kind: Kind }) {
       </div>
 
       {section === 'extra' ? (
-        isModel ? <EngineMatrix onQuickAdd={handleEngineQuickAdd} /> : <PluginStudio />
+        isModel ? (
+          <EngineMatrix onQuickAdd={handleEngineQuickAdd} />
+        ) : (
+          <PluginStudio onMounted={() => setSection('list')} />
+        )
       ) : (
         <>
           <div className={`mkt-layout ${filterOpen ? 'with-filter' : ''}`}>

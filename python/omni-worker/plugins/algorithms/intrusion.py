@@ -20,7 +20,19 @@ class Plugin(AlgorithmPlugin):
     """区域入侵检测：支持矩形/多边形 ROI 与目标类别过滤，可直接独立运行或串联上游检测。"""
 
     name = "intrusion"
-    description = "区域入侵与越界检测（支持自定义多边形 ROI 与类别过滤）"
+    title = "区域入侵与越界检测"
+    category = "周界安防"
+    description = "结合目标检测与自定义矩形/多边形 ROI 区域过滤，实时判断指定目标（默认人员）是否闯入禁区。"
+    scene = (
+        "园区周界、变电站、仓库禁区及危险作业区闯入告警（可独立运行或串联上游检测器）"
+    )
+    outputs: ClassVar[list[str]] = [
+        "person 等目标框",
+        "intrusion（是否入侵）",
+        "count（入侵目标数）",
+    ]
+    recommended_sample = "/samples/cctv_plaza.jpg"
+    requires_base_model = True
     version = "2.1.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "roi": {

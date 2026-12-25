@@ -898,7 +898,13 @@ class InferenceEngine(ABC):
 
 class AlgorithmPlugin(InferenceEngine):
     name: str
+    title: str = ""
+    category: str = ""
     description: str = ""
+    scene: str = ""
+    outputs: ClassVar[list[str]] = []
+    recommended_sample: str = ""
+    requires_base_model: bool = False
     version: str = "1.0.0"
     params_schema: ClassVar[dict[str, Any]] = {}
 
@@ -1757,9 +1763,19 @@ class Registry:
                 items.append(
                     {
                         "name": name,
+                        "title": getattr(cls, "title", "") or "",
+                        "category": getattr(cls, "category", "") or "",
                         "description": (
                             getattr(cls, "description", "")
                             or (cls.__doc__ or "").strip()
+                        ),
+                        "scene": getattr(cls, "scene", "") or "",
+                        "outputs": list(getattr(cls, "outputs", []) or []),
+                        "recommended_sample": (
+                            getattr(cls, "recommended_sample", "") or ""
+                        ),
+                        "requires_base_model": bool(
+                            getattr(cls, "requires_base_model", False)
                         ),
                         "version": getattr(cls, "version", "1.0.0"),
                         "params_schema": getattr(cls, "params_schema", {}),

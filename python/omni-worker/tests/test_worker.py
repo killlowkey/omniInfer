@@ -607,6 +607,16 @@ def test_bugfix_regressions(client, tmp_path, monkeypatch):
     assert ppe_res["score"] == 0.0
     assert "annotated_image" not in ppe_res
 
+    listed = client.get("/plugins").json()["plugins"]
+    by_name = {item["name"]: item for item in listed}
+    assert by_name["ppe_safety"]["title"] == "安全帽与反光衣合规检测"
+    assert by_name["ppe_safety"]["category"] == "安全生产"
+    assert by_name["ppe_safety"]["scene"]
+    assert by_name["ppe_safety"]["outputs"]
+    assert by_name["ppe_safety"]["recommended_sample"]
+    assert by_name["defect_inspect"]["requires_base_model"] is False
+    assert by_name["ppe_safety"]["requires_base_model"] is True
+
     # 5. Alibaba IMDS (100.100.100.200) and AWS IPv6 IMDS blocked unconditionally
     for imds in ("http://100.100.100.200/latest", "http://[fd00:ec2::254]/latest"):
         r = client.post(

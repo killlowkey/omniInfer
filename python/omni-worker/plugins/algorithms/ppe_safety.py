@@ -22,7 +22,18 @@ class Plugin(AlgorithmPlugin):
     """工业安全生产劳保检测：识别人员并分析头部安全帽与反光背心佩戴合规性。"""
 
     name = "ppe_safety"
-    description = "安全帽与反光衣合规检测（人物定位 + 头部安全帽与躯干反光背心分析）"
+    title = "安全帽与反光衣合规检测"
+    category = "安全生产"
+    description = "先定位画面中的作业人员，再分别分析头部工业安全帽与躯干高可见度反光背心的佩戴合规性。"
+    scene = "建筑工地、工厂车间、电力运维与高危作业区劳保着装合规巡检"
+    outputs: ClassVar[list[str]] = [
+        "helmet_ok / no_helmet",
+        "vest_ok / no_vest",
+        "violations（违规数）",
+        "compliant（合规标志）",
+    ]
+    recommended_sample = "/samples/factory_worker_zone.jpg"
+    requires_base_model = True
     version = "2.1.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "helmet_ratio_min": {

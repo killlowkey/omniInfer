@@ -17,7 +17,17 @@ class Plugin(AlgorithmPlugin):
     """工业表面缺陷检测：基于自适应边缘异常与局部对比度轮廓提取表面划痕与异物。"""
 
     name = "defect_inspect"
-    description = "工业产线表面划痕/异物异常检测与质量分级"
+    title = "产线表面缺陷检测"
+    category = "工业质检"
+    description = "基于自适应高斯滤波与局部对比度轮廓提取，识别产线产品表面划痕与异物，并自动输出 A/B/C 质量分级。"
+    scene = "工业产线质检、瓶装/金属/包装件外观异常巡检（纯 CV 算法，无需额外检测权重）"
+    outputs: ClassVar[list[str]] = [
+        "scratch（划痕）",
+        "surface_anomaly（表面异物）",
+        "grade（A/B/C 质量等级）",
+    ]
+    recommended_sample = "/samples/factory_conveyor.jpg"
+    requires_base_model = False
     version = "2.0.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "sensitivity": {"type": "number", "default": 42, "label": "局部对比度阈值"},
