@@ -16,6 +16,7 @@ dist/
 /data/
 /models/
 /logs/
+/omni-artifacts/evidence/
 *.log
 *.onnx
 *.pt
