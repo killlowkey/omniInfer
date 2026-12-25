@@ -1,4 +1,14 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import {
+  Component,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   AlertCircle,
@@ -7,6 +17,7 @@ import {
   Cable,
   Cctv,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Cpu,
@@ -14,9 +25,9 @@ import {
   Eye,
   EyeOff,
   FileCode2,
+  KeyRound,
   LayoutDashboard,
   LoaderCircle,
-  Lock,
   LogOut,
   Menu,
   Monitor,
@@ -36,9 +47,11 @@ import {
   ApiError,
   changeAdminPassword,
   eventStream,
+  getAlertStats,
   getAuthMe,
   getBootstrap,
   isLocalHost,
+  listAppRequests,
   load,
   loadSlice,
   loginAdmin,
@@ -48,15 +61,22 @@ import {
   type Log,
 } from './api'
 import {
+  ConfirmModalView,
   Console,
+  DropdownMenu,
   Form,
+  hasOpenOverlay,
   isWorkerOnline,
   Modal,
   Spotlight,
   str,
+  type ConfirmOptions,
   type SpotlightAction,
   type ThemePref,
   type Toast,
+  type ToastAction,
+  type ToastItem,
+  type UnsavedGuard,
 } from './ui'
 import Overview from './Overview'
 import Playground from './Playground'
@@ -263,6 +283,59 @@ function AuthPortal({
   )
 }
 
+function ToastCard({
+  item,
+  onDismiss,
+}: {
+  item: ToastItem
+  onDismiss: (id: string) => void
+}) {
+  const [paused, setPaused] = useState(false)
+  const duration = item.durationMs ?? (item.tone === 'error' ? 6000 : 3200)
+
+  useEffect(() => {
+    if (paused) return
+    const t = window.setTimeout(() => onDismiss(item.id), duration)
+    return () => clearTimeout(t)
+  }, [item.id, duration, paused, onDismiss])
+
+  return (
+    <div
+      role={item.tone === 'error' ? 'alert' : 'status'}
+      className={`toast ${item.tone ? 'toast-' + item.tone : ''}`}
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+    >
+      {item.tone === 'success' ? (
+        <CheckCircle2 />
+      ) : item.tone === 'error' ? (
+        <AlertCircle />
+      ) : null}
+      <span className="toast-msg">{item.message}</span>
+      {item.action && (
+        <button
+          type="button"
+          className="toast-action"
+          onClick={() => {
+            item.action?.onClick()
+            onDismiss(item.id)
+          }}
+        >
+          {item.action.label}
+        </button>
+      )}
+      <button
+        type="button"
+        className="toast-close"
+        aria-label="关闭通知"
+        onClick={() => onDismiss(item.id)}
+      >
+        <X />
+      </button>
+    </div>
+  )
+}
+
 function App() {
   const [route, setRoute] = useState(location.hash.slice(1))
   const page: PageId = PAGE_IDS.find((id) => id === route.split('/')[0]) ?? 'overview'
@@ -272,7 +345,7 @@ function App() {
   const [error, setError] = useState('')
   const [errorReqId, setErrorReqId] = useState<string>()
   const [authError, setAuthError] = useState(false)
-  const [toast, setToast] = useState<Toast | null>(null)
+  const [toasts, setToasts] = useState<ToastItem[]>([])
   const [version, setVersion] = useState(0)
   const [pending, setPending] = useState(false)
   const [live, setLive] = useState<'connected' | 'connecting' | 'reconnecting'>('connecting')
@@ -281,6 +354,61 @@ function App() {
   const [menu, setMenu] = useState(false)
   const [railCollapsed, setRailCollapsed] = useState<boolean>(readRailCollapsed)
   const [theme, setThemeState] = useState<ThemePref>(readThemePref)
+  const [pendingAlertsCount, setPendingAlertsCount] = useState(0)
+  const [pendingAppReqCount, setPendingAppReqCount] = useState(0)
+
+  // Global confirm dialog state
+  const [confirmState, setConfirmState] = useState<{
+    options: ConfirmOptions
+    resolve: (ok: boolean) => void
+  } | null>(null)
+
+  const confirm = useCallback((options: ConfirmOptions) => {
+    return new Promise<boolean>((resolve) => {
+      setConfirmState({ options, resolve })
+    })
+  }, [])
+
+  const handleConfirmResolve = useCallback(
+    (ok: boolean) => {
+      confirmState?.resolve(ok)
+      setConfirmState(null)
+    },
+    [confirmState],
+  )
+
+  // Unsaved navigation guards (registered by Flows, PluginStudio, etc.)
+  const guardsRef = useRef<Set<UnsavedGuard>>(new Set())
+  const lastHashRef = useRef(location.hash || '#overview')
+  const bypassGuardRef = useRef(false)
+
+  const registerUnsavedGuard = useCallback((guard: UnsavedGuard) => {
+    guardsRef.current.add(guard)
+    return () => {
+      guardsRef.current.delete(guard)
+    }
+  }, [])
+
+  const checkUnsavedBeforeLeave = useCallback(async (): Promise<boolean> => {
+    for (const guard of guardsRef.current) {
+      const res = guard()
+      if (res) {
+        const msg =
+          typeof res === 'string'
+            ? res
+            : '当前页面还有未保存的修改，离开将丢失这些更改。确定要离开吗？'
+        const ok = await confirm({
+          title: '离开当前页面？',
+          message: msg,
+          confirmText: '放弃修改并离开',
+          cancelText: '继续编辑',
+          tone: 'warning',
+        })
+        if (!ok) return false
+      }
+    }
+    return true
+  }, [confirm])
 
   const setTheme = useCallback((pref: ThemePref) => {
     setThemeState(pref)
@@ -336,11 +464,20 @@ function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
-      const typing = target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
+      const typing =
+        target &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setSpotlightOpen((v) => !v)
-      } else if (!typing && e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      } else if (
+        !typing &&
+        !hasOpenOverlay() &&
+        e.key === '/' &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
         e.preventDefault()
         setSpotlightOpen(true)
       }
@@ -350,15 +487,57 @@ function App() {
   }, [])
 
   const refresh = useCallback(() => setVersion((v) => v + 1), [])
-  const notice = useCallback((message: string, tone: Toast['tone'] = 'info') => {
-    setToast({ message, tone })
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id))
   }, [])
-  const navigate = useCallback((hash: string) => {
-    location.hash = hash
-  }, [])
+
+  const notice = useCallback(
+    (
+      message: string,
+      tone: Toast['tone'] = 'info',
+      opts?: { action?: ToastAction; durationMs?: number },
+    ) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      setToasts((prev) => {
+        // Deduplicate identical consecutive message to avoid toast spam
+        const filtered = prev.filter((t) => t.message !== message)
+        return [...filtered.slice(-3), { id, message, tone, ...opts }]
+      })
+    },
+    [],
+  )
+
+  const navigate = useCallback(
+    (hash: string) => {
+      const targetHash = hash.startsWith('#') ? hash : '#' + hash
+      const targetPage = targetHash.slice(1).split('/')[0]
+      const currentPage = (location.hash.slice(1) || 'overview').split('/')[0]
+      if (targetPage !== currentPage && guardsRef.current.size > 0) {
+        void checkUnsavedBeforeLeave().then((ok) => {
+          if (!ok) return
+          bypassGuardRef.current = true
+          lastHashRef.current = targetHash
+          location.hash = targetHash
+        })
+        return
+      }
+      lastHashRef.current = targetHash
+      location.hash = targetHash
+    },
+    [checkUnsavedBeforeLeave],
+  )
+
   const openSpotlight = useCallback(() => setSpotlightOpen(true), [])
 
   const handleLogout = useCallback(async () => {
+    const ok = await confirm({
+      title: '退出登录',
+      message: `确定退出当前管理员账号（${authUser?.username ?? 'admin'}）吗？`,
+      confirmText: '退出登录',
+      tone: 'warning',
+    })
+    if (!ok) return
     try {
       await logoutAdmin()
     } catch {
@@ -369,25 +548,39 @@ function App() {
     setError('')
     setAuthError(false)
     notice('已退出登录', 'info')
-  }, [notice])
+  }, [authUser, confirm, notice])
 
   const active = !!data && !!authUser
 
   useEffect(() => {
     const go = () => {
-      setRoute(location.hash.slice(1))
+      const nextHash = location.hash || '#overview'
+      const nextRoute = nextHash.slice(1)
+      const prevPage = (lastHashRef.current.slice(1) || 'overview').split('/')[0]
+      const nextPage = (nextRoute || 'overview').split('/')[0]
+      if (!bypassGuardRef.current && nextPage !== prevPage && guardsRef.current.size > 0) {
+        // Revert immediately, ask user, then proceed if confirmed
+        const revert = lastHashRef.current
+        history.replaceState(null, '', revert)
+        void checkUnsavedBeforeLeave().then((ok) => {
+          if (!ok) return
+          bypassGuardRef.current = true
+          lastHashRef.current = nextHash
+          location.hash = nextHash
+        })
+        return
+      }
+      bypassGuardRef.current = false
+      lastHashRef.current = nextHash
+      setRoute(nextRoute)
       setMenu(false)
-      window.scrollTo(0, 0)
+      if (nextPage !== prevPage) {
+        window.scrollTo(0, 0)
+      }
     }
     window.addEventListener('hashchange', go)
     return () => window.removeEventListener('hashchange', go)
-  }, [])
-
-  useEffect(() => {
-    if (!toast) return
-    const t = setTimeout(() => setToast(null), 2800)
-    return () => clearTimeout(t)
-  }, [toast])
+  }, [checkUnsavedBeforeLeave])
 
   useEffect(() => {
     if (!authUser) return
@@ -412,6 +605,23 @@ function App() {
       setError(e instanceof Error ? e.message : String(e))
       setErrorReqId(e instanceof ApiError ? e.requestId : undefined)
     }
+    const syncBadges = async () => {
+      try {
+        const [alertStats, appReqs] = await Promise.all([
+          getAlertStats().catch(() => null),
+          listAppRequests(ctrl.signal).catch(() => null),
+        ])
+        if (ctrl.signal.aborted) return
+        if (alertStats) {
+          setPendingAlertsCount(alertStats.pending ?? 0)
+        }
+        if (appReqs) {
+          setPendingAppReqCount(appReqs.filter((r) => r.status === 'pending').length)
+        }
+      } catch {
+        // ignore badge fetch errors
+      }
+    }
     const syncFull = async () => {
       try {
         const result = await load(ctrl.signal)
@@ -421,6 +631,7 @@ function App() {
           setErrorReqId(undefined)
           setAuthError(false)
         }
+        void syncBadges()
       } catch (e) {
         handleErr(e)
       } finally {
@@ -446,6 +657,7 @@ function App() {
           setError('')
           setAuthError(false)
         }
+        void syncBadges()
       } catch (e) {
         handleErr(e)
       }
@@ -497,6 +709,9 @@ function App() {
             }
           : d,
       )
+      if (e.event === 'alert.confirmed') {
+        setPendingAlertsCount((c) => c + 1)
+      }
       if (e.event === 'stream.reconciled') {
         loadSlice(['streams'], ctrl.signal)
           .then((slice) => {
@@ -589,8 +804,22 @@ function App() {
 
   const realNodes = data ? data.nodes.filter((n) => !n.virtual) : []
   const onlineWorkers = realNodes.filter(isWorkerOnline).length
+  const offlineWorkers = Math.max(0, realNodes.length - onlineWorkers)
   const ThemeIcon = theme === 'light' ? Sun : theme === 'dark' ? Moon : Monitor
   const themeTitle = theme === 'light' ? '浅色外观' : theme === 'dark' ? '深色外观' : '跟随系统'
+
+  function getRailBadge(id: PageId): { text: string; tone: 'danger' | 'warn' } | null {
+    if (id === 'alerts' && pendingAlertsCount > 0) {
+      return { text: pendingAlertsCount > 99 ? '99+' : String(pendingAlertsCount), tone: 'danger' }
+    }
+    if (id === 'platform' && pendingAppReqCount > 0) {
+      return { text: String(pendingAppReqCount), tone: 'warn' }
+    }
+    if (id === 'nodes' && offlineWorkers > 0) {
+      return { text: `${offlineWorkers}离线`, tone: 'warn' }
+    }
+    return null
+  }
 
   return (
     <>
@@ -605,7 +834,14 @@ function App() {
             >
               <Menu />
             </button>
-            <a href="#overview" className="topbar-brand">
+            <a
+              href="#overview"
+              className="topbar-brand"
+              onClick={(e) => {
+                e.preventDefault()
+                navigate('#overview')
+              }}
+            >
               <img src="/mark.svg" alt="OmniInfer" />
               <strong>OmniInfer</strong>
             </a>
@@ -625,6 +861,10 @@ function App() {
 
             <a
               href="#nodes"
+              onClick={(e) => {
+                e.preventDefault()
+                navigate('#nodes')
+              }}
               className={`topbar-status-pill hide-sm ${error ? 'is-bad' : live === 'connected' ? 'is-ok' : 'is-warn'}`}
               title="查看算力集群状态"
             >
@@ -639,30 +879,10 @@ function App() {
               className="topbar-circle-btn"
               disabled={pending}
               onClick={refresh}
-              title="刷新数据"
+              title="刷新全局数据"
               aria-label="刷新数据"
             >
               <RefreshCw className={pending ? 'animate-spin' : ''} />
-            </button>
-
-            <button
-              type="button"
-              className="topbar-circle-btn"
-              onClick={() => setPasswordModal(true)}
-              title={`当前管理员：${authUser.username}（点击修改密码）`}
-              aria-label="修改密码"
-            >
-              <UserCheck />
-            </button>
-
-            <button
-              type="button"
-              className="topbar-circle-btn"
-              onClick={() => void handleLogout()}
-              title="退出登录"
-              aria-label="退出登录"
-            >
-              <LogOut />
             </button>
 
             <button
@@ -674,6 +894,31 @@ function App() {
             >
               <ThemeIcon />
             </button>
+
+            <DropdownMenu
+              ariaLabel="管理员账户菜单"
+              trigger={
+                <span className="topbar-user-trigger">
+                  <UserCheck />
+                  <span className="hide-sm">{authUser.username}</span>
+                  <ChevronDown style={{ width: 13, height: 13, opacity: 0.65 }} />
+                </span>
+              }
+              items={[
+                {
+                  label: '修改管理员密码',
+                  icon: <KeyRound />,
+                  onClick: () => setPasswordModal(true),
+                },
+                { type: 'divider' },
+                {
+                  label: '退出登录',
+                  icon: <LogOut />,
+                  danger: true,
+                  onClick: () => void handleLogout(),
+                },
+              ]}
+            />
           </div>
         </header>
       )}
@@ -705,17 +950,31 @@ function App() {
                 <div className="rail-group-title">{group.label}</div>
                 {group.items.map((id) => {
                   const Icon = PAGE_META[id].icon
+                  const badge = getRailBadge(id)
                   return (
                     <a
                       key={id}
                       href={'#' + id}
                       className="rail-link"
                       aria-current={page === id ? 'page' : undefined}
-                      title={railCollapsed ? PAGE_META[id].title : undefined}
-                      onClick={() => setMenu(false)}
+                      title={
+                        railCollapsed
+                          ? badge
+                            ? `${PAGE_META[id].title} (${badge.text})`
+                            : PAGE_META[id].title
+                          : undefined
+                      }
+                      onClick={(e) => {
+                        e.preventDefault()
+                        setMenu(false)
+                        navigate('#' + id)
+                      }}
                     >
                       <Icon />
                       <span className="rail-link-text">{PAGE_META[id].title}</span>
+                      {badge && (
+                        <span className={`rail-badge rail-badge-${badge.tone}`}>{badge.text}</span>
+                      )}
                     </a>
                   )
                 })}
@@ -724,44 +983,16 @@ function App() {
           </div>
 
           <div className="rail-footer">
-            <div className="rail-quick-row">
-              <button
-                type="button"
-                className="rail-dock-icon"
-                onClick={cycleTheme}
-                title={`外观：${themeTitle}`}
-                aria-label={`外观：${themeTitle}`}
-              >
-                <ThemeIcon />
-              </button>
-              <a
-                href="/openapi.json"
-                target="_blank"
-                rel="noreferrer"
-                className="rail-dock-icon"
-                title="OpenAPI 3.1 规范"
-                aria-label="OpenAPI 3.1 规范"
-              >
-                <FileCode2 />
-              </a>
-              <a
-                href="#logs"
-                className="rail-dock-icon"
-                title="系统日志"
-                aria-label="系统日志"
-              >
-                <ScrollText />
-              </a>
-              <button
-                type="button"
-                className="rail-dock-icon"
-                onClick={() => setPasswordModal(true)}
-                title="修改管理员密码"
-                aria-label="修改管理员密码"
-              >
-                <Lock />
-              </button>
-            </div>
+            <a
+              href="/openapi.json"
+              target="_blank"
+              rel="noreferrer"
+              className="rail-footer-link"
+              title="查看 OpenAPI 3.1 接口规范"
+            >
+              <FileCode2 />
+              <span className="rail-link-text">OpenAPI 规范</span>
+            </a>
           </div>
 
           <button
@@ -811,9 +1042,20 @@ function App() {
 
             {data ? (
               <Console.Provider
-                value={{ data, refresh, notice, live, navigate, theme, setTheme, openSpotlight }}
+                value={{
+                  data,
+                  refresh,
+                  notice,
+                  live,
+                  navigate,
+                  theme,
+                  setTheme,
+                  openSpotlight,
+                  confirm,
+                  registerUnsavedGuard,
+                }}
               >
-                <ErrorBoundary resetKey={route}>
+                <ErrorBoundary resetKey={page}>
                   <Suspense
                     fallback={
                       <div className="surface row" style={{ justifyContent: 'center', padding: 48 }}>
@@ -829,9 +1071,9 @@ function App() {
                     ) : page === 'flywheel' ? (
                       <DataFlywheel />
                     ) : page === 'playground' ? (
-                      <Playground key={route} />
+                      <Playground key="playground" />
                     ) : page === 'pipelines' ? (
-                      <Flows key={route} />
+                      <Flows key="pipelines" />
                     ) : page === 'streams' ? (
                       <Streams />
                     ) : page === 'models' || page === 'algorithms' ? (
@@ -879,9 +1121,9 @@ function App() {
             submit={async (f) => {
               const oldPw = str(f, 'old_password')
               const newPw = str(f, 'new_password')
-              const confirm = str(f, 'confirm_password')
+              const confirmPw = str(f, 'confirm_password')
               if (newPw.length < 8) throw Error('新密码至少 8 位')
-              if (newPw !== confirm) throw Error('两次输入的新密码不一致')
+              if (newPw !== confirmPw) throw Error('两次输入的新密码不一致')
               await changeAdminPassword(oldPw, newPw)
               setPasswordModal(false)
               notice('密码已更新，其他终端会话已自动失效', 'success')
@@ -917,14 +1159,15 @@ function App() {
         <Spotlight actions={spotlightActions} close={() => setSpotlightOpen(false)} />
       )}
 
-      {toast && (
-        <div role="status" className={`toast ${toast.tone ? 'toast-' + toast.tone : ''}`}>
-          {toast.tone === 'success' ? (
-            <CheckCircle2 />
-          ) : toast.tone === 'error' ? (
-            <AlertCircle />
-          ) : null}
-          <span>{toast.message}</span>
+      {confirmState && (
+        <ConfirmModalView options={confirmState.options} onResolve={handleConfirmResolve} />
+      )}
+
+      {toasts.length > 0 && (
+        <div className="toast-stack" aria-live="polite">
+          {toasts.map((t) => (
+            <ToastCard key={t.id} item={t} onDismiss={dismissToast} />
+          ))}
         </div>
       )}
     </>

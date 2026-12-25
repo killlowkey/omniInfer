@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react'
-import type { Detection } from './api'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { Detection, StreamTripwire } from './api'
 
 export type TargetCategory = 'person' | 'alert' | 'object'
 
@@ -23,15 +23,17 @@ export type OverlayOptions = {
   showTrackDwell: boolean
   showSizeArea: boolean
   showCoords: boolean
-  filterCategory: 'all' | 'person' | 'object'
+  showRules?: boolean
+  filterCategory: 'all' | 'alert' | 'person' | 'object'
 }
 
 export const DEFAULT_OVERLAY_OPTIONS: OverlayOptions = {
   showBoxes: true,
   showScore: true,
   showTrackDwell: true,
-  showSizeArea: true,
+  showSizeArea: false,
   showCoords: false,
+  showRules: true,
   filterCategory: 'all',
 }
 
@@ -56,6 +58,21 @@ const ALERT_LABELS = new Set([
   'defect',
   'scratch',
   'surface_anomaly',
+])
+
+const HUMAN_TRACK_LABELS = new Set([
+  'person',
+  'human',
+  'pedestrian',
+  'worker',
+  'people',
+  'man',
+  'woman',
+  'child',
+  'helmet_ok',
+  'no_helmet',
+  'vest_ok',
+  'no_vest',
 ])
 
 const LABEL_ZH: Record<string, string> = {
@@ -181,8 +198,11 @@ export function filterTrackedDetections(
   filterCategory: OverlayOptions['filterCategory'],
 ): TrackedDetection[] {
   if (filterCategory === 'all') return detections
+  if (filterCategory === 'alert') {
+    return detections.filter((d) => d.category === 'alert')
+  }
   if (filterCategory === 'person') {
-    return detections.filter((d) => d.category === 'person' || d.category === 'alert')
+    return detections.filter((d) => d.category === 'person')
   }
   return detections.filter((d) => d.category === 'object')
 }
@@ -197,6 +217,11 @@ function iou(a: number[], b: number[]): number {
   const areaA = Math.max(0, a[2] - a[0]) * Math.max(0, a[3] - a[1])
   const areaB = Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1])
   return inter / Math.max(1e-6, areaA + areaB - inter)
+}
+
+function isHumanAssociatedLabel(label: string): boolean {
+  const low = label.trim().toLowerCase()
+  return HUMAN_TRACK_LABELS.has(low) || low.includes('person') || low.includes('worker')
 }
 
 type TrackEntry = {
@@ -226,7 +251,12 @@ export class ClientIoUTracker {
     this.tracks.clear()
   }
 
-  update(detections: Detection[], frameWidth: number, frameHeight: number, nowMs = performance.now()): TrackedDetection[] {
+  update(
+    detections: Detection[],
+    frameWidth: number,
+    frameHeight: number,
+    nowMs = performance.now(),
+  ): TrackedDetection[] {
     for (const [tid, tr] of this.tracks.entries()) {
       if (nowMs - tr.lastSeen > this.maxAgeMs) this.tracks.delete(tid)
     }
@@ -241,6 +271,7 @@ export class ClientIoUTracker {
     for (const det of ordered) {
       const box = det.box!.slice(0, 4)
       const label = det.label ?? 'target'
+      const humanLabel = isHumanAssociatedLabel(label)
       const cx = (box[0] + box[2]) * 0.5
       const cy = (box[1] + box[3]) * 0.5
 
@@ -250,12 +281,25 @@ export class ClientIoUTracker {
       if (det.track_id !== undefined && this.tracks.has(det.track_id) && !matched.has(det.track_id)) {
         bestTid = det.track_id
       } else {
+        // Pass 1: exact label match
         for (const [tid, tr] of this.tracks.entries()) {
           if (matched.has(tid) || tr.label !== label) continue
           const overlap = iou(box, tr.box)
           if (overlap > bestScore) {
             bestScore = overlap
             bestTid = tid
+          }
+        }
+        // Pass 2: high-IoU continuity across human-associated labels (e.g. person <-> no_helmet <-> helmet_ok)
+        if (bestTid === undefined && humanLabel) {
+          let crossBest = Math.max(this.iouThreshold, 0.45)
+          for (const [tid, tr] of this.tracks.entries()) {
+            if (matched.has(tid) || !isHumanAssociatedLabel(tr.label)) continue
+            const overlap = iou(box, tr.box)
+            if (overlap > crossBest) {
+              crossBest = overlap
+              bestTid = tid
+            }
           }
         }
       }
@@ -336,13 +380,137 @@ function drawRoundedRect(
   ctx.closePath()
 }
 
+function drawArrowHead(
+  ctx: CanvasRenderingContext2D,
+  tipX: number,
+  tipY: number,
+  dirX: number,
+  dirY: number,
+  size: number,
+) {
+  const angle = Math.atan2(dirY, dirX)
+  ctx.beginPath()
+  ctx.moveTo(tipX, tipY)
+  ctx.lineTo(tipX - size * Math.cos(angle - Math.PI / 6), tipY - size * Math.sin(angle - Math.PI / 6))
+  ctx.lineTo(tipX - size * Math.cos(angle + Math.PI / 6), tipY - size * Math.sin(angle + Math.PI / 6))
+  ctx.closePath()
+  ctx.fill()
+}
+
+function drawTripwireRule(
+  ctx: CanvasRenderingContext2D,
+  tripwire: StreamTripwire,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+  compact: boolean,
+) {
+  if (!tripwire.points || tripwire.points.length < 2) return
+  const [p1, p2] = tripwire.points
+  if (p1.length < 2 || p2.length < 2) return
+
+  const x1 = dx + p1[0] * dw
+  const y1 = dy + p1[1] * dh
+  const x2 = dx + p2[0] * dw
+  const y2 = dy + p2[1] * dh
+  const color = '#f59e0b'
+
+  ctx.save()
+  ctx.beginPath()
+  ctx.moveTo(x1, y1)
+  ctx.lineTo(x2, y2)
+  ctx.strokeStyle = color
+  ctx.lineWidth = compact ? 2 : 2.6
+  ctx.stroke()
+
+  // Endpoints
+  const ptRadius = compact ? 3 : 4
+  for (const [px, py] of [
+    [x1, y1],
+    [x2, y2],
+  ]) {
+    ctx.beginPath()
+    ctx.arc(px, py, ptRadius, 0, Math.PI * 2)
+    ctx.fillStyle = color
+    ctx.fill()
+    ctx.strokeStyle = '#ffffff'
+    ctx.lineWidth = 1.2
+    ctx.stroke()
+  }
+
+  // Perpendicular direction arrow at midpoint
+  const vx = x2 - x1
+  const vy = y2 - y1
+  const len = Math.hypot(vx, vy)
+  if (len > 12) {
+    const mx = (x1 + x2) * 0.5
+    const my = (y1 + y2) * 0.5
+    const nx = -vy / len
+    const ny = vx / len
+    const arrowHalf = compact ? 11 : 15
+    const headSize = compact ? 6 : 8
+    const dir = tripwire.direction ?? 'both'
+
+    ctx.strokeStyle = color
+    ctx.fillStyle = color
+    ctx.lineWidth = compact ? 1.6 : 2
+
+    if (dir === 'both') {
+      const sx = mx - nx * arrowHalf
+      const sy = my - ny * arrowHalf
+      const ex = mx + nx * arrowHalf
+      const ey = my + ny * arrowHalf
+      ctx.beginPath()
+      ctx.moveTo(sx, sy)
+      ctx.lineTo(ex, ey)
+      ctx.stroke()
+      drawArrowHead(ctx, ex, ey, nx, ny, headSize)
+      drawArrowHead(ctx, sx, sy, -nx, -ny, headSize)
+    } else if (dir === 'a_to_b') {
+      const sx = mx - nx * (arrowHalf * 0.5)
+      const sy = my - ny * (arrowHalf * 0.5)
+      const ex = mx + nx * arrowHalf
+      const ey = my + ny * arrowHalf
+      ctx.beginPath()
+      ctx.moveTo(sx, sy)
+      ctx.lineTo(ex, ey)
+      ctx.stroke()
+      drawArrowHead(ctx, ex, ey, nx, ny, headSize)
+    } else {
+      const sx = mx + nx * (arrowHalf * 0.5)
+      const sy = my + ny * (arrowHalf * 0.5)
+      const ex = mx - nx * arrowHalf
+      const ey = my - ny * arrowHalf
+      ctx.beginPath()
+      ctx.moveTo(sx, sy)
+      ctx.lineTo(ex, ey)
+      ctx.stroke()
+      drawArrowHead(ctx, ex, ey, -nx, -ny, headSize)
+    }
+  }
+  ctx.restore()
+}
+
+type Rect = { x: number; y: number; w: number; h: number }
+type ScreenHitBox = Rect & { key: string; area: number }
+
+function rectsOverlap(a: Rect, b: Rect): boolean {
+  return a.x < b.x + b.w + 2 && a.x + a.w + 2 > b.x && a.y < b.y + b.h + 1 && a.y + a.h + 1 > b.y
+}
+
 export function DetectionOverlay({
   detections,
   frameWidth,
   frameHeight,
   options,
   roi,
+  excludeRois,
+  tripwire,
   highlightedKey,
+  selectedKey,
+  onHoverKey,
+  onSelectKey,
   compact = false,
 }: {
   detections: TrackedDetection[]
@@ -350,11 +518,35 @@ export function DetectionOverlay({
   frameHeight: number
   options: OverlayOptions
   roi?: number[][]
+  excludeRois?: number[][][]
+  tripwire?: StreamTripwire | null
   highlightedKey?: string | null
+  selectedKey?: string | null
+  onHoverKey?: (key: string | null) => void
+  onSelectKey?: (key: string | null) => void
   compact?: boolean
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const renderedBoxesRef = useRef<Map<string, [number, number, number, number]>>(new Map())
+  const screenBoxesRef = useRef<ScreenHitBox[]>([])
+  const drawLatestRef = useRef<() => void>(() => {})
+  const lastHoveredRef = useRef<string | null>(null)
+  const [hoverPointer, setHoverPointer] = useState(false)
+
+  const interactive = Boolean(onHoverKey || onSelectKey)
+  const activeKey = highlightedKey ?? selectedKey ?? null
+
+  // Dedicated ResizeObserver effect — created once on mount, never rebuilt per frame
+  useEffect(() => {
+    const canvas = canvasRef.current
+    const parent = canvas?.parentElement
+    if (!parent) return
+    const ro = new ResizeObserver(() => {
+      drawLatestRef.current()
+    })
+    ro.observe(parent)
+    return () => ro.disconnect()
+  }, [])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -363,6 +555,7 @@ export function DetectionOverlay({
     if (!parent) return
 
     const visible = filterTrackedDetections(detections, options.filterCategory)
+    const showRules = options.showRules !== false
     const prevBoxes = renderedBoxesRef.current
     const startBoxes = new Map<string, [number, number, number, number]>()
     const maxJump = Math.hypot(frameWidth || 1, frameHeight || 1) * 0.35
@@ -408,8 +601,9 @@ export function DetectionOverlay({
       ctx.scale(dpr, dpr)
       ctx.clearRect(0, 0, cw, ch)
 
-      if (!options.showBoxes || frameWidth <= 0 || frameHeight <= 0) {
+      if (frameWidth <= 0 || frameHeight <= 0) {
         renderedBoxesRef.current.clear()
+        screenBoxesRef.current = []
         ctx.restore()
         return
       }
@@ -434,29 +628,68 @@ export function DetectionOverlay({
       const sx = dw / frameWidth
       const sy = dh / frameHeight
 
-      // Draw optional ROI region
-      if (roi && roi.length >= 3) {
-        ctx.save()
-        ctx.beginPath()
-        roi.forEach((pt, idx) => {
-          if (pt.length < 2) return
-          const px = dx + pt[0] * dw
-          const py = dy + pt[1] * dh
-          if (idx === 0) ctx.moveTo(px, py)
-          else ctx.lineTo(px, py)
-        })
-        ctx.closePath()
-        ctx.fillStyle = 'rgba(245, 158, 11, 0.12)'
-        ctx.fill()
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)'
-        ctx.lineWidth = 1.5
-        ctx.setLineDash([6, 4])
-        ctx.stroke()
+      // 1. Draw rule overlays (ROI green, Exclude red dashed, Tripwire amber + direction arrow)
+      if (showRules) {
+        if (roi && roi.length >= 3) {
+          ctx.save()
+          ctx.beginPath()
+          roi.forEach((pt, idx) => {
+            if (pt.length < 2) return
+            const px = dx + pt[0] * dw
+            const py = dy + pt[1] * dh
+            if (idx === 0) ctx.moveTo(px, py)
+            else ctx.lineTo(px, py)
+          })
+          ctx.closePath()
+          ctx.fillStyle = 'rgba(16, 185, 129, 0.14)'
+          ctx.fill()
+          ctx.strokeStyle = 'rgba(16, 185, 129, 0.92)'
+          ctx.lineWidth = compact ? 1.5 : 1.8
+          ctx.setLineDash([6, 4])
+          ctx.stroke()
+          ctx.restore()
+        }
+
+        if (excludeRois && excludeRois.length > 0) {
+          for (const poly of excludeRois) {
+            if (!poly || poly.length < 3) continue
+            ctx.save()
+            ctx.beginPath()
+            poly.forEach((pt, idx) => {
+              if (pt.length < 2) return
+              const px = dx + pt[0] * dw
+              const py = dy + pt[1] * dh
+              if (idx === 0) ctx.moveTo(px, py)
+              else ctx.lineTo(px, py)
+            })
+            ctx.closePath()
+            ctx.fillStyle = 'rgba(239, 68, 68, 0.16)'
+            ctx.fill()
+            ctx.strokeStyle = 'rgba(239, 68, 68, 0.9)'
+            ctx.lineWidth = compact ? 1.5 : 1.8
+            ctx.setLineDash([5, 4])
+            ctx.stroke()
+            ctx.restore()
+          }
+        }
+
+        if (tripwire && tripwire.points && tripwire.points.length >= 2) {
+          drawTripwireRule(ctx, tripwire, dx, dy, dw, dh, compact)
+        }
+      }
+
+      if (!options.showBoxes) {
+        renderedBoxesRef.current.clear()
+        screenBoxesRef.current = []
         ctx.restore()
+        return
       }
 
       const eased = 1 - Math.pow(1 - Math.min(1, Math.max(0, progress)), 3)
       const nextRendered = new Map<string, [number, number, number, number]>()
+      const nextScreenBoxes: ScreenHitBox[] = []
+      const placedLabels: Rect[] = []
+
       const fontMain = compact
         ? '600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
         : '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
@@ -464,7 +697,14 @@ export function DetectionOverlay({
         ? '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace'
         : '500 10px ui-monospace, SFMono-Regular, Menlo, monospace'
 
-      for (const det of visible) {
+      // Draw non-highlighted targets first, highlighted/selected target last so it stays on top
+      const drawOrder = [...visible].sort((a, b) => {
+        const aHot = a.boxKey === activeKey ? 2 : a.category === 'alert' ? 1 : 0
+        const bHot = b.boxKey === activeKey ? 2 : b.category === 'alert' ? 1 : 0
+        return aHot - bHot
+      })
+
+      for (const det of drawOrder) {
         if (!det.box || det.box.length < 4) continue
         const [tx1, ty1, tx2, ty2] = det.box
         const from = startBoxes.get(det.boxKey)
@@ -478,7 +718,10 @@ export function DetectionOverlay({
         const y = dy + by1 * sy
         const w = Math.max(8, (bx2 - bx1) * sx)
         const h = Math.max(8, (by2 - by1) * sy)
-        const isHot = Boolean(highlightedKey && det.boxKey === highlightedKey)
+        nextScreenBoxes.push({ key: det.boxKey, x, y, w, h, area: w * h })
+
+        const isSelected = Boolean(selectedKey && det.boxKey === selectedKey)
+        const isHot = Boolean(activeKey && det.boxKey === activeKey)
         const color = det.color
 
         // 1. Box fill & crisp outline
@@ -489,29 +732,34 @@ export function DetectionOverlay({
         ctx.lineWidth = isHot ? 3 : compact ? 1.75 : 2
         ctx.strokeRect(x, y, w, h)
 
-        // 2. Corner L-brackets for visual precision
+        if (isSelected) {
+          ctx.save()
+          ctx.strokeStyle = '#ffffff'
+          ctx.lineWidth = 1.5
+          ctx.setLineDash([4, 3])
+          ctx.strokeRect(x - 2.5, y - 2.5, w + 5, h + 5)
+          ctx.restore()
+        }
+
+        // 2. Corner L-brackets
         const tick = Math.max(6, Math.min(16, Math.min(w, h) * 0.24))
         ctx.lineWidth = isHot ? 3.5 : compact ? 2.5 : 3
         ctx.beginPath()
-        // Top-left
         ctx.moveTo(x, y + tick)
         ctx.lineTo(x, y)
         ctx.lineTo(x + tick, y)
-        // Top-right
         ctx.moveTo(x + w - tick, y)
         ctx.lineTo(x + w, y)
         ctx.lineTo(x + w, y + tick)
-        // Bottom-left
         ctx.moveTo(x, y + h - tick)
         ctx.lineTo(x, y + h)
         ctx.lineTo(x + tick, y + h)
-        // Bottom-right
         ctx.moveTo(x + w - tick, y + h)
         ctx.lineTo(x + w, y + h)
         ctx.lineTo(x + w, y + h - tick)
         ctx.stroke()
 
-        // 3. Build Primary Header Label
+        // 3. Primary Header Label with vertical collision avoidance
         const mainParts: string[] = []
         const catTag = categoryBadgeText(det.category)
         if (det.displayLabel === catTag) {
@@ -527,7 +775,44 @@ export function DetectionOverlay({
         }
         const primaryText = mainParts.join(' ')
 
-        // 4. Build Secondary Metrics Strip
+        ctx.font = fontMain
+        const padX = compact ? 5 : 7
+        const pillH = compact ? 18 : 20
+        const primaryW = Math.ceil(ctx.measureText(primaryText).width + padX * 2)
+        const clampedX = Math.max(dx + 2, Math.min(dx + dw - primaryW - 2, x))
+        const minY = dy + 2
+        const maxY = Math.max(minY, dy + dh - pillH - 2)
+        const preferAbove = y - pillH - 3 >= minY
+        let pillY = preferAbove ? y - pillH - 3 : Math.min(maxY, y + 3)
+
+        // Vertical avoidance for dense scenes
+        const stepY = pillH + 2
+        for (let attempt = 0; attempt < 6; attempt++) {
+          const candidate: Rect = { x: clampedX, y: pillY, w: primaryW, h: pillH }
+          if (!placedLabels.some((r) => rectsOverlap(r, candidate))) break
+          const upY = pillY - stepY
+          const downY = pillY + stepY
+          if (preferAbove && upY >= minY) {
+            pillY = upY
+          } else if (downY <= maxY) {
+            pillY = downY
+          } else if (upY >= minY) {
+            pillY = upY
+          } else {
+            break
+          }
+        }
+        placedLabels.push({ x: clampedX, y: pillY, w: primaryW, h: pillH })
+
+        drawRoundedRect(ctx, clampedX, pillY, primaryW, pillH, 4)
+        ctx.fillStyle = isHot ? color : hexToRgba(color, 0.92)
+        ctx.fill()
+
+        ctx.fillStyle = '#ffffff'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(primaryText, clampedX + padX, pillY + pillH / 2 + 0.5)
+
+        // 4. Secondary Info Strip — shown for highlighted/selected/alert targets (or explicit metrics in sparse scenes)
         const metricParts: string[] = []
         if (options.showSizeArea) {
           metricParts.push(`${det.widthPx}×${det.heightPx}px`)
@@ -543,26 +828,11 @@ export function DetectionOverlay({
           }
         }
         const secondaryText = metricParts.join(' · ')
+        const showSecondary =
+          Boolean(secondaryText) &&
+          (isHot || det.category === 'alert' || (!compact && (options.showSizeArea || options.showCoords) && visible.length <= 5))
 
-        // Draw Primary Pill
-        ctx.font = fontMain
-        const padX = compact ? 5 : 7
-        const pillH = compact ? 18 : 20
-        const primaryW = Math.ceil(ctx.measureText(primaryText).width + padX * 2)
-        const clampedX = Math.max(dx + 2, Math.min(dx + dw - primaryW - 2, x))
-        const placeAbove = y - pillH - 3 >= dy + 2
-        const pillY = placeAbove ? y - pillH - 3 : Math.min(dy + dh - pillH - 2, y + 3)
-
-        drawRoundedRect(ctx, clampedX, pillY, primaryW, pillH, 4)
-        ctx.fillStyle = isHot ? color : hexToRgba(color, 0.92)
-        ctx.fill()
-
-        ctx.fillStyle = '#ffffff'
-        ctx.textBaseline = 'middle'
-        ctx.fillText(primaryText, clampedX + padX, pillY + pillH / 2 + 0.5)
-
-        // Draw Secondary Data Pill (right below box or inside bottom edge)
-        if (secondaryText && (!compact || isHot || visible.length <= 6)) {
+        if (showSecondary) {
           ctx.font = fontSub
           const subPadX = compact ? 4 : 6
           const subH = compact ? 15 : 17
@@ -574,7 +844,7 @@ export function DetectionOverlay({
             : Math.max(pillY + pillH + 2, y + h - subH - 3)
 
           drawRoundedRect(ctx, subX, subY, subW, subH, 4)
-          ctx.fillStyle = 'rgba(11, 15, 25, 0.82)'
+          ctx.fillStyle = 'rgba(11, 15, 25, 0.84)'
           ctx.fill()
           ctx.strokeStyle = hexToRgba(color, 0.65)
           ctx.lineWidth = 1
@@ -587,7 +857,12 @@ export function DetectionOverlay({
       }
 
       renderedBoxesRef.current = nextRendered
+      screenBoxesRef.current = nextScreenBoxes
       ctx.restore()
+    }
+
+    drawLatestRef.current = () => {
+      if (!rafId) drawAt(1)
     }
 
     const step = (now: number) => {
@@ -605,17 +880,76 @@ export function DetectionOverlay({
       drawAt(1)
     }
 
-    const ro = new ResizeObserver(() => {
-      if (!rafId) drawAt(1)
-    })
-    ro.observe(parent)
     return () => {
       if (rafId) cancelAnimationFrame(rafId)
-      ro.disconnect()
     }
-  }, [detections, frameWidth, frameHeight, options, roi, highlightedKey, compact])
+  }, [detections, frameWidth, frameHeight, options, roi, excludeRois, tripwire, activeKey, selectedKey, compact])
 
-  return <canvas ref={canvasRef} className="detection-overlay-canvas" aria-hidden="true" />
+  const hitTest = useCallback((clientX: number, clientY: number): string | null => {
+    const canvas = canvasRef.current
+    if (!canvas) return null
+    const rect = canvas.getBoundingClientRect()
+    const mx = clientX - rect.left
+    const my = clientY - rect.top
+    let best: ScreenHitBox | null = null
+    for (const box of screenBoxesRef.current) {
+      if (mx >= box.x && mx <= box.x + box.w && my >= box.y && my <= box.y + box.h) {
+        if (!best || box.area < best.area) best = box
+      }
+    }
+    return best?.key ?? null
+  }, [])
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="detection-overlay-canvas"
+      aria-hidden={!interactive}
+      style={
+        interactive
+          ? {
+              pointerEvents: 'auto',
+              cursor: hoverPointer ? 'pointer' : 'default',
+            }
+          : undefined
+      }
+      onMouseMove={
+        interactive
+          ? (e) => {
+              const hit = hitTest(e.clientX, e.clientY)
+              setHoverPointer(Boolean(hit))
+              if (hit !== lastHoveredRef.current) {
+                lastHoveredRef.current = hit
+                onHoverKey?.(hit)
+              }
+            }
+          : undefined
+      }
+      onMouseLeave={
+        interactive
+          ? () => {
+              setHoverPointer(false)
+              if (lastHoveredRef.current !== null) {
+                lastHoveredRef.current = null
+                onHoverKey?.(null)
+              }
+            }
+          : undefined
+      }
+      onClick={
+        onSelectKey
+          ? (e) => {
+              const hit = hitTest(e.clientX, e.clientY)
+              if (!hit) {
+                if (selectedKey) onSelectKey(null)
+                return
+              }
+              onSelectKey(hit === selectedKey ? null : hit)
+            }
+          : undefined
+      }
+    />
+  )
 }
 
 export function OverlayControls({
@@ -627,6 +961,7 @@ export function OverlayControls({
   onChange: (next: OverlayOptions) => void
   compact?: boolean
 }) {
+  const showRules = options.showRules !== false
   const toggle = (key: 'showBoxes' | 'showScore' | 'showTrackDwell' | 'showSizeArea' | 'showCoords') =>
     onChange({ ...options, [key]: !options[key] })
 
@@ -635,14 +970,16 @@ export function OverlayControls({
       <div className="overlay-chip-group" role="group" aria-label="目标筛选">
         {(
           [
-            ['all', '全部'],
-            ['person', '仅人体'],
-            ['object', '仅物体'],
+            ['all', '全部', '显示全部检出目标'],
+            ['alert', '仅告警', '仅显示未戴安全帽、明火烟雾、缺陷等告警类目标'],
+            ['person', '仅人体', '仅显示人体/合规作业人员目标（不含明火等告警）'],
+            ['object', '仅物体', '仅显示车辆、物品等通用物体目标'],
           ] as const
-        ).map(([val, label]) => (
+        ).map(([val, label, tip]) => (
           <button
             key={val}
             type="button"
+            title={tip}
             className={`overlay-chip ${options.filterCategory === val ? 'active' : ''}`}
             onClick={() => onChange({ ...options, filterCategory: val })}
           >
@@ -654,6 +991,15 @@ export function OverlayControls({
       <div className="overlay-chip-group" role="group" aria-label="框上数据展示">
         <button
           type="button"
+          title="显示或隐藏检测区 ROI（绿）、屏蔽区（红）与越界拌线（黄）"
+          className={`overlay-chip ${showRules ? 'active' : ''}`}
+          onClick={() => onChange({ ...options, showRules: !showRules })}
+        >
+          规则区域
+        </button>
+        <button
+          type="button"
+          title="显示或隐藏目标检测边框与标签"
           className={`overlay-chip ${options.showBoxes ? 'active' : ''}`}
           onClick={() => toggle('showBoxes')}
         >
@@ -661,6 +1007,7 @@ export function OverlayControls({
         </button>
         <button
           type="button"
+          title="在目标标签上显示模型检测置信度百分比"
           className={`overlay-chip ${options.showScore ? 'active' : ''}`}
           disabled={!options.showBoxes}
           onClick={() => toggle('showScore')}
@@ -669,6 +1016,7 @@ export function OverlayControls({
         </button>
         <button
           type="button"
+          title="显示目标追踪编号 (#ID) 与画面停留时长"
           className={`overlay-chip ${options.showTrackDwell ? 'active' : ''}`}
           disabled={!options.showBoxes}
           onClick={() => toggle('showTrackDwell')}
@@ -677,6 +1025,7 @@ export function OverlayControls({
         </button>
         <button
           type="button"
+          title="显示目标像素宽高与占画面面积比例"
           className={`overlay-chip ${options.showSizeArea ? 'active' : ''}`}
           disabled={!options.showBoxes}
           onClick={() => toggle('showSizeArea')}
@@ -686,6 +1035,7 @@ export function OverlayControls({
         {!compact && (
           <button
             type="button"
+            title="显示目标中心点坐标与运动速度 (px/s)"
             className={`overlay-chip ${options.showCoords ? 'active' : ''}`}
             disabled={!options.showBoxes}
             onClick={() => toggle('showCoords')}
@@ -701,29 +1051,47 @@ export function OverlayControls({
 export function TargetInspectorList({
   detections,
   highlightedKey,
+  selectedKey,
   onHighlight,
+  onSelect,
   emptyText = '当前帧未检出目标',
 }: {
   detections: TrackedDetection[]
   highlightedKey?: string | null
+  selectedKey?: string | null
   onHighlight?: (key: string | null) => void
+  onSelect?: (key: string | null) => void
   emptyText?: string
 }) {
-  if (!detections.length) {
+  // Always prioritize alert targets at the top, then person, then object, sorted by score desc
+  const sorted = useMemo(() => {
+    const rank = (cat: TargetCategory) => (cat === 'alert' ? 0 : cat === 'person' ? 1 : 2)
+    return [...detections].sort((a, b) => {
+      const diff = rank(a.category) - rank(b.category)
+      if (diff !== 0) return diff
+      return (b.score ?? 0) - (a.score ?? 0)
+    })
+  }, [detections])
+
+  if (!sorted.length) {
     return <small>{emptyText}</small>
   }
 
   return (
     <div className="target-list">
-      {detections.map((d) => {
+      {sorted.map((d) => {
         const pct = ((d.score ?? 0) * 100).toFixed(1)
-        const isHot = highlightedKey === d.boxKey
+        const isSelected = Boolean(selectedKey && selectedKey === d.boxKey)
+        const isHot = isSelected || highlightedKey === d.boxKey
         return (
           <div
             key={d.boxKey}
             className={`target-row ${isHot ? 'active' : ''}`}
+            style={onSelect ? { cursor: 'pointer' } : undefined}
+            title={onSelect ? (isSelected ? '点击取消锁定高亮' : '点击锁定高亮该目标') : undefined}
             onMouseEnter={() => onHighlight?.(d.boxKey)}
             onMouseLeave={() => onHighlight?.(null)}
+            onClick={() => onSelect?.(isSelected ? null : d.boxKey)}
           >
             <span className="target-dot" style={{ background: d.color }} />
             <div className="target-main">
@@ -735,6 +1103,20 @@ export function TargetInspectorList({
                 <span className={`target-cat cat-${d.category}`}>
                   {categoryBadgeText(d.category)}
                 </span>
+                {isSelected && (
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      padding: '1px 5px',
+                      borderRadius: 4,
+                      background: 'var(--accent-soft)',
+                      color: 'var(--accent)',
+                      fontWeight: 600,
+                    }}
+                  >
+                    已锁定
+                  </span>
+                )}
               </div>
               <small className="mono">
                 {d.widthPx}×{d.heightPx}px · 占比 {d.areaPct.toFixed(1)}%

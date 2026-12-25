@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
+  AlertCircle,
   AlertTriangle,
   ArrowUpRight,
   BookOpen,
@@ -16,6 +17,7 @@ import {
   Pause,
   Play,
   Radio,
+  RefreshCcw,
   ScanLine,
   Server,
   ShieldAlert,
@@ -34,6 +36,7 @@ import {
   pingNode,
   request,
   type AlertStats,
+  type Algorithm,
   type ClusterOverview,
   type Log,
   type Pipeline,
@@ -43,6 +46,7 @@ import {
   type Stream,
   type Worker,
 } from './api'
+import { resolvePluginMeta } from './EnginesAndPlugins'
 import {
   Badge,
   Drawer,
@@ -61,8 +65,8 @@ import {
   useConsole,
 } from './ui'
 
-type TimeRange = '15m' | '1h' | '24h'
-type RunFilter = 'all' | 'alert' | 'ok' | 'error'
+type TimeRange = '15m' | '1h' | 'cache'
+type RunFilter = 'all' | 'alert' | 'filtered' | 'ok' | 'error'
 type EventFilter = 'all' | 'alerts' | 'pipelines' | 'streams' | 'errors'
 
 function cleanSummary(raw?: string, maxLen = 110): string {
@@ -117,6 +121,51 @@ function summarizeEventClean(e: Log, pipelines: Pipeline[]): string {
   return ''
 }
 
+function formatStreamSubtitle(
+  s: Stream,
+  pipelines: Pipeline[],
+  algorithms: Algorithm[],
+): string {
+  const effMode =
+    s.analysis_mode ?? (s.detect_mode === 'zero_shot' ? 'large_only' : 'hybrid')
+  const modeLabel =
+    effMode === 'small_only'
+      ? '只小模型'
+      : effMode === 'large_only'
+        ? '只大模型'
+        : '大小模型协同'
+
+  const activePlugins = (s.plugins ?? [])
+    .filter((p) => p.enabled !== false)
+    .map((p) => resolvePluginMeta(p.plugin).title)
+
+  let algoSegment = ''
+  if (activePlugins.length > 0) {
+    algoSegment =
+      activePlugins.length > 2
+        ? `${activePlugins.slice(0, 2).join('、')} +${activePlugins.length - 2}`
+        : activePlugins.join('、')
+  } else if (s.algorithm_id) {
+    algoSegment = algorithms.find((a) => a.id === s.algorithm_id)?.name ?? s.algorithm_id
+  }
+
+  const pipeName = s.pipeline_id
+    ? (pipelines.find((p) => p.id === s.pipeline_id)?.name ?? s.pipeline_id)
+    : ''
+
+  return [modeLabel, algoSegment, pipeName, `${s.fps} FPS`].filter(Boolean).join(' · ')
+}
+
+function countPendingEvents(latest: Log[], frozen: Log[]): number {
+  if (!latest.length) return 0
+  if (!frozen.length) return latest.length
+  const headId = frozen[0].id
+  const idx = latest.findIndex((e) => e.id === headId)
+  if (idx >= 0) return idx
+  const headTs = frozen[0].created
+  return latest.filter((e) => e.created > headTs).length
+}
+
 function QuickRunDrawer({ pipeline, close }: { pipeline: Pipeline; close: () => void }) {
   const { refresh, notice } = useConsole()
   const [result, setResult] = useState<PipelineRunResult>()
@@ -125,6 +174,7 @@ function QuickRunDrawer({ pipeline, close }: { pipeline: Pipeline; close: () => 
   const [selectedSampleId, setSelectedSampleId] = useState<string>()
   const [sampleBase64, setSampleBase64] = useState<string>()
   const [loadingSample, setLoadingSample] = useState(false)
+  const sampleReqSeqRef = useRef(0)
 
   const needsImage = pipeline.nodes.some((n) =>
     ['algorithm', 'roi_crop', 'vlm_analyze'].includes(n.type),
@@ -148,25 +198,37 @@ function QuickRunDrawer({ pipeline, close }: { pipeline: Pipeline; close: () => 
       ? '产线检测到表面划痕缺陷，应如何分级处理？'
       : pipeline.id === 'qa'
         ? '发现烟火或人员入侵时如何按规范处置？'
-        : '监控区域发现疑似人员入侵，请复核并给出处置建议。'
+        : pipeline.id === 'security'
+          ? '监控区域发现疑似人员入侵，请复核并给出处置建议。'
+          : ''
+
+  const queryPlaceholder = needsImage
+    ? '请输入检测指令或业务关注点（选填，留空则按流程默认规则执行）…'
+    : '请输入您要咨询或推理的业务问题…'
 
   async function pickSample(sample: SampleImage) {
+    const seq = ++sampleReqSeqRef.current
     if (selectedSampleId === sample.id) {
       setSelectedSampleId(undefined)
       setSampleBase64(undefined)
       setPreview(undefined)
+      setLoadingSample(false)
       return
     }
     setLoadingSample(true)
     try {
       const loaded = await fetchSampleAsBase64(sample.url)
+      if (seq !== sampleReqSeqRef.current) return
       setSelectedSampleId(sample.id)
       setSampleBase64(loaded.base64)
       setPreview(loaded.dataUrl)
     } catch (e) {
+      if (seq !== sampleReqSeqRef.current) return
       notice(e instanceof Error ? e.message : '样本加载失败', 'error')
     } finally {
-      setLoadingSample(false)
+      if (seq === sampleReqSeqRef.current) {
+        setLoadingSample(false)
+      }
     }
   }
 
@@ -179,6 +241,9 @@ function QuickRunDrawer({ pipeline, close }: { pipeline: Pipeline; close: () => 
           setResult(undefined)
           const uploaded = await readImage(f)
           const image = uploaded ?? sampleBase64
+          if (needsImage && !image) {
+            throw Error('该流程包含视觉分析节点，请先选择一张测试样本或上传本地图片')
+          }
           const out = await request<PipelineRunResult>('pipelines/' + pipeline.id + '/run', {
             query: str(f, 'query'),
             image,
@@ -190,14 +255,18 @@ function QuickRunDrawer({ pipeline, close }: { pipeline: Pipeline; close: () => 
       >
         <label>
           <span>输入指令 / 问题描述</span>
-          <textarea name="query" defaultValue={defaultQuery} />
+          <textarea
+            name="query"
+            defaultValue={defaultQuery}
+            placeholder={queryPlaceholder}
+          />
         </label>
         {needsImage && (
           <>
             {samples.length > 0 && (
               <div className="stack-sm">
                 <div className="row-between">
-                  <span className="field-label">快捷测试样本</span>
+                  <span className="field-label">快捷测试样本（必选其一或上传图片）</span>
                   {loadingSample && <small>加载中…</small>}
                 </div>
                 <div className="ov-sample-row">
@@ -218,6 +287,8 @@ function QuickRunDrawer({ pipeline, close }: { pipeline: Pipeline; close: () => 
             <Upload
               label="或上传本地图片"
               onPreview={(url) => {
+                sampleReqSeqRef.current++
+                setLoadingSample(false)
                 if (url) {
                   setSelectedSampleId(undefined)
                   setSampleBase64(undefined)
@@ -274,13 +345,16 @@ export default function Overview() {
   const [inspectRun, setInspectRun] = useState<RunRecord>()
   const [cluster, setCluster] = useState<ClusterOverview>()
   const [alertStats, setAlertStats] = useState<AlertStats>()
+  const [alertStatsLoading, setAlertStatsLoading] = useState(true)
+  const [alertStatsError, setAlertStatsError] = useState('')
   const [range, setRange] = useState<TimeRange>('1h')
   const [hoveredBucket, setHoveredBucket] = useState<number | null>(null)
   const [hoveredMix, setHoveredMix] = useState<string | null>(null)
   const [runFilter, setRunFilter] = useState<RunFilter>('all')
   const [eventFilter, setEventFilter] = useState<EventFilter>('all')
   const [eventsPaused, setEventsPaused] = useState(false)
-  const [frozenEvents, setFrozenEvents] = useState<Log[]>([])
+  const [openEventIds, setOpenEventIds] = useState<string[]>([])
+  const [frozenEvents, setFrozenEvents] = useState<Log[]>(data.events)
   const [streamBusy, setStreamBusy] = useState<Record<string, boolean>>({})
   const [nodePings, setNodePings] = useState<Record<string, number>>({})
   const [pingingNode, setPingingNode] = useState<Record<string, boolean>>({})
@@ -289,23 +363,57 @@ export default function Overview() {
   const realNodes = useMemo(() => data.nodes.filter((n) => !n.virtual), [data.nodes])
   const realOnlineCount = realNodes.filter(isWorkerOnline).length
   const realRunningCount = data.streams.filter((s) => s.running).length
+  const totalAlertsMetric = data.metrics.alerts ?? 0
+
+  const fetchAlertStats = useCallback(async () => {
+    setAlertStatsLoading(true)
+    setAlertStatsError('')
+    try {
+      const stats = await getAlertStats()
+      setAlertStats(stats)
+    } catch (e) {
+      setAlertStatsError(e instanceof Error ? e.message : '加载降误报统计失败')
+    } finally {
+      setAlertStatsLoading(false)
+    }
+  }, [])
 
   useEffect(() => {
     const ctrl = new AbortController()
     getClusterOverview(ctrl.signal)
       .then(setCluster)
       .catch(() => {})
-    getAlertStats()
-      .then(setAlertStats)
-      .catch(() => {})
     return () => ctrl.abort()
   }, [data.nodes.length, realOnlineCount, data.streams.length, realRunningCount])
 
+  // Debounced alert stats refresh whenever alert metrics or runs change
   useEffect(() => {
-    if (!eventsPaused) {
+    const timer = window.setTimeout(() => {
+      void fetchAlertStats()
+    }, 350)
+    return () => window.clearTimeout(timer)
+  }, [
+    fetchAlertStats,
+    totalAlertsMetric,
+    data.runs.length,
+    data.nodes.length,
+    realOnlineCount,
+    data.streams.length,
+    realRunningCount,
+  ])
+
+  const effectivePaused = eventsPaused || openEventIds.length > 0
+
+  useEffect(() => {
+    if (!effectivePaused) {
       setFrozenEvents(data.events)
     }
-  }, [data.events, eventsPaused])
+  }, [data.events, effectivePaused])
+
+  const pendingEventCount = useMemo(
+    () => (effectivePaused ? countPendingEvents(data.events, frozenEvents) : 0),
+    [effectivePaused, data.events, frozenEvents],
+  )
 
   const m = data.metrics
   const chatCalls = m.chat ?? 0
@@ -324,9 +432,20 @@ export default function Overview() {
     return src.filter((n) => !n.virtual)
   }, [cluster, data.nodes])
 
+  // Sort nodes: offline first -> high load -> online
+  const sortedDisplayNodes = useMemo(() => {
+    return [...displayNodes].sort((a, b) => {
+      const aUp = a.online ?? isWorkerOnline(a)
+      const bUp = b.online ?? isWorkerOnline(b)
+      if (aUp !== bUp) return aUp ? 1 : -1
+      return (b.load ?? 0) - (a.load ?? 0)
+    })
+  }, [displayNodes])
+
   const onlineNodes = cluster?.online_nodes ?? realOnlineCount
   const totalNodes = cluster?.total_nodes ?? displayNodes.length
-  const totalCapacity = cluster?.total_capacity ?? displayNodes.reduce((s, n) => s + (n.max_streams ?? 0), 0)
+  const totalCapacity =
+    cluster?.total_capacity ?? displayNodes.reduce((s, n) => s + (n.max_streams ?? 0), 0)
   const totalStreams = cluster?.streams.total_streams ?? data.streams.length
   const runningStreams = cluster?.streams.running_streams ?? realRunningCount
   const aggregateFps = cluster?.streams.aggregate_fps ?? 0
@@ -354,7 +473,10 @@ export default function Overview() {
   }, [data.pipelines])
 
   const pipelineStats = useMemo(() => {
-    const map = new Map<string, { runs: number; alerts: number; avgMs: number; totalMs: number; msCount: number }>()
+    const map = new Map<
+      string,
+      { runs: number; alerts: number; avgMs: number; totalMs: number; msCount: number }
+    >()
     for (const r of data.runs) {
       const pid = r.result?.pipeline_id ?? r.pipeline_id
       if (!pid) continue
@@ -374,27 +496,48 @@ export default function Overview() {
 
   const telemetry = useMemo(() => {
     const nowSec = Math.floor(Date.now() / 1000)
-    const config =
-      range === '15m'
-        ? { count: 15, stepSec: 60 }
-        : range === '1h'
-          ? { count: 12, stepSec: 300 }
-          : { count: 12, stepSec: 7200 }
+    let count = 12
+    let stepSec = 300
+    let endSec = nowSec
 
-    const buckets = Array.from({ length: config.count }, (_, i) => {
-      const end = nowSec - (config.count - 1 - i) * config.stepSec
-      const start = end - config.stepSec
-      const d = new Date(end * 1000)
-      const label =
-        range === '24h'
-          ? `${String(d.getHours()).padStart(2, '0')}:00`
-          : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-      const sd = new Date(start * 1000)
-      const startLabel =
-        range === '24h'
-          ? `${String(sd.getHours()).padStart(2, '0')}:00`
-          : `${String(sd.getHours()).padStart(2, '0')}:${String(sd.getMinutes()).padStart(2, '0')}`
-      return { start, end, label, startLabel, total: 0, alerts: 0, pipelines: 0, streams: 0 }
+    if (range === '15m') {
+      count = 15
+      stepSec = 60
+    } else if (range === '1h') {
+      count = 12
+      stepSec = 300
+    } else {
+      // 'cache': honestly span the cached events range (minimum 1h span)
+      count = 12
+      if (data.events.length >= 2) {
+        const minTs = Math.min(...data.events.map((e) => e.created))
+        const maxTs = Math.max(nowSec, ...data.events.map((e) => e.created))
+        const span = Math.max(3600, maxTs - minTs)
+        endSec = maxTs
+        stepSec = Math.max(60, Math.ceil(span / count))
+      } else {
+        stepSec = 300
+      }
+    }
+
+    const fmtTime = (sec: number) => {
+      const d = new Date(sec * 1000)
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    }
+
+    const buckets = Array.from({ length: count }, (_, i) => {
+      const end = endSec - (count - 1 - i) * stepSec
+      const start = end - stepSec
+      return {
+        start,
+        end,
+        label: fmtTime(end),
+        startLabel: fmtTime(start),
+        total: 0,
+        alerts: 0,
+        pipelines: 0,
+        streams: 0,
+      }
     })
 
     for (const ev of data.events) {
@@ -403,7 +546,8 @@ export default function Overview() {
       buckets[idx].total += 1
       if (ev.event === 'alert.confirmed' || ev.event === 'device.alarm') buckets[idx].alerts += 1
       if (ev.event.startsWith('pipeline.')) buckets[idx].pipelines += 1
-      if (ev.event === 'stream.triggered' || ev.event === 'algorithm.detected') buckets[idx].streams += 1
+      if (ev.event === 'stream.triggered' || ev.event === 'algorithm.detected')
+        buckets[idx].streams += 1
     }
 
     const max = Math.max(1, ...buckets.map((b) => b.total))
@@ -461,25 +605,28 @@ export default function Overview() {
       .filter((r) => {
         if (runFilter === 'all') return true
         if (runFilter === 'error') return Boolean(r.error)
-        if (runFilter === 'alert') return !r.error && Boolean(r.result?.confirmed)
-        if (runFilter === 'ok') return !r.error && !r.result?.confirmed
+        if (runFilter === 'filtered') return !r.error && Boolean(r.result?.filtered)
+        if (runFilter === 'alert') return !r.error && !r.result?.filtered && Boolean(r.result?.confirmed)
+        if (runFilter === 'ok') return !r.error && !r.result?.filtered && !r.result?.confirmed
         return true
       })
       .slice(0, 5)
   }, [data.runs, runFilter])
 
   const visibleEvents = useMemo(() => {
-    const source = eventsPaused ? frozenEvents : data.events
+    const source = effectivePaused ? frozenEvents : data.events
     return source
       .filter((e) => {
-        if (eventFilter === 'alerts') return e.event === 'alert.confirmed' || e.event === 'alert.filtered' || e.event === 'device.alarm'
+        if (eventFilter === 'alerts')
+          return e.event === 'alert.confirmed' || e.event === 'alert.filtered' || e.event === 'device.alarm'
         if (eventFilter === 'pipelines') return e.event.startsWith('pipeline.')
-        if (eventFilter === 'streams') return e.event === 'stream.triggered' || e.event === 'algorithm.detected'
+        if (eventFilter === 'streams')
+          return e.event === 'stream.triggered' || e.event === 'algorithm.detected'
         if (eventFilter === 'errors') return e.event.includes('failed') || e.event === 'device.offline'
         return true
       })
       .slice(0, 8)
-  }, [data.events, frozenEvents, eventsPaused, eventFilter])
+  }, [data.events, frozenEvents, effectivePaused, eventFilter])
 
   const handleToggleStream = useCallback(
     async (stream: Stream) => {
@@ -547,6 +694,8 @@ export default function Overview() {
   const streamUtilPct = totalStreams > 0 ? Math.round((runningStreams / totalStreams) * 100) : 0
   const loadTone = avgLoadPct >= 80 ? 'danger' : avgLoadPct >= 55 ? 'warn' : 'ok'
   const liveConnected = live === 'connected'
+  const heroTargetPipeline = orderedPipelines[0]
+  const screenedCount = alertStats?.screened ?? 0
 
   return (
     <div className="ov-root">
@@ -571,14 +720,24 @@ export default function Overview() {
           </div>
 
           <div className="ov-hero-actions">
-            {orderedPipelines[0] ? (
+            {heroTargetPipeline ? (
               <button
                 type="button"
                 className="ov-btn-hero-primary"
-                onClick={() => setRunningPipeline(orderedPipelines[0])}
+                title={`快捷试跑「${heroTargetPipeline.name}」`}
+                onClick={() => setRunningPipeline(heroTargetPipeline)}
               >
                 <Play />
-                快捷试跑
+                <span
+                  style={{
+                    maxWidth: 180,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  快捷试跑 · {heroTargetPipeline.name}
+                </span>
               </button>
             ) : (
               <a className="ov-btn-hero-primary" href="#pipelines">
@@ -691,14 +850,22 @@ export default function Overview() {
             </div>
           </a>
 
-          <a className="ov-kpi" href="#platform">
+          <a className="ov-kpi" href={deliveryTotal > 0 ? '#platform' : '#alerts'}>
             <div className="ov-kpi-head">
               <span className="ov-kpi-label">
                 <ShieldAlert />
                 {deliveryTotal > 0 ? '回调送达率' : '告警处置态势'}
               </span>
-              <span className={`ov-kpi-tag ${deliveryTotal > 0 ? 'tag-ok' : totalAlerts > 0 ? 'tag-warn' : 'tag-idle'}`}>
-                {deliveryTotal > 0 ? `${delivered} 送达` : data.webhooks.length > 0 ? `${data.webhooks.length} 回调` : '待配回调'}
+              <span
+                className={`ov-kpi-tag ${deliveryTotal > 0 ? 'tag-ok' : totalAlerts > 0 ? 'tag-warn' : 'tag-idle'}`}
+              >
+                {deliveryTotal > 0
+                  ? `${delivered} 送达`
+                  : (alertStats?.pending ?? 0) > 0
+                    ? `${alertStats?.pending} 待复核`
+                    : data.webhooks.length > 0
+                      ? `${data.webhooks.length} 回调`
+                      : '告警复核'}
               </span>
             </div>
             <div className="ov-kpi-body">
@@ -726,8 +893,8 @@ export default function Overview() {
                   {deliveryTotal > 0
                     ? `累计告警 ${totalAlerts.toLocaleString()} · 失败 ${failed}`
                     : data.webhooks.length > 0
-                      ? `已配置 ${data.webhooks.length} 路推送 · 待触发`
-                      : '配置飞书/钉钉/企微推送'}
+                      ? `已配 ${data.webhooks.length} 路回调 · 点击进入告警复核`
+                      : '点击进入告警复核中心'}
                 </span>
                 <ArrowUpRight />
               </div>
@@ -745,9 +912,13 @@ export default function Overview() {
             <div className="ov-card-head">
               <div className="ov-card-title-wrap">
                 <h2>大小模型协同降误报漏斗</h2>
-                <Badge tone="success">
-                  降误报率 {alertStats?.false_positive_reduction_rate ?? 0}%
-                </Badge>
+                {screenedCount === 0 ? (
+                  <Badge tone="neutral">暂无复核数据</Badge>
+                ) : (
+                  <Badge tone="success">
+                    降误报率 {alertStats?.false_positive_reduction_rate ?? 0}%
+                  </Badge>
+                )}
                 {(alertStats?.pending ?? 0) > 0 && (
                   <Badge tone="warning">{alertStats?.pending} 待复核</Badge>
                 )}
@@ -761,72 +932,105 @@ export default function Overview() {
                 </a>
               </div>
             </div>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
-                gap: 10,
-                padding: '4px 0 6px',
-              }}
-            >
-              {[
-                {
-                  label: '1. 小模型初筛',
-                  val: alertStats?.screened ?? 0,
-                  sub: `高置信直出 ${alertStats?.direct_confirmed ?? 0}`,
-                  color: '#06b6d4',
-                },
-                {
-                  label: '2. VLM 灰区复核',
-                  val: alertStats?.vlm_reviewed ?? 0,
-                  sub: `均耗 ${alertStats?.avg_vlm_latency_ms ?? 0}ms`,
-                  color: '#3d5afe',
-                },
-                {
-                  label: '3. 拦截误报',
-                  val: alertStats?.vlm_filtered ?? 0,
-                  sub: `压降 ${alertStats?.false_positive_reduction_rate ?? 0}%`,
-                  color: '#10b981',
-                },
-                {
-                  label: '4. 确认真警',
-                  val: alertStats?.confirmed ?? 0,
-                  sub: `Token ${(alertStats?.vlm_tokens_total ?? 0).toLocaleString()}`,
-                  color: '#ef4444',
-                },
-              ].map((step) => {
-                const maxVal = Math.max(1, alertStats?.screened ?? 1)
-                const pct = Math.min(100, Math.round((step.val / maxVal) * 100))
-                return (
-                  <div
-                    key={step.label}
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 10,
-                      border: '1px solid var(--line)',
-                      background: 'var(--bg-subtle, rgba(148,163,184,0.05))',
-                    }}
-                  >
-                    <div className="muted" style={{ fontSize: 11.5 }}>{step.label}</div>
-                    <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4, color: step.color }}>
-                      {step.val.toLocaleString()}
-                    </div>
+
+            {alertStatsError ? (
+              <div className="inline-alert" role="alert">
+                <AlertCircle />
+                <span className="grow">降误报漏斗统计加载失败：{alertStatsError}</span>
+                <button
+                  type="button"
+                  className="btn-sm"
+                  disabled={alertStatsLoading}
+                  onClick={() => void fetchAlertStats()}
+                >
+                  <RefreshCcw className={alertStatsLoading ? 'animate-spin' : ''} />
+                  重试
+                </button>
+              </div>
+            ) : alertStatsLoading && !alertStats ? (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                  gap: 10,
+                  padding: '4px 0 6px',
+                }}
+              >
+                {[1, 2, 3, 4].map((i) => (
+                  <div key={i} className="skeleton-box" style={{ height: 88 }} />
+                ))}
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                  gap: 10,
+                  padding: '4px 0 6px',
+                }}
+              >
+                {[
+                  {
+                    label: '1. 小模型初筛',
+                    val: alertStats?.screened ?? 0,
+                    sub: `高置信直出 ${alertStats?.direct_confirmed ?? 0}`,
+                    color: '#06b6d4',
+                  },
+                  {
+                    label: '2. VLM 灰区复核',
+                    val: alertStats?.vlm_reviewed ?? 0,
+                    sub: `均耗 ${alertStats?.avg_vlm_latency_ms ?? 0}ms`,
+                    color: '#3d5afe',
+                  },
+                  {
+                    label: '3. 拦截误报',
+                    val: alertStats?.vlm_filtered ?? 0,
+                    sub:
+                      screenedCount === 0
+                        ? '尚无样本'
+                        : `压降 ${alertStats?.false_positive_reduction_rate ?? 0}%`,
+                    color: '#10b981',
+                  },
+                  {
+                    label: '4. 确认真警',
+                    val: alertStats?.confirmed ?? 0,
+                    sub: `Token ${(alertStats?.vlm_tokens_total ?? 0).toLocaleString()}`,
+                    color: '#ef4444',
+                  },
+                ].map((step) => {
+                  const maxVal = Math.max(1, alertStats?.screened ?? 1)
+                  const pct = Math.min(100, Math.round((step.val / maxVal) * 100))
+                  return (
                     <div
+                      key={step.label}
                       style={{
-                        height: 4,
-                        borderRadius: 99,
-                        background: 'rgba(148,163,184,0.18)',
-                        marginTop: 6,
-                        overflow: 'hidden',
+                        padding: '10px 12px',
+                        borderRadius: 10,
+                        border: '1px solid var(--line, var(--sep))',
+                        background: 'var(--bg-subtle, rgba(148,163,184,0.05))',
                       }}
                     >
-                      <div style={{ width: `${pct}%`, height: '100%', background: step.color }} />
+                      <div className="muted" style={{ fontSize: 11.5 }}>{step.label}</div>
+                      <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4, color: step.color }}>
+                        {step.val.toLocaleString()}
+                      </div>
+                      <div
+                        style={{
+                          height: 4,
+                          borderRadius: 99,
+                          background: 'rgba(148,163,184,0.18)',
+                          marginTop: 6,
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <div style={{ width: `${pct}%`, height: '100%', background: step.color }} />
+                      </div>
+                      <div className="muted" style={{ fontSize: 11, marginTop: 5 }}>{step.sub}</div>
                     </div>
-                    <div className="muted" style={{ fontSize: 11, marginTop: 5 }}>{step.sub}</div>
-                  </div>
-                )
-              })}
-            </div>
+                  )
+                })}
+              </div>
+            )}
           </section>
 
           {/* Interactive Telemetry Chart + Call Mix */}
@@ -837,12 +1041,12 @@ export default function Overview() {
                 <Badge tone="info">{telemetry.total.toLocaleString()} 次事件</Badge>
                 {telemetry.alertSum > 0 && <Badge tone="danger">{telemetry.alertSum} 告警</Badge>}
               </div>
-              <div className="tabs" role="tablist" aria-label="时间范围">
+              <div className="tabs" role="tablist" aria-label="统计时间范围">
                 {(
                   [
                     ['15m', '15 分钟'],
                     ['1h', '1 小时'],
-                    ['24h', '24 小时'],
+                    ['cache', '全部缓存'],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -877,21 +1081,19 @@ export default function Overview() {
               ) : (
                 <div className="ov-chart-readout">
                   <span className="ov-readout-sub">
-                    峰值 <strong>{telemetry.peak}</strong> / 桶 · 悬停柱体查看分时详情
+                    基于最近 <strong>{data.events.length}</strong> 条缓存事件统计 · 峰值{' '}
+                    <strong>{telemetry.peak}</strong> / 桶 · 悬停柱体查看详情
                   </span>
                 </div>
               )}
-              {telemetry.total === 0 && range !== '24h' && (
-                <button type="button" className="btn-sm ghost" onClick={() => setRange('24h')}>
-                  切换至 24 小时
+              {telemetry.total === 0 && range !== 'cache' && data.events.length > 0 && (
+                <button type="button" className="btn-sm ghost" onClick={() => setRange('cache')}>
+                  查看全部缓存事件
                 </button>
               )}
             </div>
 
-            <div
-              className="ov-chart-wrap"
-              onMouseLeave={() => setHoveredBucket(null)}
-            >
+            <div className="ov-chart-wrap" onMouseLeave={() => setHoveredBucket(null)}>
               <svg
                 className="ov-chart-svg"
                 viewBox={`0 0 ${chartGeometry.width} ${chartGeometry.height}`}
@@ -910,7 +1112,6 @@ export default function Overview() {
                   </linearGradient>
                 </defs>
 
-                {/* Horizontal Gridlines */}
                 {[0, 0.5, 1].map((t) => {
                   const y = chartGeometry.padT + chartGeometry.innerH * t
                   return (
@@ -925,7 +1126,6 @@ export default function Overview() {
                   )
                 })}
 
-                {/* Smooth Area & Polyline */}
                 {telemetry.total > 0 && (
                   <>
                     <path d={chartGeometry.areaPath} fill="url(#ovAreaGrad)" />
@@ -933,7 +1133,6 @@ export default function Overview() {
                   </>
                 )}
 
-                {/* Vertical Bars + Interactive Hit Areas */}
                 {chartGeometry.pts.map((p) => {
                   const isActive = hoveredBucket === p.i
                   return (
@@ -1217,38 +1416,50 @@ export default function Overview() {
               </a>
             </div>
 
-            {displayNodes.length ? (
+            {sortedDisplayNodes.length ? (
               <div className="ov-node-list">
-                {displayNodes.slice(0, 3).map((node) => {
+                {sortedDisplayNodes.slice(0, 3).map((node) => {
                   const online = node.online ?? isWorkerOnline(node)
                   const loadPct = Math.min(100, Math.round((node.load ?? 0) * 100))
-                  const primaryDev = node.devices?.[0]
-                  const totalMb = primaryDev?.total_mb ?? 0
-                  const usedMb = totalMb > 0 ? Math.max(0, totalMb - (primaryDev?.free_mb ?? 0)) : 0
-                  const memPct = totalMb > 0 ? Math.min(100, Math.round((usedMb / totalMb) * 100)) : 0
+                  const devices = node.devices ?? []
+                  const primaryDev = devices[0]
+                  const sumTotalMb = devices.reduce((s, d) => s + (d.total_mb ?? 0), 0)
+                  const sumFreeMb = devices.reduce((s, d) => s + (d.free_mb ?? 0), 0)
+                  const sumUsedMb = sumTotalMb > 0 ? Math.max(0, sumTotalMb - sumFreeMb) : 0
+                  const memPct =
+                    sumTotalMb > 0 ? Math.min(100, Math.round((sumUsedMb / sumTotalMb) * 100)) : 0
+                  const isAllCpu =
+                    devices.length > 0 && devices.every((d) => d.kind.toLowerCase() === 'cpu')
+                  const vramDetailTitle = devices
+                    .map(
+                      (d) =>
+                        `${d.name} (${d.kind.toUpperCase()}): 可用 ${(d.free_mb / 1024).toFixed(1)} GB${d.total_mb ? ` / ${(d.total_mb / 1024).toFixed(1)} GB` : ''}`,
+                    )
+                    .join('\n')
                   const rtt = nodePings[node.id]
                   const busy = pingingNode[node.id]
                   return (
                     <div className={`ov-node-card ${online ? '' : 'is-offline'}`} key={node.id}>
                       <div className="ov-node-head">
-                        <div className="row" style={{ gap: 7 }}>
+                        <div className="row" style={{ gap: 7, flexWrap: 'wrap' }}>
                           <span className={`dot ${online ? 'pulse' : 'bad'}`} />
                           <strong>{node.id}</strong>
                           {primaryDev && (
-                            <span className="mono-pill">{primaryDev.kind.toUpperCase()}</span>
+                            <span className="mono-pill">
+                              {primaryDev.kind.toUpperCase()}
+                              {devices.length > 1 ? ` ×${devices.length}` : ''}
+                            </span>
                           )}
                           {node.zone && <small className="ov-zone-tag">{node.zone}</small>}
                         </div>
                         <div className="row" style={{ gap: 6 }}>
-                          {rtt !== undefined && (
-                            <span className="ov-rtt-pill">{rtt} ms</span>
-                          )}
+                          {rtt !== undefined && <span className="ov-rtt-pill">{rtt} ms</span>}
                           <button
                             type="button"
                             className="btn-sm ghost"
                             disabled={!online || busy}
                             onClick={() => void handlePingNode(node.id)}
-                            title="探测节点响应延迟"
+                            title={online ? '探测节点响应延迟' : '节点离线，无法探活'}
                           >
                             {busy ? <LoaderCircle className="animate-spin" /> : <Gauge />}
                             探活
@@ -1270,33 +1481,49 @@ export default function Overview() {
                           </div>
                         </div>
 
-                        {totalMb > 0 && (
-                          <div className="ov-meter-item">
+                        {devices.length > 0 && (
+                          <div className="ov-meter-item" title={vramDetailTitle}>
                             <div className="ov-meter-label">
-                              <span>{primaryDev?.kind === 'cpu' ? '系统内存' : '显存占用'}</span>
+                              <span>
+                                {isAllCpu ? '系统内存' : devices.length > 1 ? `汇总显存 (${devices.length} 卡)` : '显存占用'}
+                              </span>
                               <span className="mono">
-                                {(usedMb / 1024).toFixed(1)} / {(totalMb / 1024).toFixed(1)} GB
+                                {sumTotalMb > 0
+                                  ? `${(sumUsedMb / 1024).toFixed(1)} / ${(sumTotalMb / 1024).toFixed(1)} GB`
+                                  : `可用 ${(sumFreeMb / 1024).toFixed(1)} GB`}
                               </span>
                             </div>
-                            <div className="meter">
-                              <div
-                                className={`meter-fill ${memPct >= 85 ? 'danger' : memPct >= 70 ? 'warn' : ''}`}
-                                style={{ width: `${Math.max(4, memPct)}%` }}
-                              />
-                            </div>
+                            {sumTotalMb > 0 && (
+                              <div className="meter">
+                                <div
+                                  className={`meter-fill ${memPct >= 85 ? 'danger' : memPct >= 70 ? 'warn' : ''}`}
+                                  style={{ width: `${Math.max(4, memPct)}%` }}
+                                />
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
 
                       <div className="ov-node-foot">
                         <span>
-                          流容量 {(node.active_streams ?? 0)} / {(node.max_streams ?? 0).toLocaleString()}
+                          流容量 {node.active_streams ?? 0} / {(node.max_streams ?? 0).toLocaleString()}
                         </span>
                         <span>{node.plugins?.length ?? 0} 插件已装载</span>
                       </div>
                     </div>
                   )
                 })}
+                {sortedDisplayNodes.length > 3 && (
+                  <a
+                    href="#nodes"
+                    className="ov-head-link"
+                    style={{ justifyContent: 'center', paddingTop: 4 }}
+                  >
+                    还有 {sortedDisplayNodes.length - 3} 台节点，查看全部
+                    <ChevronRight />
+                  </a>
+                )}
               </div>
             ) : (
               <Empty
@@ -1329,20 +1556,26 @@ export default function Overview() {
               <div className="ov-stream-list">
                 {data.streams.slice(0, 4).map((s) => {
                   const busy = Boolean(streamBusy[s.id])
-                  const pipeName = data.pipelines.find((p) => p.id === s.pipeline_id)?.name ?? s.pipeline_id
+                  const subtitle = formatStreamSubtitle(s, data.pipelines, data.algorithms)
+                  const disabledNoNode = !s.running && onlineNodes === 0
                   return (
                     <div className={`ov-stream-row ${s.running ? 'is-running' : ''}`} key={s.id}>
                       <span className={`dot ${s.running ? 'pulse' : 'muted'}`} />
-                      <a href="#streams" className="ov-stream-info">
+                      <a href="#streams" className="ov-stream-info" title={subtitle}>
                         <strong>{s.name}</strong>
-                        <small>
-                          {s.algorithm_id} · {pipeName} · {s.fps} FPS
-                        </small>
+                        <small>{subtitle}</small>
                       </a>
                       <button
                         type="button"
                         className={`btn-sm ${s.running ? 'ov-btn-stop' : 'primary'}`}
-                        disabled={busy || (!s.running && onlineNodes === 0)}
+                        disabled={busy || disabledNoNode}
+                        title={
+                          disabledNoNode
+                            ? '当前暂无在线计算节点'
+                            : s.running
+                              ? '停止实时分析'
+                              : '启动实时分析'
+                        }
                         onClick={() => void handleToggleStream(s)}
                       >
                         {busy ? (
@@ -1383,6 +1616,7 @@ export default function Overview() {
                   [
                     ['all', '全部'],
                     ['alert', '告警'],
+                    ['filtered', '已过滤'],
                     ['ok', '正常'],
                     ['error', '失败'],
                   ] as const
@@ -1459,13 +1693,20 @@ export default function Overview() {
         <div className="ov-card-head ov-card-head-flush">
           <div className="ov-card-title-wrap">
             <h2>实时事件流</h2>
-            <Badge tone={liveConnected ? 'success' : 'warning'}>
-              <Radio />
-              {eventsPaused ? '已暂停' : liveConnected ? '实时推送' : '重连中'}
-            </Badge>
+            {effectivePaused ? (
+              <Badge tone="warning">
+                <Pause style={{ width: 12, height: 12 }} />
+                已暂停{pendingEventCount > 0 ? ` · 新增 ${pendingEventCount} 条` : ''}
+              </Badge>
+            ) : (
+              <Badge tone={liveConnected ? 'success' : 'warning'}>
+                <Radio />
+                {liveConnected ? '实时推送' : '重连中'}
+              </Badge>
+            )}
           </div>
 
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
             <div className="ov-pill-tabs" role="tablist" aria-label="事件类型筛选">
               {(
                 [
@@ -1493,15 +1734,23 @@ export default function Overview() {
               type="button"
               className="btn-sm ghost"
               onClick={() => {
-                setEventsPaused((p) => {
-                  if (!p) setFrozenEvents(data.events)
-                  return !p
-                })
+                if (effectivePaused) {
+                  setFrozenEvents(data.events)
+                  setEventsPaused(false)
+                  setOpenEventIds([])
+                } else {
+                  setFrozenEvents(data.events)
+                  setEventsPaused(true)
+                }
               }}
-              title={eventsPaused ? '恢复实时滚动' : '暂停实时刷新以便查看'}
+              title={effectivePaused ? '恢复实时刷新并加载最新事件' : '暂停实时刷新以便查看'}
             >
-              {eventsPaused ? <Play style={{ width: 12, height: 12 }} /> : <Pause style={{ width: 12, height: 12 }} />}
-              {eventsPaused ? '继续' : '暂停'}
+              {effectivePaused ? (
+                <Play style={{ width: 12, height: 12 }} />
+              ) : (
+                <Pause style={{ width: 12, height: 12 }} />
+              )}
+              {effectivePaused ? '继续' : '暂停'}
             </button>
 
             <a href="#logs" className="ov-head-link">
@@ -1510,6 +1759,31 @@ export default function Overview() {
             </a>
           </div>
         </div>
+
+        {effectivePaused && (openEventIds.length > 0 || pendingEventCount > 0) && (
+          <div style={{ padding: '0 18px 10px' }}>
+            <div className="feed-buffer-bar">
+              <span>
+                {openEventIds.length > 0 && !eventsPaused
+                  ? '已展开事件详情，自动暂停刷新以防条目顶飞'
+                  : '已暂停实时事件刷新'}
+                {pendingEventCount > 0 ? ` · 新增 ${pendingEventCount} 条事件` : ''}
+              </span>
+              <button
+                type="button"
+                className="btn-sm primary"
+                onClick={() => {
+                  setFrozenEvents(data.events)
+                  setEventsPaused(false)
+                  setOpenEventIds([])
+                }}
+              >
+                <RefreshCcw style={{ width: 12, height: 12 }} />
+                {pendingEventCount > 0 ? '加载最新并恢复' : '恢复实时'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {visibleEvents.length ? (
           <div>
@@ -1521,7 +1795,21 @@ export default function Overview() {
                 typeof e.data.answer === 'string' ||
                 typeof e.data.description === 'string'
               return (
-                <details className="event-row" key={e.id}>
+                <details
+                  className="event-row"
+                  key={e.id}
+                  open={openEventIds.includes(e.id)}
+                  onToggle={(ev) => {
+                    const isOpen = ev.currentTarget.open
+                    setOpenEventIds((prev) => {
+                      if (isOpen) {
+                        if (!effectivePaused) setFrozenEvents(data.events)
+                        return prev.includes(e.id) ? prev : [...prev, e.id]
+                      }
+                      return prev.filter((id) => id !== e.id)
+                    })
+                  }}
+                >
                   <summary className="event-summary">
                     <Badge tone={meta.tone}>
                       {meta.tone === 'danger' ? (
@@ -1534,7 +1822,9 @@ export default function Overview() {
                       {meta.label}
                     </Badge>
                     <span className="mono-pill">{e.event}</span>
-                    <span className="ov-event-summary">{summary || '点击展开事件载荷'}</span>
+                    <span className="ov-event-summary" title={summary || e.event}>
+                      {summary || '点击展开事件载荷'}
+                    </span>
                     <small className="ov-event-time" title={time(e.created)}>
                       {relativeTime(e.created)}
                     </small>

@@ -1172,26 +1172,77 @@ export async function listWeights(signal?: AbortSignal): Promise<WeightFile[]> {
   return res.weights ?? []
 }
 
-export async function uploadWeight(file: File): Promise<WeightFile> {
-  const res = await fetch('/api/v1/weights?name=' + encodeURIComponent(file.name), {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/octet-stream',
-    },
-    body: file,
-  })
-  const text = await res.text()
-  if (!res.ok) {
-    let error: string | undefined
-    try {
-      error = JSON.parse(text).error?.message
-    } catch {
-      error = text.slice(0, 240)
+export async function uploadWeight(
+  file: File,
+  options?: {
+    onProgress?: (pct: number, loaded: number, total: number) => void
+    signal?: AbortSignal
+  },
+): Promise<WeightFile> {
+  return new Promise<WeightFile>((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/v1/weights?name=' + encodeURIComponent(file.name))
+    xhr.withCredentials = true
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+
+    const onAbort = () => {
+      xhr.abort()
+      reject(new DOMException('上传已取消', 'AbortError'))
     }
-    throw Error(res.status === 401 ? '登录状态已失效，请重新登录' : error || res.statusText)
-  }
-  return JSON.parse(text) as WeightFile
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        reject(new DOMException('上传已取消', 'AbortError'))
+        return
+      }
+      options.signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    const cleanup = () => {
+      options?.signal?.removeEventListener('abort', onAbort)
+    }
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) {
+        const pct = Math.min(100, Math.round((e.loaded / e.total) * 100))
+        options?.onProgress?.(pct, e.loaded, e.total)
+      }
+    }
+
+    xhr.onerror = () => {
+      cleanup()
+      reject(Error('网络异常，权重上传失败'))
+    }
+
+    xhr.onabort = () => {
+      cleanup()
+      reject(new DOMException('上传已取消', 'AbortError'))
+    }
+
+    xhr.onload = () => {
+      cleanup()
+      const text = xhr.responseText || ''
+      if (xhr.status < 200 || xhr.status >= 300) {
+        let error: string | undefined
+        try {
+          error = JSON.parse(text).error?.message
+        } catch {
+          error = text.slice(0, 240)
+        }
+        reject(
+          Error(xhr.status === 401 ? '登录状态已失效，请重新登录' : error || xhr.statusText || '上传失败'),
+        )
+        return
+      }
+      try {
+        options?.onProgress?.(100, file.size, file.size)
+        resolve(JSON.parse(text) as WeightFile)
+      } catch {
+        reject(Error('服务器返回格式异常'))
+      }
+    }
+
+    xhr.send(file)
+  })
 }
 
 export function deleteWeight(name: string) {

@@ -1,17 +1,25 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Eye,
+  EyeOff,
   Filter,
   Image as ImageIcon,
   Layers,
+  LoaderCircle,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   X,
   XCircle,
+  ZoomIn,
 } from 'lucide-react'
 import {
   batchTriageAlerts,
@@ -23,20 +31,38 @@ import {
   type AlertRecord,
   type AlertStats,
 } from './api'
-import { localizeLabel } from './DetectionOverlay'
+import {
+  DEFAULT_OVERLAY_OPTIONS,
+  DetectionOverlay,
+  enrichDetections,
+  localizeLabel,
+} from './DetectionOverlay'
 import { Pagination } from './Pagination'
-import { Badge, Drawer, Empty, relativeTime, time, useConsole } from './ui'
+import {
+  Badge,
+  CopyButton,
+  Drawer,
+  Empty,
+  ImageLightbox,
+  relativeTime,
+  time,
+  useConsole,
+} from './ui'
 
 export function EvidenceImg({
   src,
   alt,
   className,
   style,
+  onClick,
+  onImageLoad,
 }: {
   src?: string
   alt: string
   className?: string
   style?: React.CSSProperties
+  onClick?: (resolvedUrl: string) => void
+  onImageLoad?: (size: { width: number; height: number }) => void
 }) {
   const [blobUrl, setBlobUrl] = useState<string>()
   const [failed, setFailed] = useState(false)
@@ -48,6 +74,7 @@ export function EvidenceImg({
       return
     }
     const ctrl = new AbortController()
+    setBlobUrl(undefined)
     setFailed(false)
     fetchEvidenceUrl(src, ctrl.signal)
       .then((u) => {
@@ -67,7 +94,7 @@ export function EvidenceImg({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          background: 'var(--bg-subtle, rgba(148,163,184,0.12))',
+          background: 'var(--surface-2, rgba(148,163,184,0.12))',
           color: 'var(--muted)',
           fontSize: 12,
           gap: 6,
@@ -83,16 +110,36 @@ export function EvidenceImg({
   if (!blobUrl) {
     return (
       <div
-        className={className}
+        className={`skeleton-box ${className ?? ''}`}
+        aria-label="正在加载证据图"
         style={{
-          background: 'var(--bg-subtle, rgba(148,163,184,0.12))',
+          borderRadius: style?.borderRadius ?? 0,
           ...style,
         }}
       />
     )
   }
 
-  return <img src={blobUrl} alt={alt} className={className} style={style} />
+  return (
+    <img
+      src={blobUrl}
+      alt={alt}
+      className={className}
+      style={{
+        cursor: onClick ? 'zoom-in' : style?.cursor,
+        ...style,
+      }}
+      onClick={onClick ? () => onClick(blobUrl) : undefined}
+      onLoad={(e) => {
+        if (onImageLoad && e.currentTarget.naturalWidth > 0 && e.currentTarget.naturalHeight > 0) {
+          onImageLoad({
+            width: e.currentTarget.naturalWidth,
+            height: e.currentTarget.naturalHeight,
+          })
+        }
+      }}
+    />
+  )
 }
 
 const TRIAGE_BADGE: Record<
@@ -140,8 +187,49 @@ const STATUS_BADGE: Record<
   auto_filtered: { label: '自动拦截归档', tone: 'info' },
 }
 
+const STATUS_FILTERS: readonly { value: string; label: string }[] = [
+  { value: '', label: '全部' },
+  { value: 'pending', label: '待人工处置' },
+  { value: 'confirmed', label: '已人工确认' },
+  { value: 'false_positive', label: '已标误报' },
+  { value: 'ignored', label: '已忽略' },
+]
+
+const TRIAGE_FILTERS: readonly { value: string; label: string }[] = [
+  { value: '', label: '全部' },
+  { value: 'confirmed', label: 'VLM 确认真警' },
+  { value: 'direct_confirmed', label: '高置信直出' },
+  { value: 'filtered', label: 'VLM 过滤' },
+]
+
+const LABEL_PRESETS: readonly { value: string; zh: string }[] = [
+  { value: 'no_helmet', zh: '未戴安全帽' },
+  { value: 'no_vest', zh: '未穿反光衣' },
+  { value: 'fire', zh: '明火' },
+  { value: 'smoke', zh: '烟雾' },
+  { value: 'person', zh: '人员入侵' },
+  { value: 'car', zh: '异常车辆' },
+  { value: 'defect', zh: '表面缺陷' },
+  { value: 'helmet_ok', zh: '已戴安全帽' },
+]
+
+type LightboxState = {
+  src: string
+  alt: string
+  title?: string
+  altSrc?: string
+  altLabel?: string
+  origLabel?: string
+}
+
+function readDeepLinkAlertId(): string {
+  const hash = window.location.hash.replace(/^#/, '')
+  if (!hash.startsWith('alerts/')) return ''
+  return decodeURIComponent(hash.slice('alerts/'.length)).trim()
+}
+
 export default function AlertsPanel() {
-  const { data, notice, navigate } = useConsole()
+  const { data, notice, navigate, confirm } = useConsole()
   const [items, setItems] = useState<AlertRecord[]>([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
@@ -155,21 +243,66 @@ export default function AlertsPanel() {
 
   // Semantic search ("以文搜告警")
   const [searchInput, setSearchInput] = useState('')
+  const [semanticQuery, setSemanticQuery] = useState('')
   const [semanticActive, setSemanticActive] = useState(false)
   const [searching, setSearching] = useState(false)
 
   // Detail drawer & triage form
   const [selected, setSelected] = useState<AlertRecord | null>(null)
   const [evidenceTab, setEvidenceTab] = useState<'full' | 'annotated' | 'strip' | 'crops'>('full')
+  const [showOverlayBoxes, setShowOverlayBoxes] = useState(true)
+  const [hoveredDetKey, setHoveredDetKey] = useState<string | null>(null)
+  const [showAllDets, setShowAllDets] = useState(false)
+  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null)
   const [correctedLabel, setCorrectedLabel] = useState('')
   const [note, setNote] = useState('')
   const [addMemory, setAddMemory] = useState(true)
-  const [submitting, setSubmitting] = useState(false)
+  const [autoAdvance, setAutoAdvance] = useState(true)
 
-  // Batch selection
+  // Per-alert submitting lock & batch lock
+  const [submittingIds, setSubmittingIds] = useState<Set<string>>(new Set())
+  const [submittingAction, setSubmittingAction] = useState<
+    Record<string, 'confirmed' | 'false_positive' | 'ignored'>
+  >({})
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
+  const [batchBusy, setBatchBusy] = useState(false)
 
-  const loadData = useCallback(async () => {
+  // Fullscreen image lightbox
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null)
+
+  const listTopRef = useRef<HTMLDivElement>(null)
+  const reqSeqRef = useRef(0)
+  const deepLinkHandledRef = useRef(false)
+
+  const openDetail = useCallback((alert: AlertRecord) => {
+    setSelected(alert)
+    setCorrectedLabel(alert.human_feedback?.corrected_label ?? '')
+    setNote(alert.human_feedback?.note ?? '')
+    setAddMemory(true)
+    setHoveredDetKey(null)
+    setShowAllDets(false)
+    setNaturalSize(null)
+    const hasInteractiveBoxes =
+      Boolean(alert.evidence?.full) &&
+      (alert.small_model.detections ?? []).some((d) => Array.isArray(d.box) && d.box.length >= 4)
+    if (hasInteractiveBoxes) {
+      setEvidenceTab('full')
+      setShowOverlayBoxes(true)
+    } else if (alert.evidence?.annotated) {
+      setEvidenceTab('annotated')
+      setShowOverlayBoxes(true)
+    } else if (alert.evidence?.full) {
+      setEvidenceTab('full')
+      setShowOverlayBoxes(false)
+    } else if (alert.evidence?.strip) {
+      setEvidenceTab('strip')
+    } else {
+      setEvidenceTab('crops')
+    }
+  }, [])
+
+  const loadStandard = useCallback(async () => {
+    const seq = ++reqSeqRef.current
     setLoading(true)
     try {
       const [listRes, statsRes] = await Promise.all([
@@ -182,131 +315,355 @@ export default function AlertsPanel() {
         }),
         getAlertStats(),
       ])
+      if (seq !== reqSeqRef.current) return
       setItems(listRes.items)
       setTotal(listRes.total)
       setStats(statsRes)
     } catch (e) {
+      if (seq !== reqSeqRef.current) return
       notice(e instanceof Error ? e.message : '加载告警失败', 'error')
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) setLoading(false)
     }
   }, [statusFilter, triageFilter, streamFilter, page, pageSize, notice])
 
-  useEffect(() => {
-    if (!semanticActive) {
-      loadData()
-    }
-  }, [loadData, semanticActive])
+  const loadSemantic = useCallback(
+    async (queryText: string) => {
+      const q = queryText.trim()
+      if (!q) {
+        setSemanticActive(false)
+        setSemanticQuery('')
+        return
+      }
+      const seq = ++reqSeqRef.current
+      setSearching(true)
+      setLoading(true)
+      try {
+        const [res, statsRes] = await Promise.all([
+          searchAlertsSemantic({
+            query: q,
+            top_k: 48,
+            stream_id: streamFilter || undefined,
+            triage_result: triageFilter || undefined,
+            status: statusFilter || undefined,
+          }),
+          getAlertStats(),
+        ])
+        if (seq !== reqSeqRef.current) return
+        setItems(res.items)
+        setTotal(res.total)
+        setStats(statsRes)
+      } catch (err) {
+        if (seq !== reqSeqRef.current) return
+        notice(err instanceof Error ? err.message : '语义检索失败', 'error')
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setSearching(false)
+          setLoading(false)
+        }
+      }
+    },
+    [streamFilter, triageFilter, statusFilter, notice],
+  )
 
-  const runSemanticSearch = async (e?: React.FormEvent) => {
+  useEffect(() => {
+    if (semanticActive && semanticQuery) {
+      void loadSemantic(semanticQuery)
+    } else {
+      void loadStandard()
+    }
+  }, [semanticActive, semanticQuery, loadSemantic, loadStandard])
+
+  // Clear batch selection whenever page, filters, or semantic query changes
+  useEffect(() => {
+    setCheckedIds(new Set())
+  }, [page, pageSize, statusFilter, triageFilter, streamFilter, semanticActive, semanticQuery])
+
+  // Deep link support (#alerts/<alertId>) from DataFlywheel
+  useEffect(() => {
+    if (deepLinkHandledRef.current || loading) return
+    const targetId = readDeepLinkAlertId()
+    if (!targetId) {
+      deepLinkHandledRef.current = true
+      return
+    }
+    const found = items.find((it) => it.id === targetId)
+    if (found) {
+      deepLinkHandledRef.current = true
+      openDetail(found)
+      return
+    }
+    deepLinkHandledRef.current = true
+    listAlerts({ q: targetId, page: 1, page_size: 20 })
+      .then((res) => {
+        const exact = res.items.find((it) => it.id === targetId) ?? res.items[0]
+        if (exact) openDetail(exact)
+      })
+      .catch(() => {
+        // Ignore deep-link lookup failure silently
+      })
+  }, [items, loading, openDetail])
+
+  const handleSearchSubmit = (e?: React.FormEvent) => {
     e?.preventDefault()
     const q = searchInput.trim()
     if (!q) {
       setSemanticActive(false)
+      setSemanticQuery('')
+      setPage(1)
       return
     }
-    setSearching(true)
-    try {
-      const res = await searchAlertsSemantic({
-        query: q,
-        top_k: 48,
-        stream_id: streamFilter || undefined,
-        triage_result: triageFilter || undefined,
-        status: statusFilter || undefined,
-      })
-      setItems(res.items)
-      setTotal(res.total)
+    setCheckedIds(new Set())
+    if (semanticActive && semanticQuery === q) {
+      void loadSemantic(q)
+    } else {
+      setSemanticQuery(q)
       setSemanticActive(true)
-    } catch (err) {
-      notice(err instanceof Error ? err.message : '语义检索失败', 'error')
-    } finally {
-      setSearching(false)
     }
   }
 
   const clearSearch = () => {
     setSearchInput('')
+    setSemanticQuery('')
     setSemanticActive(false)
     setPage(1)
   }
 
-  const openDetail = (alert: AlertRecord) => {
-    setSelected(alert)
-    setCorrectedLabel(alert.human_feedback?.corrected_label ?? '')
-    setNote(alert.human_feedback?.note ?? '')
-    setAddMemory(true)
-    if (alert.evidence?.annotated) setEvidenceTab('annotated')
-    else if (alert.evidence?.full) setEvidenceTab('full')
-    else if (alert.evidence?.strip) setEvidenceTab('strip')
-    else setEvidenceTab('crops')
+  const handleRefresh = () => {
+    if (semanticActive && semanticQuery) {
+      void loadSemantic(semanticQuery)
+    } else {
+      void loadStandard()
+    }
   }
+
+  const resetAllFilters = () => {
+    setStatusFilter('')
+    setTriageFilter('')
+    setStreamFilter('')
+    setPage(1)
+  }
+
+  const selectedIndex = useMemo(
+    () => (selected ? items.findIndex((it) => it.id === selected.id) : -1),
+    [selected, items],
+  )
+
+  const goPrevAlert = useCallback(() => {
+    if (selectedIndex > 0) {
+      openDetail(items[selectedIndex - 1])
+    }
+  }, [selectedIndex, items, openDetail])
+
+  const goNextAlert = useCallback(() => {
+    if (selectedIndex >= 0 && selectedIndex < items.length - 1) {
+      openDetail(items[selectedIndex + 1])
+    }
+  }, [selectedIndex, items, openDetail])
 
   const handleTriage = useCallback(
     async (
       alert: AlertRecord,
       verdict: 'confirmed' | 'false_positive' | 'ignored',
-      extra?: { corrected_label?: string; note?: string; add_to_negative_memory?: boolean },
+      extra?: {
+        corrected_label?: string
+        note?: string
+        add_to_negative_memory?: boolean
+        fromDrawer?: boolean
+      },
     ) => {
-      setSubmitting(true)
+      if (submittingIds.has(alert.id)) return
+
+      // Compute next candidate before mutating list
+      const curIdx = items.findIndex((it) => it.id === alert.id)
+      const willRemoveFromPending = statusFilter === 'pending'
+      const nextCandidate =
+        curIdx >= 0
+          ? willRemoveFromPending
+            ? items[curIdx + 1] ?? items[curIdx - 1] ?? null
+            : items[curIdx + 1] ?? null
+          : null
+
+      setSubmittingIds((prev) => {
+        const next = new Set(prev)
+        next.add(alert.id)
+        return next
+      })
+      setSubmittingAction((prev) => ({ ...prev, [alert.id]: verdict }))
+
       try {
         const updated = await triageAlert(alert.id, {
           verdict,
-          corrected_label: extra?.corrected_label || undefined,
-          note: extra?.note || undefined,
+          corrected_label: extra?.corrected_label?.trim() || undefined,
+          note: extra?.note?.trim() || undefined,
           add_to_negative_memory: extra?.add_to_negative_memory ?? true,
         })
-        setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
-        setSelected((cur) => (cur?.id === updated.id ? updated : cur))
+
+        if (willRemoveFromPending) {
+          setItems((prev) => prev.filter((it) => it.id !== updated.id))
+          setTotal((t) => Math.max(0, t - 1))
+          setCheckedIds((prev) => {
+            if (!prev.has(updated.id)) return prev
+            const next = new Set(prev)
+            next.delete(updated.id)
+            return next
+          })
+        } else {
+          setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
+        }
+
+        if (extra?.fromDrawer && autoAdvance) {
+          if (nextCandidate) {
+            openDetail(nextCandidate)
+          } else if (willRemoveFromPending) {
+            setSelected(null)
+          } else {
+            setSelected(updated)
+          }
+        } else {
+          setSelected((cur) => (cur?.id === updated.id ? updated : cur))
+        }
+
         const nextStats = await getAlertStats()
         setStats(nextStats)
-        notice(
+
+        const baseMsg =
           verdict === 'false_positive'
             ? '已标记为误报，样本已沉淀至数据飞轮并更新防误报记忆'
             : verdict === 'confirmed'
               ? '已确认真警，样本已归档至数据飞轮'
-              : '已忽略该条告警',
-          'success',
-        )
+              : '已忽略该条告警'
+        const tailMsg =
+          extra?.fromDrawer && autoAdvance && !nextCandidate && willRemoveFromPending
+            ? '（本页待处置告警已全部复核完成）'
+            : ''
+        notice(`${baseMsg}${tailMsg}`, 'success')
       } catch (err) {
         notice(err instanceof Error ? err.message : '处置失败', 'error')
       } finally {
-        setSubmitting(false)
+        setSubmittingIds((prev) => {
+          const next = new Set(prev)
+          next.delete(alert.id)
+          return next
+        })
+        setSubmittingAction((prev) => {
+          const next = { ...prev }
+          delete next[alert.id]
+          return next
+        })
       }
     },
-    [notice],
+    [submittingIds, items, statusFilter, autoAdvance, openDetail, notice],
   )
 
   const handleBatch = async (verdict: 'confirmed' | 'false_positive' | 'ignored') => {
     const ids = Array.from(checkedIds)
-    if (!ids.length) return
+    if (!ids.length || batchBusy) return
+
+    const verdictText =
+      verdict === 'confirmed'
+        ? '确认真警'
+        : verdict === 'false_positive'
+          ? '标为误报'
+          : '忽略'
+
+    if (ids.length >= 3) {
+      const ok = await confirm({
+        title: `批量${verdictText}`,
+        message: `确定要将已勾选的 ${ids.length} 条告警批量${verdictText}吗？`,
+        impacts:
+          verdict === 'false_positive'
+            ? [
+                `共 ${ids.length} 条告警状态将更新为「人工标为误报」`,
+                '对应抓拍证据将作为负样本沉淀至数据飞轮',
+              ]
+            : verdict === 'confirmed'
+              ? [
+                  `共 ${ids.length} 条告警状态将更新为「人工确认真警」`,
+                  '对应抓拍证据将作为正样本归档至数据飞轮',
+                ]
+              : [`共 ${ids.length} 条告警将标记为「已忽略」`],
+        confirmText: `确认批量${verdictText}`,
+        tone: verdict === 'confirmed' ? 'warning' : 'primary',
+      })
+      if (!ok) return
+    }
+
+    setBatchBusy(true)
     try {
       const res = await batchTriageAlerts({ ids, verdict })
       setCheckedIds(new Set())
-      notice(`已批量处置 ${res.updated} 条告警`, 'success')
-      loadData()
+      notice(`已批量${verdictText} ${res.updated} 条告警`, 'success')
+      if (semanticActive && semanticQuery) {
+        await loadSemantic(semanticQuery)
+      } else {
+        await loadStandard()
+      }
     } catch (err) {
       notice(err instanceof Error ? err.message : '批量处置失败', 'error')
+    } finally {
+      setBatchBusy(false)
     }
   }
 
-  // Keyboard shortcuts while detail drawer is open (1=confirm, 2=false_positive, 3=ignore)
+  // Keyboard shortcuts while detail drawer is open
+  // 1=confirm, 2=false_positive, 3=ignore, ArrowLeft/k=prev, ArrowRight/j=next
   useEffect(() => {
-    if (!selected) return
+    if (!selected || lightbox) return
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || submitting) return
-      if (e.key === '1') handleTriage(selected, 'confirmed', { corrected_label: correctedLabel, note })
-      else if (e.key === '2')
-        handleTriage(selected, 'false_positive', {
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+      const el = e.target as HTMLElement | null
+      const tag = el?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) {
+        return
+      }
+      if (e.key === 'ArrowLeft' || e.key === 'k' || e.key === 'K') {
+        e.preventDefault()
+        goPrevAlert()
+        return
+      }
+      if (e.key === 'ArrowRight' || e.key === 'j' || e.key === 'J') {
+        e.preventDefault()
+        goNextAlert()
+        return
+      }
+      if (submittingIds.has(selected.id)) return
+      if (e.key === '1') {
+        e.preventDefault()
+        void handleTriage(selected, 'confirmed', {
+          corrected_label: correctedLabel,
+          note,
+          fromDrawer: true,
+        })
+      } else if (e.key === '2') {
+        e.preventDefault()
+        void handleTriage(selected, 'false_positive', {
           corrected_label: correctedLabel,
           note,
           add_to_negative_memory: addMemory,
+          fromDrawer: true,
         })
-      else if (e.key === '3') handleTriage(selected, 'ignored', { note })
+      } else if (e.key === '3') {
+        e.preventDefault()
+        void handleTriage(selected, 'ignored', {
+          note,
+          fromDrawer: true,
+        })
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [selected, correctedLabel, note, addMemory, submitting, handleTriage])
+  }, [
+    selected,
+    lightbox,
+    correctedLabel,
+    note,
+    addMemory,
+    submittingIds,
+    handleTriage,
+    goPrevAlert,
+    goNextAlert,
+  ])
 
   const toggleCheck = (id: string) => {
     setCheckedIds((prev) => {
@@ -317,63 +674,262 @@ export default function AlertsPanel() {
     })
   }
 
+  const allPageChecked = items.length > 0 && items.every((it) => checkedIds.has(it.id))
+  const toggleSelectAllPage = () => {
+    if (allPageChecked) {
+      setCheckedIds(new Set())
+    } else {
+      setCheckedIds(new Set(items.map((it) => it.id)))
+    }
+  }
+
   const primaryThumb = (a: AlertRecord) =>
     a.evidence?.annotated || a.evidence?.full || a.evidence?.strip || a.evidence?.crops?.[0]
 
+  // Enrich detections for interactive DetectionOverlay inside drawer
+  const drawerFrameW = selected?.small_model.frame_width || naturalSize?.width || 0
+  const drawerFrameH = selected?.small_model.frame_height || naturalSize?.height || 0
+  const enrichedDrawerDets = useMemo(() => {
+    if (!selected) return []
+    const rawDets = selected.small_model.detections ?? []
+    if (!rawDets.length) return []
+    return enrichDetections(rawDets, drawerFrameW || 1280, drawerFrameH || 720)
+  }, [selected, drawerFrameW, drawerFrameH])
+
+  const hasBoxCoords = useMemo(
+    () => enrichedDrawerDets.some((d) => Array.isArray(d.box) && d.box.length >= 4),
+    [enrichedDrawerDets],
+  )
+
+  const overlayOptions = useMemo(
+    () => ({
+      ...DEFAULT_OVERLAY_OPTIONS,
+      showBoxes:
+        evidenceTab === 'full'
+          ? showOverlayBoxes
+          : evidenceTab === 'annotated' && Boolean(hoveredDetKey),
+      showSizeArea: false,
+      showCoords: false,
+    }),
+    [evidenceTab, showOverlayBoxes, hoveredDetKey],
+  )
+
+  const overlayDetections = useMemo(() => {
+    if (evidenceTab === 'annotated' && hoveredDetKey) {
+      return enrichedDrawerDets.filter((d) => d.boxKey === hoveredDetKey)
+    }
+    return enrichedDrawerDets
+  }, [evidenceTab, hoveredDetKey, enrichedDrawerDets])
+
+  const openMainLightbox = async () => {
+    if (!selected) return
+    const titleBase = `${selected.stream_name || selected.pipeline_id} · ${time(selected.created)}`
+    try {
+      if (evidenceTab === 'strip' && selected.evidence?.strip) {
+        const url = await fetchEvidenceUrl(selected.evidence.strip)
+        setLightbox({ src: url, alt: '时序 3 帧', title: `${titleBase}（时序 3 帧）` })
+        return
+      }
+      const fullPath = selected.evidence?.full
+      const annPath = selected.evidence?.annotated
+      if (fullPath && annPath) {
+        const [fullUrl, annUrl] = await Promise.all([
+          fetchEvidenceUrl(fullPath),
+          fetchEvidenceUrl(annPath),
+        ])
+        if (evidenceTab === 'annotated' || showOverlayBoxes) {
+          setLightbox({
+            src: fullUrl,
+            altSrc: annUrl,
+            origLabel: '全景原图',
+            altLabel: '标注框图',
+            alt: '告警证据图',
+            title: titleBase,
+          })
+        } else {
+          setLightbox({
+            src: annUrl,
+            altSrc: fullUrl,
+            origLabel: '标注框图',
+            altLabel: '全景原图',
+            alt: '告警证据图',
+            title: titleBase,
+          })
+        }
+        return
+      }
+      const singlePath =
+        evidenceTab === 'annotated' ? annPath || fullPath : fullPath || annPath
+      if (singlePath) {
+        const url = await fetchEvidenceUrl(singlePath)
+        setLightbox({ src: url, alt: '告警证据图', title: titleBase })
+      }
+    } catch {
+      notice('证据大图加载失败', 'error')
+    }
+  }
+
+  const openCropLightbox = async (cropPath: string, idx: number) => {
+    if (!selected) return
+    try {
+      const url = await fetchEvidenceUrl(cropPath)
+      setLightbox({
+        src: url,
+        alt: `目标特写 ${idx + 1}`,
+        title: `${selected.stream_name || selected.pipeline_id} · 目标特写 #${idx + 1}`,
+      })
+    } catch {
+      notice('特写图加载失败', 'error')
+    }
+  }
+
+  const handleToggleOverlayBoxes = () => {
+    if (!selected) return
+    if (evidenceTab === 'annotated') {
+      if (selected.evidence?.full) {
+        setEvidenceTab('full')
+        setShowOverlayBoxes(false)
+      }
+      return
+    }
+    if (evidenceTab === 'full') {
+      if (hasBoxCoords) {
+        setShowOverlayBoxes((v) => !v)
+      } else if (selected.evidence?.annotated) {
+        setEvidenceTab('annotated')
+        setShowOverlayBoxes(true)
+      }
+    }
+  }
+
+  const isHighRiskPending = statusFilter === 'pending' && triageFilter === 'confirmed'
+  const hasAnyFilter = Boolean(statusFilter || triageFilter || streamFilter)
+  const selectedSubmitting = selected ? submittingIds.has(selected.id) : false
+  const selectedDetections = selected?.small_model.detections ?? []
+  const visibleDetections = showAllDets ? selectedDetections : selectedDetections.slice(0, 5)
+
+  const kpiCards = [
+    {
+      key: 'all',
+      title: '小模型初筛总量',
+      value: (stats?.screened ?? 0).toLocaleString(),
+      sub: `高置信直出 ${stats?.direct_confirmed ?? 0} · 规则过滤 ${stats?.rule_filtered ?? 0}`,
+      active: !statusFilter && !triageFilter,
+      tooltip: '点击查看全部告警',
+      onClick: () => {
+        setStatusFilter('')
+        setTriageFilter('')
+        setPage(1)
+      },
+    },
+    {
+      key: 'vlm_confirmed',
+      title: 'VLM 大模型复核',
+      value: (stats?.vlm_reviewed ?? 0).toLocaleString(),
+      sub: `平均耗时 ${stats?.avg_vlm_latency_ms ?? 0} ms · ${(stats?.vlm_tokens_total ?? 0).toLocaleString()} tokens`,
+      active: triageFilter === 'confirmed' && !statusFilter,
+      tooltip: '点击筛选 VLM 确认真警',
+      onClick: () => {
+        setStatusFilter('')
+        setTriageFilter('confirmed')
+        setPage(1)
+      },
+    },
+    {
+      key: 'vlm_filtered',
+      title: 'VLM 拦截误报（降误报率）',
+      value: (
+        <>
+          {stats?.vlm_filtered ?? 0}{' '}
+          <span style={{ fontSize: 14, fontWeight: 600 }}>
+            ({stats?.false_positive_reduction_rate ?? 0}%)
+          </span>
+        </>
+      ),
+      valueColor: 'var(--ok, #10b981)',
+      sub: `困难样本 ${stats?.feedback_samples ?? 0} · 防误报规则 ${stats?.negative_memories ?? 0}`,
+      active: triageFilter === 'filtered' && !statusFilter,
+      tooltip: '点击筛选 VLM 过滤拦截记录',
+      onClick: () => {
+        setStatusFilter('')
+        setTriageFilter('filtered')
+        setPage(1)
+      },
+    },
+    {
+      key: 'pending',
+      title: '待人工复核处置',
+      value: String(stats?.pending ?? 0),
+      valueColor: (stats?.pending ?? 0) > 0 ? 'var(--warn, #f59e0b)' : undefined,
+      sub: `人工确认 ${stats?.human_confirmed ?? 0} · 人工误报 ${stats?.human_false_positive ?? 0}`,
+      active: statusFilter === 'pending' && !triageFilter,
+      tooltip: '点击筛选待人工处置告警',
+      onClick: () => {
+        setStatusFilter('pending')
+        setTriageFilter('')
+        setPage(1)
+      },
+    },
+  ]
+
   return (
     <div className="stack">
-      {/* Funnel KPI strip */}
+      {/* Funnel KPI strip — interactive filter triggers */}
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))',
           gap: 12,
         }}
       >
-        <div className="surface" style={{ padding: '14px 16px' }}>
-          <div className="muted" style={{ fontSize: 12 }}>小模型初筛总量</div>
-          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>
-            {(stats?.screened ?? 0).toLocaleString()}
+        {kpiCards.map((card) => (
+          <div
+            key={card.key}
+            role="button"
+            tabIndex={0}
+            title={card.tooltip}
+            className="surface"
+            onClick={card.onClick}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                card.onClick()
+              }
+            }}
+            style={{
+              padding: '14px 16px',
+              cursor: 'pointer',
+              borderColor: card.active ? 'var(--accent)' : undefined,
+              boxShadow: card.active ? '0 0 0 2px var(--accent-soft)' : undefined,
+              transition: 'border-color 150ms var(--ease), box-shadow 150ms var(--ease)',
+            }}
+          >
+            <div className="row-between" style={{ gap: 6 }}>
+              <span className="muted" style={{ fontSize: 12 }}>
+                {card.title}
+              </span>
+              {card.active && <Badge tone="info">当前</Badge>}
+            </div>
+            <div
+              style={{
+                fontSize: 24,
+                fontWeight: 700,
+                marginTop: 4,
+                color: card.valueColor,
+              }}
+            >
+              {card.value}
+            </div>
+            <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+              {card.sub}
+            </div>
           </div>
-          <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
-            高置信直出 {stats?.direct_confirmed ?? 0} · 规则过滤 {stats?.rule_filtered ?? 0}
-          </div>
-        </div>
-        <div className="surface" style={{ padding: '14px 16px' }}>
-          <div className="muted" style={{ fontSize: 12 }}>VLM 大模型复核</div>
-          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>
-            {(stats?.vlm_reviewed ?? 0).toLocaleString()}
-          </div>
-          <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
-            平均耗时 {stats?.avg_vlm_latency_ms ?? 0} ms · {(stats?.vlm_tokens_total ?? 0).toLocaleString()} tokens
-          </div>
-        </div>
-        <div className="surface" style={{ padding: '14px 16px' }}>
-          <div className="muted" style={{ fontSize: 12 }}>VLM 拦截误报（降误报率）</div>
-          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 4, color: 'var(--success, #10b981)' }}>
-            {stats?.vlm_filtered ?? 0}{' '}
-            <span style={{ fontSize: 14, fontWeight: 600 }}>
-              ({stats?.false_positive_reduction_rate ?? 0}%)
-            </span>
-          </div>
-          <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
-            困难样本 {stats?.feedback_samples ?? 0}
-          </div>
-        </div>
-        <div className="surface" style={{ padding: '14px 16px' }}>
-          <div className="muted" style={{ fontSize: 12 }}>待人工复核处置</div>
-          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 4, color: (stats?.pending ?? 0) > 0 ? 'var(--warning, #f59e0b)' : undefined }}>
-            {stats?.pending ?? 0}
-          </div>
-          <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
-            人工确认 {stats?.human_confirmed ?? 0} · 人工误报 {stats?.human_false_positive ?? 0}
-          </div>
-        </div>
+        ))}
       </div>
 
-      {/* Semantic Search ("以文搜告警") + Filters */}
-      <section className="surface stack" style={{ gap: 12 }}>
-        <form onSubmit={runSemanticSearch} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+      {/* Semantic Search ("以文搜告警") + Orthogonal 2D Filters */}
+      <section ref={listTopRef} className="surface stack" style={{ gap: 12 }}>
+        <form onSubmit={handleSearchSubmit} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
           <div style={{ position: 'relative', flex: '1 1 320px' }}>
             <Search
               size={15}
@@ -383,22 +939,48 @@ export default function AlertsPanel() {
                 top: '50%',
                 transform: 'translateY(-50%)',
                 color: 'var(--muted)',
+                pointerEvents: 'none',
               }}
             />
             <input
               type="text"
               value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value
+                setSearchInput(val)
+                if (!val.trim() && semanticActive) {
+                  setSemanticActive(false)
+                  setSemanticQuery('')
+                  setPage(1)
+                }
+              }}
               placeholder="以文搜告警：输入自然语言场景描述，如「车间未戴安全帽」「夜间东门人员入侵」「烟火」…"
-              style={{ width: '100%', paddingLeft: 34 }}
+              style={{ width: '100%', paddingLeft: 34, paddingRight: searchInput ? 32 : 12 }}
             />
+            {searchInput && (
+              <button
+                type="button"
+                className="icon-btn btn-sm"
+                aria-label="清空搜索词"
+                title="清空搜索词"
+                onClick={clearSearch}
+                style={{
+                  position: 'absolute',
+                  right: 4,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                }}
+              >
+                <X size={13} />
+              </button>
+            )}
           </div>
           <button type="submit" className="primary btn-sm" disabled={searching}>
-            <Sparkles size={14} />
+            {searching ? <LoaderCircle size={14} className="animate-spin" /> : <Sparkles size={14} />}
             {searching ? '语义检索中…' : '以文搜告警'}
           </button>
           {semanticActive && (
-            <button type="button" className="ghost btn-sm" onClick={clearSearch}>
+            <button type="button" className="btn-sm" onClick={clearSearch}>
               <X size={14} />
               退出检索
             </button>
@@ -411,103 +993,218 @@ export default function AlertsPanel() {
             <Layers size={14} />
             数据飞轮 ({stats?.feedback_samples ?? 0})
           </button>
-          <button type="button" className="ghost btn-sm" onClick={loadData}>
-            <RefreshCw size={14} />
+          <button
+            type="button"
+            className="ghost btn-sm"
+            onClick={handleRefresh}
+            disabled={loading}
+          >
+            <RefreshCw size={14} className={loading ? 'animate-spin' : undefined} />
             刷新
           </button>
         </form>
 
-        <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-            <Filter size={14} className="muted" />
-            {(
-              [
-                ['', '', '全部'],
-                ['pending', '', '待人工处置'],
-                ['', 'confirmed', 'VLM 确认真警'],
-                ['', 'filtered', 'VLM 拦截误报'],
-                ['', 'direct_confirmed', '高置信直出'],
-                ['confirmed', '', '人工确认'],
-                ['false_positive', '', '人工误报'],
-              ] as const
-            ).map(([st, tr, lbl]) => {
-              const active = statusFilter === st && triageFilter === tr
-              return (
-                <button
-                  key={lbl}
-                  type="button"
-                  className={active ? 'primary btn-sm' : 'ghost btn-sm'}
-                  onClick={() => {
-                    setStatusFilter(st)
-                    setTriageFilter(tr)
-                    setSemanticActive(false)
-                    setPage(1)
+        {/* Orthogonal Filter Row 1: Quick preset + Status + Stream + Select All */}
+        <div className="stack" style={{ gap: 8 }}>
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <Filter size={14} className="muted" />
+              <button
+                type="button"
+                className={isHighRiskPending ? 'accent-btn btn-sm pill' : 'btn-sm pill'}
+                title="一键组合筛选：VLM 确认真警 + 待人工处置"
+                onClick={() => {
+                  if (isHighRiskPending) {
+                    setStatusFilter('')
+                    setTriageFilter('')
+                  } else {
+                    setStatusFilter('pending')
+                    setTriageFilter('confirmed')
+                  }
+                  setPage(1)
+                }}
+              >
+                <ShieldAlert size={13} />
+                高危待复核
+              </button>
+
+              <span className="muted" style={{ fontSize: 12, marginLeft: 4 }}>
+                处置状态：
+              </span>
+              {STATUS_FILTERS.map((f) => {
+                const active = statusFilter === f.value
+                return (
+                  <button
+                    key={`st-${f.value || 'all'}`}
+                    type="button"
+                    className={active ? 'primary btn-sm pill' : 'ghost btn-sm pill'}
+                    onClick={() => {
+                      setStatusFilter(f.value)
+                      setPage(1)
+                    }}
+                  >
+                    {f.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <select
+                aria-label="按视频流点位筛选"
+                value={streamFilter}
+                onChange={(e) => {
+                  setStreamFilter(e.target.value)
+                  setPage(1)
+                }}
+                style={{ minWidth: 160 }}
+              >
+                <option value="">全部视频流点位</option>
+                {data.streams.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+
+              {items.length > 0 && (
+                <label
+                  className="row"
+                  style={{
+                    gap: 6,
+                    fontSize: 12.5,
+                    cursor: 'pointer',
+                    padding: '4px 10px',
+                    borderRadius: 8,
+                    border: '1px solid var(--sep)',
+                    background: allPageChecked ? 'var(--accent-soft)' : 'var(--surface-2)',
                   }}
                 >
-                  {lbl}
-                </button>
-              )
-            })}
+                  <input
+                    type="checkbox"
+                    checked={allPageChecked}
+                    onChange={toggleSelectAllPage}
+                  />
+                  <span>全选本页 ({items.length})</span>
+                </label>
+              )}
+            </div>
           </div>
 
-          <div className="row" style={{ gap: 8 }}>
-            <select
-              value={streamFilter}
-              onChange={(e) => {
-                setStreamFilter(e.target.value)
-                setSemanticActive(false)
-                setPage(1)
-              }}
-              style={{ minWidth: 150 }}
-            >
-              <option value="">全部视频流点位</option>
-              {data.streams.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
-            </select>
+          {/* Orthogonal Filter Row 2: AI Triage Result */}
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span className="muted" style={{ fontSize: 12, paddingLeft: 20 }}>
+                AI 结论：
+              </span>
+              {TRIAGE_FILTERS.map((f) => {
+                const active = triageFilter === f.value
+                return (
+                  <button
+                    key={`tr-${f.value || 'all'}`}
+                    type="button"
+                    className={active ? 'primary btn-sm pill' : 'ghost btn-sm pill'}
+                    onClick={() => {
+                      setTriageFilter(f.value)
+                      setPage(1)
+                    }}
+                  >
+                    {f.label}
+                  </button>
+                )
+              })}
+              {hasAnyFilter && (
+                <button
+                  type="button"
+                  className="ghost btn-sm"
+                  onClick={resetAllFilters}
+                  style={{ marginLeft: 4 }}
+                >
+                  <RotateCcw size={12} /> 重置筛选
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
+        {/* Semantic Search Active Hit Banner */}
+        {semanticActive && (
+          <div
+            className="row-between"
+            style={{
+              padding: '9px 12px',
+              borderRadius: 10,
+              background: 'var(--accent-soft)',
+              border: '1px solid rgba(61, 90, 254, 0.25)',
+              flexWrap: 'wrap',
+              gap: 8,
+            }}
+          >
+            <div className="row" style={{ gap: 8, fontSize: 13 }}>
+              <Sparkles size={15} style={{ color: 'var(--accent)' }} />
+              <span>
+                以文搜告警「<strong>{semanticQuery}</strong>」共命中{' '}
+                <strong>{total}</strong> 条记录
+                {hasAnyFilter ? '（已叠加当前筛选条件）' : ''}
+              </span>
+            </div>
+            <button type="button" className="ghost btn-sm" onClick={clearSearch}>
+              <X size={13} /> 退出语义检索
+            </button>
+          </div>
+        )}
+
+        {/* Batch Triage Bar */}
         {checkedIds.size > 0 && (
           <div
             className="row-between"
             style={{
               padding: '8px 12px',
-              borderRadius: 8,
-              background: 'rgba(61, 90, 254, 0.08)',
+              borderRadius: 10,
+              background: 'var(--accent-soft)',
+              border: '1px solid rgba(61, 90, 254, 0.2)',
+              flexWrap: 'wrap',
+              gap: 8,
             }}
           >
-            <span style={{ fontSize: 13 }}>已勾选 {checkedIds.size} 条告警</span>
-            <div className="row" style={{ gap: 6 }}>
+            <span style={{ fontSize: 13, fontWeight: 500 }}>
+              已勾选 <strong>{checkedIds.size}</strong> 条告警
+              {checkedIds.size >= 3 ? '（批量提交前将弹窗确认）' : ''}
+            </span>
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
               <button
                 type="button"
                 className="btn-sm"
-                onClick={() => handleBatch('confirmed')}
+                disabled={batchBusy}
+                onClick={() => void handleBatch('confirmed')}
               >
-                <CheckCircle2 size={14} /> 批量确认真警
+                {batchBusy ? <LoaderCircle size={13} className="animate-spin" /> : <CheckCircle2 size={14} />}
+                批量确认真警
               </button>
               <button
                 type="button"
                 className="btn-sm"
-                onClick={() => handleBatch('false_positive')}
+                disabled={batchBusy}
+                onClick={() => void handleBatch('false_positive')}
               >
-                <ShieldCheck size={14} /> 批量标为误报
+                {batchBusy ? <LoaderCircle size={13} className="animate-spin" /> : <ShieldCheck size={14} />}
+                批量标为误报
               </button>
               <button
                 type="button"
                 className="ghost btn-sm"
-                onClick={() => handleBatch('ignored')}
+                disabled={batchBusy}
+                onClick={() => void handleBatch('ignored')}
               >
                 批量忽略
               </button>
               <button
                 type="button"
                 className="ghost btn-sm"
+                disabled={batchBusy}
                 onClick={() => setCheckedIds(new Set())}
               >
-                取消
+                取消选择
               </button>
             </div>
           </div>
@@ -516,21 +1213,53 @@ export default function AlertsPanel() {
 
       {/* Alert Cards Grid */}
       {loading ? (
-        <section className="surface" style={{ padding: 40, textAlign: 'center' }}>
-          <span className="muted">加载告警证据中…</span>
-        </section>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
+            gap: 14,
+          }}
+        >
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <div key={idx} className="surface" style={{ padding: 0, overflow: 'hidden' }}>
+              <div className="skeleton-box" style={{ height: 172, borderRadius: 0 }} />
+              <div style={{ padding: '12px 14px' }} className="stack">
+                <div className="skeleton-box" style={{ height: 16, width: '68%' }} />
+                <div className="skeleton-box" style={{ height: 14, width: '90%' }} />
+                <div className="skeleton-box" style={{ height: 32, width: '100%' }} />
+              </div>
+            </div>
+          ))}
+        </div>
       ) : items.length === 0 ? (
         <section className="surface">
           <Empty
-            title={semanticActive ? '未检索到匹配的告警事件' : '暂无视觉告警记录'}
+            title={semanticActive ? '未检索到匹配的告警事件' : '暂无符合条件的视觉告警'}
+            description={
+              semanticActive
+                ? '可尝试换用更简洁的场景描述，或放宽右侧筛选条件'
+                : hasAnyFilter
+                  ? '当前筛选组合下没有告警记录，可重置筛选查看全部'
+                  : '启动视频流分析任务后，触发的异常告警将汇集于此'
+            }
             action={
-              <button
-                type="button"
-                className="primary btn-sm"
-                onClick={() => navigate('#streams')}
-              >
-                前往视频流
-              </button>
+              semanticActive ? (
+                <button type="button" className="primary btn-sm" onClick={clearSearch}>
+                  退出语义检索
+                </button>
+              ) : hasAnyFilter ? (
+                <button type="button" className="primary btn-sm" onClick={resetAllFilters}>
+                  重置筛选条件
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="primary btn-sm"
+                  onClick={() => navigate('#streams')}
+                >
+                  前往视频流
+                </button>
+              )
             }
           />
         </section>
@@ -547,6 +1276,10 @@ export default function AlertsPanel() {
               const tMeta = TRIAGE_BADGE[a.triage_result] ?? TRIAGE_BADGE.screened
               const sMeta = STATUS_BADGE[a.status] ?? STATUS_BADGE.pending
               const checked = checkedIds.has(a.id)
+              const busy = submittingIds.has(a.id)
+              const busyKind = submittingAction[a.id]
+              const isConfirmed = a.status === 'confirmed'
+              const isFalsePos = a.status === 'false_positive'
               const labels = Array.from(
                 new Set((a.small_model.detections ?? []).map((d) => localizeLabel(d.label))),
               ).slice(0, 3)
@@ -587,6 +1320,7 @@ export default function AlertsPanel() {
                     >
                       <input
                         type="checkbox"
+                        aria-label={`选择告警 ${a.stream_name || a.id}`}
                         checked={checked}
                         onChange={() => toggleCheck(a.id)}
                       />
@@ -618,30 +1352,51 @@ export default function AlertsPanel() {
                         含 3 帧时序
                       </span>
                     )}
-                    {a.search_score !== undefined && (
+                    {typeof a.search_score === 'number' && (
                       <span
                         style={{
                           position: 'absolute',
                           bottom: 8,
                           right: 8,
                           fontSize: 11,
-                          padding: '2px 7px',
+                          fontWeight: 600,
+                          padding: '2px 8px',
                           borderRadius: 999,
-                          background: 'rgba(61,90,254,0.88)',
+                          background: 'rgba(61,90,254,0.9)',
                           color: '#fff',
                         }}
                       >
-                        语义匹配
+                        匹配 {Math.min(100, Math.max(0, Math.round(a.search_score * 100)))}%
                       </span>
                     )}
                   </div>
 
-                  <div style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 8, flex: 1 }}>
+                  <div
+                    style={{
+                      padding: '12px 14px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                      flex: 1,
+                    }}
+                  >
                     <div className="row-between" style={{ gap: 6 }}>
-                      <strong style={{ fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <strong
+                        style={{
+                          fontSize: 14,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                        title={a.stream_name || a.pipeline_id}
+                      >
                         {a.stream_name || a.pipeline_id}
                       </strong>
-                      <span className="muted" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
+                      <span
+                        className="muted"
+                        style={{ fontSize: 11, whiteSpace: 'nowrap' }}
+                        title={time(a.created)}
+                      >
                         {relativeTime(a.created)}
                       </span>
                     </div>
@@ -665,7 +1420,7 @@ export default function AlertsPanel() {
                         margin: 0,
                         fontSize: 12.5,
                         lineHeight: 1.5,
-                        color: 'var(--text-secondary, var(--muted))',
+                        color: 'var(--ink-2, var(--muted))',
                         display: '-webkit-box',
                         WebkitLineClamp: 2,
                         WebkitBoxOrient: 'vertical',
@@ -676,23 +1431,65 @@ export default function AlertsPanel() {
                       {a.vlm_review?.description || a.answer || '小模型检测触发，点击查看详情'}
                     </p>
 
-                    <div className="row-between" style={{ marginTop: 'auto', paddingTop: 6, borderTop: '1px solid var(--line)' }}>
-                      <div className="row" style={{ gap: 4 }}>
+                    <div
+                      className="row-between"
+                      style={{
+                        marginTop: 'auto',
+                        paddingTop: 8,
+                        borderTop: '1px solid var(--sep)',
+                        gap: 6,
+                      }}
+                    >
+                      <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
                         <button
                           type="button"
                           className="ghost btn-sm"
-                          title="确认真警"
-                          onClick={() => handleTriage(a, 'confirmed')}
+                          disabled={busy}
+                          title="确认真警并归档正样本"
+                          style={
+                            isConfirmed
+                              ? {
+                                  background: 'var(--danger-soft)',
+                                  borderColor: 'rgba(239, 68, 68, 0.32)',
+                                  color: 'var(--danger)',
+                                  fontWeight: 600,
+                                }
+                              : undefined
+                          }
+                          onClick={() => void handleTriage(a, 'confirmed')}
                         >
-                          <ShieldAlert size={13} /> 真警
+                          {busy && busyKind === 'confirmed' ? (
+                            <LoaderCircle size={13} className="animate-spin" />
+                          ) : (
+                            <ShieldAlert size={13} />
+                          )}
+                          {isConfirmed ? '已确认真警' : '真警'}
                         </button>
                         <button
                           type="button"
                           className="ghost btn-sm"
+                          disabled={busy}
                           title="标为误报并加入防误报记忆"
-                          onClick={() => handleTriage(a, 'false_positive')}
+                          style={
+                            isFalsePos
+                              ? {
+                                  background: 'var(--ok-soft)',
+                                  borderColor: 'rgba(16, 185, 129, 0.35)',
+                                  color: 'var(--ok)',
+                                  fontWeight: 600,
+                                }
+                              : undefined
+                          }
+                          onClick={() => void handleTriage(a, 'false_positive')}
                         >
-                          <XCircle size={13} /> 误报
+                          {busy && busyKind === 'false_positive' ? (
+                            <LoaderCircle size={13} className="animate-spin" />
+                          ) : isFalsePos ? (
+                            <CheckCircle2 size={13} />
+                          ) : (
+                            <XCircle size={13} />
+                          )}
+                          {isFalsePos ? '已标误报' : '误报'}
                         </button>
                       </div>
                       <button
@@ -714,6 +1511,8 @@ export default function AlertsPanel() {
               total={total}
               page={page}
               pageSize={pageSize}
+              label="告警记录"
+              scrollTargetRef={listTopRef}
               onPageChange={setPage}
               onPageSizeChange={(sz) => {
                 setPageSize(sz)
@@ -724,104 +1523,253 @@ export default function AlertsPanel() {
         </>
       )}
 
-      {/* Detail Triage Drawer */}
+      {/* Detail Triage Pipeline Drawer */}
       {selected && (
-      <Drawer
-        title={`告警复核 · ${selected.stream_name || selected.pipeline_id}`}
-        close={() => setSelected(null)}
-      >
+        <Drawer
+          title={`告警复核 · ${selected.stream_name || selected.pipeline_id}`}
+          subtitle={`告警 ID：${selected.id} · ${time(selected.created)}`}
+          width={760}
+          close={() => setSelected(null)}
+          headerExtra={
+            <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn-sm"
+                disabled={selectedIndex <= 0}
+                title="上一条 (← / K)"
+                onClick={goPrevAlert}
+              >
+                <ChevronLeft size={14} />
+                上一条
+              </button>
+              <span
+                className="mono"
+                style={{
+                  fontSize: 12,
+                  color: 'var(--muted)',
+                  padding: '0 6px',
+                  minWidth: 48,
+                  textAlign: 'center',
+                }}
+              >
+                {selectedIndex >= 0 ? `${selectedIndex + 1} / ${items.length}` : '—'}
+              </span>
+              <button
+                type="button"
+                className="btn-sm"
+                disabled={selectedIndex < 0 || selectedIndex >= items.length - 1}
+                title="下一条 (→ / J)"
+                onClick={goNextAlert}
+              >
+                下一条
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          }
+        >
           <div className="stack" style={{ gap: 14 }}>
-            <div className="row-between">
-              <div className="row" style={{ gap: 6 }}>
+            <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                 <Badge tone={(TRIAGE_BADGE[selected.triage_result] ?? TRIAGE_BADGE.screened).tone}>
                   {(TRIAGE_BADGE[selected.triage_result] ?? TRIAGE_BADGE.screened).label}
                 </Badge>
                 <Badge tone={(STATUS_BADGE[selected.status] ?? STATUS_BADGE.pending).tone}>
                   {(STATUS_BADGE[selected.status] ?? STATUS_BADGE.pending).label}
                 </Badge>
+                {typeof selected.search_score === 'number' && (
+                  <Badge tone="indigo">
+                    语义匹配 {Math.min(100, Math.max(0, Math.round(selected.search_score * 100)))}%
+                  </Badge>
+                )}
               </div>
-              <span className="muted" style={{ fontSize: 12 }}>
-                {time(selected.created)}
-              </span>
+              <CopyButton text={selected.id} label="复制告警 ID" />
             </div>
 
-            {/* Evidence Viewer Tabs */}
-            <div className="tabs" role="tablist">
-              {selected.evidence?.annotated && (
-                <button
-                  type="button"
-                  role="tab"
-                  className="tab-btn"
-                  aria-selected={evidenceTab === 'annotated'}
-                  onClick={() => setEvidenceTab('annotated')}
-                >
-                  标注框图
-                </button>
-              )}
-              {selected.evidence?.full && (
-                <button
-                  type="button"
-                  role="tab"
-                  className="tab-btn"
-                  aria-selected={evidenceTab === 'full'}
-                  onClick={() => setEvidenceTab('full')}
-                >
-                  全景原图
-                </button>
-              )}
-              {selected.evidence?.strip && (
-                <button
-                  type="button"
-                  role="tab"
-                  className="tab-btn"
-                  aria-selected={evidenceTab === 'strip'}
-                  onClick={() => setEvidenceTab('strip')}
-                >
-                  时序 3 帧
-                </button>
-              )}
-              {(selected.evidence?.crops?.length ?? 0) > 0 && (
-                <button
-                  type="button"
-                  role="tab"
-                  className="tab-btn"
-                  aria-selected={evidenceTab === 'crops'}
-                  onClick={() => setEvidenceTab('crops')}
-                >
-                  目标特写 ({selected.evidence?.crops?.length})
-                </button>
+            {/* Evidence Viewer Tabs + Interactive Detection Box Toggle + Zoom */}
+            <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <div className="tabs" role="tablist">
+                {selected.evidence?.full && (
+                  <button
+                    type="button"
+                    role="tab"
+                    className="tab-btn"
+                    aria-selected={evidenceTab === 'full'}
+                    onClick={() => setEvidenceTab('full')}
+                  >
+                    全景原图
+                  </button>
+                )}
+                {selected.evidence?.annotated && (
+                  <button
+                    type="button"
+                    role="tab"
+                    className="tab-btn"
+                    aria-selected={evidenceTab === 'annotated'}
+                    onClick={() => setEvidenceTab('annotated')}
+                  >
+                    标注框图
+                  </button>
+                )}
+                {selected.evidence?.strip && (
+                  <button
+                    type="button"
+                    role="tab"
+                    className="tab-btn"
+                    aria-selected={evidenceTab === 'strip'}
+                    onClick={() => setEvidenceTab('strip')}
+                  >
+                    时序 3 帧
+                  </button>
+                )}
+                {(selected.evidence?.crops?.length ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    role="tab"
+                    className="tab-btn"
+                    aria-selected={evidenceTab === 'crops'}
+                    onClick={() => setEvidenceTab('crops')}
+                  >
+                    目标特写 ({selected.evidence?.crops?.length})
+                  </button>
+                )}
+              </div>
+
+              {(evidenceTab === 'full' || evidenceTab === 'annotated') && (
+                <div className="row" style={{ gap: 6 }}>
+                  {(hasBoxCoords || (selected.evidence?.full && selected.evidence?.annotated)) && (
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      aria-pressed={evidenceTab === 'annotated' || showOverlayBoxes}
+                      onClick={handleToggleOverlayBoxes}
+                      title="一键显示或隐藏检测框叠加"
+                    >
+                      {evidenceTab === 'annotated' || showOverlayBoxes ? (
+                        <>
+                          <EyeOff size={13} /> 隐藏检测框
+                        </>
+                      ) : (
+                        <>
+                          <Eye size={13} /> 显示检测框
+                        </>
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-sm ghost"
+                    onClick={() => void openMainLightbox()}
+                    title="全屏放大查看（支持滚轮缩放与空格切图）"
+                  >
+                    <ZoomIn size={13} /> 全屏灯箱
+                  </button>
+                </div>
               )}
             </div>
 
             {evidenceTab === 'crops' ? (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 8 }}>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
+                  gap: 8,
+                }}
+              >
                 {(selected.evidence?.crops ?? []).map((url, idx) => (
-                  <EvidenceImg
-                    key={url}
-                    src={url}
-                    alt={`目标特写 ${idx + 1}`}
-                    style={{ width: '100%', height: 160, objectFit: 'contain', borderRadius: 8, background: '#0f172a' }}
-                  />
+                  <div
+                    key={`${url}-${idx}`}
+                    style={{
+                      position: 'relative',
+                      borderRadius: 8,
+                      overflow: 'hidden',
+                      background: 'var(--stage-bg)',
+                    }}
+                  >
+                    <EvidenceImg
+                      src={url}
+                      alt={`目标特写 ${idx + 1}`}
+                      onClick={() => void openCropLightbox(url, idx)}
+                      style={{
+                        width: '100%',
+                        height: 160,
+                        objectFit: 'contain',
+                        display: 'block',
+                      }}
+                    />
+                  </div>
                 ))}
               </div>
             ) : (
-              <EvidenceImg
-                src={
-                  evidenceTab === 'annotated'
-                    ? selected.evidence?.annotated
-                    : evidenceTab === 'strip'
-                      ? selected.evidence?.strip
-                      : selected.evidence?.full
-                }
-                alt="证据画面"
-                style={{ width: '100%', maxHeight: 320, objectFit: 'contain', borderRadius: 10, background: '#0f172a' }}
-              />
+              <div
+                style={{
+                  position: 'relative',
+                  width: '100%',
+                  height: 310,
+                  borderRadius: 10,
+                  overflow: 'hidden',
+                  background: 'var(--stage-bg)',
+                }}
+              >
+                <EvidenceImg
+                  src={
+                    evidenceTab === 'annotated'
+                      ? selected.evidence?.annotated
+                      : evidenceTab === 'strip'
+                        ? selected.evidence?.strip
+                        : selected.evidence?.full
+                  }
+                  alt="证据画面"
+                  onImageLoad={setNaturalSize}
+                  onClick={() => void openMainLightbox()}
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'contain',
+                    display: 'block',
+                  }}
+                />
+                {(evidenceTab === 'full' || evidenceTab === 'annotated') &&
+                  hasBoxCoords &&
+                  drawerFrameW > 0 &&
+                  drawerFrameH > 0 && (
+                    <DetectionOverlay
+                      detections={overlayDetections}
+                      frameWidth={drawerFrameW}
+                      frameHeight={drawerFrameH}
+                      options={overlayOptions}
+                      highlightedKey={hoveredDetKey}
+                      compact
+                    />
+                  )}
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => void openMainLightbox()}
+                  style={{
+                    position: 'absolute',
+                    right: 10,
+                    bottom: 10,
+                    background: 'rgba(12, 14, 22, 0.78)',
+                    borderColor: 'rgba(255,255,255,0.2)',
+                    color: '#fff',
+                  }}
+                >
+                  <ZoomIn size={13} /> 点击放大
+                </button>
+              </div>
             )}
 
             {/* Small model vs VLM comparison */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
               <div className="surface" style={{ padding: 12 }}>
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>小模型初筛</div>
+                <div className="row-between" style={{ marginBottom: 6 }}>
+                  <span style={{ fontWeight: 600, fontSize: 13 }}>小模型初筛</span>
+                  {hasBoxCoords && (
+                    <span className="muted" style={{ fontSize: 11 }}>
+                      悬停目标高亮画面框
+                    </span>
+                  )}
+                </div>
                 <div style={{ fontSize: 12.5 }} className="stack">
                   {selected.analysis_mode && (
                     <div>模式：{MODE_LABEL[selected.analysis_mode] ?? selected.analysis_mode}</div>
@@ -846,14 +1794,71 @@ export default function AlertsPanel() {
                   )}
                   <div>最高置信度：{(selected.small_model.score * 100).toFixed(1)}%</div>
                   <div>目标数：{selected.small_model.detection_count}</div>
-                  {(selected.small_model.detections ?? []).slice(0, 5).map((d, i) => (
-                    <div key={i} className="muted" style={{ fontSize: 12 }}>
-                      #{d.track_id ?? i + 1} {localizeLabel(d.label)} ({((d.score ?? 0) * 100).toFixed(0)}%)
-                      {d.dwell_sec ? ` · 停留 ${d.dwell_sec}s` : ''}
+
+                  {selectedDetections.length > 0 && (
+                    <div className="stack" style={{ gap: 4, marginTop: 4 }}>
+                      {visibleDetections.map((d, i) => {
+                        const rawLabel = d.label ?? 'target'
+                        const boxKey =
+                          d.track_id !== undefined
+                            ? `t-${d.track_id}-${rawLabel}`
+                            : `d-${i}-${rawLabel}`
+                        const isHovered = hoveredDetKey === boxKey
+                        return (
+                          <div
+                            key={`${boxKey}-${i}`}
+                            onMouseEnter={() => {
+                              setHoveredDetKey(boxKey)
+                              if (
+                                evidenceTab === 'full' &&
+                                !showOverlayBoxes &&
+                                Array.isArray(d.box) &&
+                                d.box.length >= 4
+                              ) {
+                                setShowOverlayBoxes(true)
+                              }
+                            }}
+                            onMouseLeave={() => setHoveredDetKey(null)}
+                            style={{
+                              fontSize: 12,
+                              padding: '4px 8px',
+                              borderRadius: 6,
+                              cursor: 'pointer',
+                              background: isHovered ? 'var(--accent-soft)' : 'var(--surface-2)',
+                              color: isHovered ? 'var(--accent)' : 'var(--ink-2)',
+                              border: `1px solid ${isHovered ? 'var(--accent)' : 'transparent'}`,
+                              transition: 'background-color 120ms var(--ease), border-color 120ms var(--ease)',
+                            }}
+                          >
+                            #{d.track_id ?? i + 1} {localizeLabel(d.label)} (
+                            {((d.score ?? 0) * 100).toFixed(0)}%)
+                            {d.dwell_sec ? ` · 停留 ${d.dwell_sec}s` : ''}
+                          </div>
+                        )
+                      })}
+                      {selectedDetections.length > 5 && (
+                        <button
+                          type="button"
+                          className="ghost btn-sm"
+                          style={{ alignSelf: 'flex-start', paddingInline: 6 }}
+                          onClick={() => setShowAllDets((v) => !v)}
+                        >
+                          {showAllDets ? (
+                            <>
+                              <ChevronUp size={13} /> 收起目标列表
+                            </>
+                          ) : (
+                            <>
+                              <ChevronDown size={13} /> 展开全部 {selectedDetections.length} 个目标
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
-                  ))}
+                  )}
                 </div>
               </div>
+
               <div className="surface" style={{ padding: 12 }}>
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>大模型复核 (VLM)</div>
                 {selected.vlm_review ? (
@@ -874,7 +1879,9 @@ export default function AlertsPanel() {
                     )}
                   </div>
                 ) : (
-                  <div className="muted" style={{ fontSize: 12 }}>本次未调用 VLM（规则直出或过滤）</div>
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    本次未调用 VLM（规则直出或过滤）
+                  </div>
                 )}
               </div>
             </div>
@@ -890,18 +1897,29 @@ export default function AlertsPanel() {
 
             {/* Human Triage & Data Flywheel feedback */}
             <div className="surface stack" style={{ padding: 14, gap: 10 }}>
-              <div className="row-between">
+              <div className="row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
                 <strong style={{ fontSize: 13 }}>人工复核与数据飞轮反馈</strong>
-                <span className="muted" style={{ fontSize: 11 }}>快捷键：1 真警 · 2 误报 · 3 忽略</span>
+                <span className="muted" style={{ fontSize: 11 }}>
+                  快捷键：1 真警 · 2 误报 · 3 忽略 · ←/K 上一条 · →/J 下一条
+                </span>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
                 <label className="field">
-                  <span>修正目标类别（可选）</span>
+                  <span>修正目标类别（可选，支持中英文或自定义）</span>
                   <input
+                    list="alert-label-presets"
                     value={correctedLabel}
                     onChange={(e) => setCorrectedLabel(e.target.value)}
-                    placeholder="如 person / no_helmet / smoke"
+                    placeholder="选择预设或输入如 no_helmet / fire"
                   />
+                  <datalist id="alert-label-presets">
+                    {LABEL_PRESETS.map((p) => (
+                      <option key={p.value} value={p.value}>
+                        {p.zh} ({p.value})
+                      </option>
+                    ))}
+                  </datalist>
                 </label>
                 <label className="field">
                   <span>复核说明 / 防误报规则（可选）</span>
@@ -912,54 +1930,130 @@ export default function AlertsPanel() {
                   />
                 </label>
               </div>
-              <label className="row" style={{ gap: 8, fontSize: 12.5 }}>
-                <input
-                  type="checkbox"
-                  checked={addMemory}
-                  onChange={(e) => setAddMemory(e.target.checked)}
-                />
-                <span>标记误报时自动写入防误报提示记忆</span>
-              </label>
-              <div className="row" style={{ gap: 8 }}>
+
+              <div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>
+                {LABEL_PRESETS.map((p) => {
+                  const active = correctedLabel.trim() === p.value
+                  return (
+                    <button
+                      key={p.value}
+                      type="button"
+                      className={active ? 'accent-btn btn-sm pill' : 'ghost btn-sm pill'}
+                      style={{
+                        border: active ? undefined : '1px solid var(--sep)',
+                        fontSize: 11.5,
+                        minHeight: 26,
+                        padding: '2px 9px',
+                      }}
+                      onClick={() => setCorrectedLabel(active ? '' : p.value)}
+                    >
+                      {p.zh} ({p.value})
+                    </button>
+                  )
+                })}
+              </div>
+
+              <div className="stack" style={{ gap: 4 }}>
+                <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+                  <label className="row" style={{ gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={addMemory}
+                      onChange={(e) => setAddMemory(e.target.checked)}
+                    />
+                    <span>标记误报时自动写入防误报提示记忆</span>
+                  </label>
+
+                  <label className="row" style={{ gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={autoAdvance}
+                      onChange={(e) => setAutoAdvance(e.target.checked)}
+                    />
+                    <span>处置后自动跳转下一条</span>
+                  </label>
+                </div>
+
+                {addMemory && !note.trim() && (
+                  <small style={{ color: 'var(--warn)', paddingLeft: 23 }}>
+                    提示：复核说明留空时，系统将自动采用 VLM 复核理由生成防误报规则。
+                  </small>
+                )}
+              </div>
+
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="primary btn-sm"
-                  disabled={submitting}
+                  disabled={selectedSubmitting}
                   onClick={() =>
-                    handleTriage(selected, 'confirmed', {
+                    void handleTriage(selected, 'confirmed', {
                       corrected_label: correctedLabel,
                       note,
+                      fromDrawer: true,
                     })
                   }
                 >
-                  <CheckCircle2 size={14} /> 确认真警 (1)
+                  {selectedSubmitting && submittingAction[selected.id] === 'confirmed' ? (
+                    <LoaderCircle size={14} className="animate-spin" />
+                  ) : (
+                    <CheckCircle2 size={14} />
+                  )}
+                  确认真警 (1)
                 </button>
                 <button
                   type="button"
                   className="btn-sm"
-                  disabled={submitting}
+                  disabled={selectedSubmitting}
                   onClick={() =>
-                    handleTriage(selected, 'false_positive', {
+                    void handleTriage(selected, 'false_positive', {
                       corrected_label: correctedLabel,
                       note,
                       add_to_negative_memory: addMemory,
+                      fromDrawer: true,
                     })
                   }
                 >
-                  <ShieldCheck size={14} /> 标记误报并反哺 (2)
+                  {selectedSubmitting && submittingAction[selected.id] === 'false_positive' ? (
+                    <LoaderCircle size={14} className="animate-spin" />
+                  ) : (
+                    <ShieldCheck size={14} />
+                  )}
+                  标记误报并反哺 (2)
                 </button>
                 <button
                   type="button"
                   className="ghost btn-sm"
-                  disabled={submitting}
-                  onClick={() => handleTriage(selected, 'ignored', { note })}
+                  disabled={selectedSubmitting}
+                  onClick={() =>
+                    void handleTriage(selected, 'ignored', {
+                      note,
+                      fromDrawer: true,
+                    })
+                  }
                 >
+                  {selectedSubmitting && submittingAction[selected.id] === 'ignored' ? (
+                    <LoaderCircle size={14} className="animate-spin" />
+                  ) : null}
                   忽略 (3)
                 </button>
               </div>
             </div>
           </div>
-      </Drawer>
+        </Drawer>
+      )}
+
+      {/* Fullscreen Image Lightbox */}
+      {lightbox && (
+        <ImageLightbox
+          src={lightbox.src}
+          alt={lightbox.alt}
+          title={lightbox.title}
+          altSrc={lightbox.altSrc}
+          altLabel={lightbox.altLabel}
+          origLabel={lightbox.origLabel}
+          close={() => setLightbox(null)}
+        />
       )}
     </div>
   )
