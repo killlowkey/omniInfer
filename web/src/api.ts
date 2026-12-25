@@ -100,14 +100,53 @@ export type StreamTripwire = {
   direction?: 'both' | 'a_to_b' | 'b_to_a'
 }
 
+export type AnalysisMode = 'small_only' | 'hybrid' | 'large_only'
+
+export type EngineConfig = {
+  engine: string
+  weight?: string
+  path?: string
+  device?: string
+  precision?: string
+  url?: string
+  threshold?: number
+}
+
+export type StreamPluginMount = {
+  plugin: string
+  enabled: boolean
+  classes?: string[]
+  threshold?: number
+  params?: Record<string, unknown>
+}
+
+export type VlmReviewConfig = {
+  model?: string
+  prompt?: string
+  trigger_strategy?: 'always' | 'gray_zone' | 'by_label'
+  low_threshold?: number
+  high_threshold?: number
+  trigger_labels?: string[]
+  evidence_mode?: 'full' | 'full_and_crops' | 'full_and_temporal' | 'all'
+  max_crops?: number
+  pad_ratio?: number
+  decision_mode?: 'vlm_veto' | 'vlm_enhance' | 'consensus'
+  vlm_weight?: number
+  consensus_threshold?: number
+}
+
 export type Stream = Entity & {
   url: string
   fps: number
   threshold: number
   cooldown: number
   diff?: number
-  algorithm_id: string
-  pipeline_id: string
+  algorithm_id?: string
+  pipeline_id?: string
+  analysis_mode?: AnalysisMode
+  engine_config?: EngineConfig
+  plugins?: StreamPluginMount[]
+  vlm_review?: VlmReviewConfig
   detect_mode?: 'small_model' | 'zero_shot'
   zero_shot_prompt?: string
   min_dwell_sec?: number
@@ -144,12 +183,21 @@ export type AlertRecord = {
   pipeline_id: string
   stream_id?: string | null
   stream_name?: string | null
+  analysis_mode?: AnalysisMode | null
+  engine?: string | null
+  active_plugins?: string[]
+  trigger_route?: string | null
+  evidence_mode?: string | null
+  decision_mode?: string | null
+  fused_score?: number | null
   created: number
   triage_result: 'confirmed' | 'filtered' | 'direct_confirmed' | 'rule_filtered' | 'screened'
   status: 'pending' | 'confirmed' | 'false_positive' | 'ignored' | 'auto_filtered'
   risk_level: 'low' | 'medium' | 'high'
   small_model: {
     algorithm_id?: string
+    engine?: string | null
+    plugins?: string[]
     score: number
     detections: Detection[]
     detection_count: number
@@ -333,6 +381,7 @@ export type StreamSnapshot = {
   id: string
   running: boolean
   mode?: string
+  analysis_mode?: AnalysisMode
   image?: string | null
   annotated?: boolean
   frame_width?: number
@@ -341,6 +390,8 @@ export type StreamSnapshot = {
   score?: number
   latency_ms?: number
   engine?: string
+  active_plugins?: string[]
+  plugin_results?: Record<string, Record<string, unknown>>
   frames_sampled?: number
   frames_captured?: number
   video_fps?: number
@@ -494,6 +545,8 @@ export type PluginInfo = {
   description: string
   scene?: string
   outputs?: string[]
+  supported_labels?: string[]
+  default_vlm_prompt?: string
   recommended_sample?: string
   requires_base_model?: boolean
   version: string
@@ -1013,8 +1066,12 @@ export function bindDeviceChannels(
   id: string,
   payload: {
     channels?: string[]
-    algorithm_id: string
-    pipeline_id: string
+    algorithm_id?: string
+    pipeline_id?: string
+    analysis_mode?: AnalysisMode
+    engine_config?: EngineConfig
+    plugins?: StreamPluginMount[]
+    vlm_review?: VlmReviewConfig
     fps?: number
     threshold?: number
     cooldown?: number

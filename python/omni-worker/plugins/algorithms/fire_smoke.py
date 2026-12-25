@@ -7,8 +7,8 @@ from omni_worker.engines import (
     AlgorithmPlugin,
     Data,
     annotate_frame,
-    decode,
     encode,
+    extract_frame,
     should_annotate,
 )
 
@@ -26,9 +26,15 @@ class Plugin(AlgorithmPlugin):
         "smoke（烟雾区域）",
         "alarm（火警标志）",
     ]
+    supported_labels: ClassVar[list[str]] = ["fire", "smoke"]
+    default_vlm_prompt = (
+        "请复核监控画面是否出现真实明火或烟雾隐患，排除夕阳反光、橙色灯光、蒸汽水雾与警示标识误报，"
+        "返回 JSON {confirmed, confidence, risk_level, description, reason}。"
+    )
     recommended_sample = "/samples/factory_worker_zone.jpg"
     requires_base_model = False
-    version = "2.1.0"
+    supports_raw_frame = True
+    version = "2.2.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "min_area_ratio": {
             "type": "number",
@@ -43,9 +49,9 @@ class Plugin(AlgorithmPlugin):
     }
 
     def infer(self, data: Data) -> Data:
-        if not data.get("image"):
+        frame = extract_frame(data, required=False)
+        if frame is None:
             return {"detections": [], "score": 0.0, "alarm": False}
-        frame = decode(data["image"])
         h, w = frame.shape[:2]
         frame_area = max(1, h * w)
         params = self.spec.params or {}
@@ -111,6 +117,13 @@ class Plugin(AlgorithmPlugin):
                     "box": [float(x), float(y), float(x + bw), float(y + bh)],
                 }
             )
+
+        allowed = data.get("classes") or self.spec.classes
+        if allowed:
+            allowed_set = {str(c).strip().lower() for c in allowed if str(c).strip()}
+            detections = [
+                d for d in detections if str(d["label"]).lower() in allowed_set
+            ]
 
         fire_count = sum(1 for d in detections if d["label"] == "fire")
         smoke_count = sum(1 for d in detections if d["label"] == "smoke")

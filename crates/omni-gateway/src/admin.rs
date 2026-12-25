@@ -411,64 +411,482 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
             }
         }
         "streams" => {
-            validate_business_context(v)?;
-            field(v, "url")?;
-            app.db.get("pipelines", field(v, "pipeline_id")?)?;
-            let detect_mode = v["detect_mode"]
-                .as_str()
-                .unwrap_or("small_model")
-                .to_owned();
-            ensure!(
-                matches!(detect_mode.as_str(), "small_model" | "zero_shot"),
-                "detect_mode must be small_model or zero_shot"
-            );
-            v["detect_mode"] = json!(detect_mode);
-            if detect_mode == "zero_shot" {
-                v["engine"] = json!("zero_shot");
-                if v["algorithm_id"].is_null() {
-                    v["algorithm_id"] = json!("");
-                }
-            } else {
-                let algo = app.db.get("algorithms", field(v, "algorithm_id")?)?;
-                if v["engine"].is_null() {
-                    v["engine"] = algo["engine"].clone();
-                }
-            }
-            v["running"] = json!(false);
-            if v["region"].is_null() {
-                v["region"] = json!("默认园区");
-            }
-            if v["mode"].is_null() {
-                v["mode"] = json!("realtime");
-            }
-            for (k, d) in [("fps", 1.), ("cooldown", 10.), ("threshold", 0.5)] {
-                if v[k].is_null() {
-                    v[k] = json!(d);
-                }
-            }
-            let fps = v["fps"].as_f64().context("invalid fps")?;
-            ensure!(fps.is_finite() && fps > 0.0 && fps <= 120.0, "invalid fps");
-            let threshold = v["threshold"].as_f64().context("invalid threshold")?;
-            ensure!(
-                threshold.is_finite() && (0.0..=1.0).contains(&threshold),
-                "invalid threshold"
-            );
-            let cooldown = v["cooldown"].as_f64().context("invalid cooldown")?;
-            ensure!(cooldown.is_finite() && cooldown >= 0.0, "invalid cooldown");
-            if !v["diff"].is_null() {
-                let diff = v["diff"].as_f64().context("invalid diff")?;
-                ensure!(diff.is_finite() && diff >= 0.0, "invalid diff");
-            }
-            if !v["min_dwell_sec"].is_null() {
-                let dwell = v["min_dwell_sec"]
-                    .as_f64()
-                    .context("invalid min_dwell_sec")?;
-                ensure!(dwell.is_finite() && dwell >= 0.0, "invalid min_dwell_sec");
-            }
+            normalize_and_validate_stream(app, v)?;
         }
         _ => anyhow::bail!("bad resource"),
     }
     Ok(())
+}
+pub(crate) fn pick_default_vlm_model(app: &App) -> Option<String> {
+    for preferred in ["ollama-qwen3-vl", "local-vlm"] {
+        if let Ok(m) = app.db.get("models", preferred)
+            && !app.is_model_disabled(&m)
+        {
+            return Some(preferred.to_owned());
+        }
+    }
+    if let Ok(models) = app.db.list("models") {
+        for m in models {
+            if !app.is_model_disabled(&m)
+                && matches!(m["type"].as_str(), Some("vlm" | "llm") | None)
+                && let Some(mid) = m["id"].as_str()
+            {
+                return Some(mid.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn normalize_vlm_review(
+    app: &App,
+    raw: &Value,
+    require_model: bool,
+) -> anyhow::Result<Value> {
+    let obj = raw.as_object();
+    let mut model = obj
+        .and_then(|o| o.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref mid) = model {
+        let m = app.db.get("models", mid)?;
+        app.ensure_model_enabled(&m)?;
+    } else if require_model {
+        model = pick_default_vlm_model(app);
+        ensure!(model.is_some(), "vlm_review.model is required");
+    }
+
+    let trigger_strategy = obj
+        .and_then(|o| o.get("trigger_strategy"))
+        .and_then(Value::as_str)
+        .unwrap_or("gray_zone");
+    ensure!(
+        matches!(trigger_strategy, "always" | "gray_zone" | "by_label"),
+        "vlm_review.trigger_strategy must be always, gray_zone, or by_label"
+    );
+
+    let low_threshold = obj
+        .and_then(|o| o.get("low_threshold"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.35);
+    let high_threshold = obj
+        .and_then(|o| o.get("high_threshold"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.80);
+    ensure!(
+        low_threshold.is_finite() && (0.0..=1.0).contains(&low_threshold),
+        "invalid vlm_review.low_threshold"
+    );
+    ensure!(
+        high_threshold.is_finite() && (0.0..=1.0).contains(&high_threshold),
+        "invalid vlm_review.high_threshold"
+    );
+    if trigger_strategy == "gray_zone" {
+        ensure!(
+            low_threshold < high_threshold,
+            "vlm_review.low_threshold must be less than high_threshold"
+        );
+    }
+
+    let trigger_labels: Vec<String> = obj
+        .and_then(|o| o.get("trigger_labels"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let evidence_mode = obj
+        .and_then(|o| o.get("evidence_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("full_and_crops");
+    ensure!(
+        matches!(
+            evidence_mode,
+            "full" | "full_and_crops" | "full_and_temporal" | "all"
+        ),
+        "invalid vlm_review.evidence_mode"
+    );
+
+    let max_crops = obj
+        .and_then(|o| o.get("max_crops"))
+        .and_then(Value::as_u64)
+        .unwrap_or(3);
+    ensure!((1..=4).contains(&max_crops), "invalid vlm_review.max_crops");
+
+    let pad_ratio = obj
+        .and_then(|o| o.get("pad_ratio"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.15);
+    ensure!(
+        pad_ratio.is_finite() && (0.0..=0.5).contains(&pad_ratio),
+        "invalid vlm_review.pad_ratio"
+    );
+
+    let decision_mode = obj
+        .and_then(|o| o.get("decision_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("vlm_veto");
+    ensure!(
+        matches!(decision_mode, "vlm_veto" | "vlm_enhance" | "consensus"),
+        "invalid vlm_review.decision_mode"
+    );
+
+    let vlm_weight = obj
+        .and_then(|o| o.get("vlm_weight"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.6);
+    ensure!(
+        vlm_weight.is_finite() && (0.0..=1.0).contains(&vlm_weight),
+        "invalid vlm_review.vlm_weight"
+    );
+
+    let consensus_threshold = obj
+        .and_then(|o| o.get("consensus_threshold"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.6);
+    ensure!(
+        consensus_threshold.is_finite() && (0.0..=1.0).contains(&consensus_threshold),
+        "invalid vlm_review.consensus_threshold"
+    );
+
+    let prompt = obj
+        .and_then(|o| o.get("prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+
+    Ok(json!({
+        "model": model.unwrap_or_default(),
+        "prompt": prompt,
+        "trigger_strategy": trigger_strategy,
+        "low_threshold": low_threshold,
+        "high_threshold": high_threshold,
+        "trigger_labels": trigger_labels,
+        "evidence_mode": evidence_mode,
+        "max_crops": max_crops,
+        "pad_ratio": pad_ratio,
+        "decision_mode": decision_mode,
+        "vlm_weight": vlm_weight,
+        "consensus_threshold": consensus_threshold,
+    }))
+}
+
+pub(crate) fn normalize_and_validate_stream(app: &App, v: &mut Value) -> anyhow::Result<()> {
+    validate_business_context(v)?;
+    field(v, "url")?;
+
+    let pipeline_id = v["pipeline_id"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if !pipeline_id.is_empty() {
+        app.db.get("pipelines", &pipeline_id)?;
+    }
+    v["pipeline_id"] = json!(pipeline_id);
+
+    let explicit_analysis_mode = v["analysis_mode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    let analysis_mode = if let Some(m) = v["analysis_mode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ensure!(
+            matches!(m, "small_only" | "hybrid" | "large_only"),
+            "analysis_mode must be small_only, hybrid, or large_only"
+        );
+        m.to_owned()
+    } else if let Some(dm) = v["detect_mode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ensure!(
+            matches!(dm, "small_model" | "zero_shot"),
+            "detect_mode must be small_model or zero_shot"
+        );
+        if dm == "zero_shot" {
+            "large_only".to_owned()
+        } else {
+            "hybrid".to_owned()
+        }
+    } else {
+        "hybrid".to_owned()
+    };
+    v["analysis_mode"] = json!(analysis_mode);
+    v["detect_mode"] = json!(if analysis_mode == "large_only" {
+        "zero_shot"
+    } else {
+        "small_model"
+    });
+
+    if analysis_mode == "large_only" {
+        v["engine"] = json!(if explicit_analysis_mode {
+            "large_only"
+        } else {
+            "zero_shot"
+        });
+        if v["algorithm_id"].is_null() {
+            v["algorithm_id"] = json!("");
+        }
+        let mut raw_review = if v["vlm_review"].is_object() {
+            v["vlm_review"].clone()
+        } else {
+            json!({})
+        };
+        if raw_review["prompt"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(zsp) = v["zero_shot_prompt"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            raw_review["prompt"] = json!(zsp);
+        }
+        let normalized_review = normalize_vlm_review(app, &raw_review, pipeline_id.is_empty())?;
+        if let Some(p) = normalized_review["prompt"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            v["zero_shot_prompt"] = json!(p);
+        }
+        v["vlm_review"] = normalized_review;
+    } else {
+        let has_plugins = v["plugins"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty());
+        if has_plugins {
+            let arr = v["plugins"].as_array().context("plugins must be a list")?;
+            let mut normalized_plugins = Vec::with_capacity(arr.len());
+            let mut enabled_count = 0usize;
+            for item in arr {
+                let obj = item.as_object().context("plugin mount must be an object")?;
+                let pname = obj
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("plugin name is required")?;
+                validate_slug(pname)?;
+                let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                if enabled {
+                    enabled_count += 1;
+                }
+                if let Some(t) = obj.get("threshold").filter(|x| !x.is_null()) {
+                    let tf = t.as_f64().context("invalid plugin threshold")?;
+                    ensure!(
+                        tf.is_finite() && (0.0..=1.0).contains(&tf),
+                        "invalid plugin threshold"
+                    );
+                }
+                if let Some(cls) = obj.get("classes").filter(|x| !x.is_null()) {
+                    let carr = cls.as_array().context("plugin classes must be a list")?;
+                    ensure!(
+                        carr.iter().all(|c| c.is_string()),
+                        "plugin classes must be strings"
+                    );
+                }
+                if let Some(params) = obj.get("params").filter(|x| !x.is_null()) {
+                    ensure!(params.is_object(), "plugin params must be an object");
+                }
+                let mut clean = item.clone();
+                clean["plugin"] = json!(pname);
+                clean["enabled"] = json!(enabled);
+                normalized_plugins.push(clean);
+            }
+            ensure!(
+                enabled_count > 0,
+                "at least one algorithm plugin must be enabled"
+            );
+            v["plugins"] = Value::Array(normalized_plugins);
+
+            let mut eng_cfg = if v["engine_config"].is_object() {
+                v["engine_config"].clone()
+            } else {
+                let fallback_eng = v["engine"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && *s != "plugin" && *s != "large_only" && *s != "zero_shot")
+                    .unwrap_or("onnx");
+                json!({"engine": fallback_eng})
+            };
+            let engine_id = eng_cfg["engine"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("onnx")
+                .to_owned();
+            ensure!(
+                omni_hal::supported_cv_engines().contains(&engine_id.as_str())
+                    && engine_id != "plugin",
+                "unsupported stream engine '{engine_id}'"
+            );
+            ensure!(
+                !app.disabled_engines().contains(&engine_id),
+                "engine '{engine_id}' is disabled"
+            );
+            if matches!(engine_id.as_str(), "http" | "triton") {
+                validate_url(field(&eng_cfg, "url")?)?;
+            }
+            if let Some(t) = eng_cfg.get("threshold").filter(|x| !x.is_null()) {
+                let tf = t.as_f64().context("invalid engine_config.threshold")?;
+                ensure!(
+                    tf.is_finite() && (0.0..=1.0).contains(&tf),
+                    "invalid engine_config.threshold"
+                );
+            }
+            eng_cfg["engine"] = json!(engine_id);
+            v["engine"] = json!(engine_id);
+            v["engine_config"] = eng_cfg;
+            if v["algorithm_id"].is_null() {
+                v["algorithm_id"] = json!("");
+            }
+        } else {
+            let algo = app.db.get("algorithms", field(v, "algorithm_id")?)?;
+            if v["engine"].is_null()
+                || v["engine"].as_str().is_some_and(|s| s.is_empty() || s == "zero_shot" || s == "large_only")
+            {
+                v["engine"] = algo["engine"].clone();
+            }
+        }
+
+        if analysis_mode == "hybrid" {
+            if v["vlm_review"].is_object() || pipeline_id.is_empty() {
+                let raw_review = if v["vlm_review"].is_object() {
+                    v["vlm_review"].clone()
+                } else {
+                    json!({})
+                };
+                v["vlm_review"] = normalize_vlm_review(app, &raw_review, pipeline_id.is_empty())?;
+            }
+        }
+    }
+
+    v["running"] = json!(false);
+    if v["region"].is_null() {
+        v["region"] = json!("默认园区");
+    }
+    if v["mode"].is_null() {
+        v["mode"] = json!("realtime");
+    }
+    for (k, d) in [("fps", 1.), ("cooldown", 10.), ("threshold", 0.5)] {
+        if v[k].is_null() {
+            v[k] = json!(d);
+        }
+    }
+    let fps = v["fps"].as_f64().context("invalid fps")?;
+    ensure!(fps.is_finite() && fps > 0.0 && fps <= 120.0, "invalid fps");
+    let threshold = v["threshold"].as_f64().context("invalid threshold")?;
+    ensure!(
+        threshold.is_finite() && (0.0..=1.0).contains(&threshold),
+        "invalid threshold"
+    );
+    let cooldown = v["cooldown"].as_f64().context("invalid cooldown")?;
+    ensure!(cooldown.is_finite() && cooldown >= 0.0, "invalid cooldown");
+    if !v["diff"].is_null() {
+        let diff = v["diff"].as_f64().context("invalid diff")?;
+        ensure!(diff.is_finite() && diff >= 0.0, "invalid diff");
+    }
+    if !v["min_dwell_sec"].is_null() {
+        let dwell = v["min_dwell_sec"]
+            .as_f64()
+            .context("invalid min_dwell_sec")?;
+        ensure!(dwell.is_finite() && dwell >= 0.0, "invalid min_dwell_sec");
+    }
+    Ok(())
+}
+
+pub(crate) fn build_worker_stream_payload(
+    app: &App,
+    s: &Value,
+    source_config: Option<Value>,
+) -> anyhow::Result<(Value, Value)> {
+    let analysis_mode = s["analysis_mode"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| {
+            if s["detect_mode"].as_str() == Some("zero_shot") {
+                "large_only"
+            } else {
+                "hybrid"
+            }
+        });
+
+    let mut body = s.clone();
+    body["analysis_mode"] = json!(analysis_mode);
+    if body["pipeline_id"].is_null() {
+        body["pipeline_id"] = json!("");
+    }
+    if let Some(cfg) = source_config {
+        body["source_config"] = cfg;
+    }
+
+    if analysis_mode == "large_only" {
+        let sched_spec = json!({
+            "id": "_large_only",
+            "name": "纯大模型视觉巡检",
+            "engine": "onnx"
+        });
+        body["algorithm"] = sched_spec.clone();
+        return Ok((sched_spec, body));
+    }
+
+    let enabled_plugins: Vec<String> = s["plugins"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|p| p["enabled"].as_bool().unwrap_or(true))
+                .filter_map(|p| p["plugin"].as_str().map(str::trim).filter(|n| !n.is_empty()))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !enabled_plugins.is_empty() {
+        let eng = s["engine_config"]["engine"]
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .or_else(|| s["engine"].as_str().filter(|x| !x.is_empty() && *x != "plugin"))
+            .unwrap_or("onnx");
+        let device = s["engine_config"]["device"].as_str().unwrap_or("auto");
+        let weight = s["engine_config"]["weight"]
+            .as_str()
+            .or_else(|| s["engine_config"]["path"].as_str());
+        let mut sched_spec = json!({
+            "engine": eng,
+            "device": device,
+            "plugins": enabled_plugins,
+        });
+        if let Some(w) = weight.filter(|x| !x.is_empty()) {
+            sched_spec["path"] = json!(w);
+        }
+        // Provide a compatible `algorithm` summary for older worker code paths
+        body["algorithm"] = json!({
+            "id": format!("stream-{}", s["id"].as_str().unwrap_or("s")),
+            "name": s["name"].as_str().unwrap_or("Stream Engine"),
+            "engine": eng,
+            "path": weight,
+            "device": device,
+            "precision": s["engine_config"]["precision"].clone(),
+            "threshold": s["engine_config"]["threshold"].as_f64().unwrap_or(0.25),
+        });
+        return Ok((sched_spec, body));
+    }
+
+    let algorithm = app.db.get("algorithms", field(s, "algorithm_id")?)?;
+    body["algorithm"] = algorithm.clone();
+    Ok((algorithm, body))
 }
 pub async fn upsert(
     State(app): State<App>,
@@ -803,31 +1221,19 @@ pub(crate) async fn start_or_stop_stream(
         return Ok(s);
     }
     if start {
-        let is_zero_shot = s["detect_mode"].as_str() == Some("zero_shot");
-        let algorithm = if is_zero_shot {
-            json!({
-                "id": "_zero_shot",
-                "name": "零样本 VLM 巡检",
-                "engine": "onnx"
-            })
-        } else {
-            app.db.get("algorithms", field(&s, "algorithm_id")?)?
-        };
-        app.db.get("pipelines", field(&s, "pipeline_id")?)?;
+        if let Some(pid) = s["pipeline_id"].as_str().filter(|p| !p.trim().is_empty()) {
+            app.db.get("pipelines", pid)?;
+        }
         let (source_config, preferred_node) = devices::resolve_stream_source(app, &s)?;
+        let (sched_spec, body) = build_worker_stream_payload(app, &s, source_config)?;
         let node = if let Some(nid) = preferred_node.as_deref() {
-            let mut spec = algorithm.clone();
+            let mut spec = sched_spec.clone();
             spec["node_id"] = json!(nid);
             app.worker_for(&spec)
-                .or_else(|_| app.worker_for(&algorithm))?
+                .or_else(|_| app.worker_for(&sched_spec))?
         } else {
-            app.worker_for(&algorithm)?
+            app.worker_for(&sched_spec)?
         };
-        let mut body = s.clone();
-        body["algorithm"] = algorithm;
-        if let Some(cfg) = source_config {
-            body["source_config"] = cfg;
-        }
         app.post(&node, "/streams/start", &body)
             .await
             .map_err(Error::upstream)?;
@@ -835,6 +1241,7 @@ pub(crate) async fn start_or_stop_stream(
         tracing::info!(
             stream_id = %key,
             node_id = %node["id"].as_str().unwrap_or(""),
+            analysis_mode = %s["analysis_mode"].as_str().unwrap_or("hybrid"),
             algorithm_id = %s["algorithm_id"].as_str().unwrap_or(""),
             "stream started"
         );

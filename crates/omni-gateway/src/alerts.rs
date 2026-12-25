@@ -29,6 +29,23 @@ fn build_alert_search_text(alert: &Value) -> String {
     if let Some(s) = extract_str(alert, "pipeline_id") {
         parts.push(format!("流程:{s}"));
     }
+    if let Some(s) = extract_str(alert, "analysis_mode") {
+        parts.push(match s {
+            "small_only" => "模式:只小模型 small_only".to_owned(),
+            "hybrid" => "模式:大小模型协同 hybrid".to_owned(),
+            "large_only" => "模式:只大模型 large_only".to_owned(),
+            _ => format!("模式:{s}"),
+        });
+    }
+    if let Some(s) = extract_str(alert, "trigger_route") {
+        parts.push(format!("路由:{s}"));
+    }
+    if let Some(plugins) = alert["active_plugins"].as_array() {
+        let pnames: Vec<&str> = plugins.iter().filter_map(Value::as_str).collect();
+        if !pnames.is_empty() {
+            parts.push(format!("插件:{}", pnames.join(" ")));
+        }
+    }
     if let Some(s) = extract_str(alert, "triage_result") {
         parts.push(match s {
             "confirmed" => "大模型确认 真警 confirmed".to_owned(),
@@ -282,6 +299,32 @@ impl App {
             Value::Null
         };
 
+        let analysis_mode = extract_str(raw_result, "analysis_mode")
+            .or_else(|| extract_str(input, "analysis_mode"))
+            .or_else(|| {
+                stream_row
+                    .as_ref()
+                    .and_then(|s| extract_str(s, "analysis_mode"))
+            })
+            .map(str::to_owned);
+        let engine = extract_str(raw_result, "engine")
+            .or_else(|| extract_str(input, "engine"))
+            .or_else(|| {
+                stream_row
+                    .as_ref()
+                    .and_then(|s| extract_str(s, "engine"))
+            })
+            .map(str::to_owned);
+        let active_plugins = raw_result["active_plugins"]
+            .as_array()
+            .or_else(|| input["active_plugins"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let trigger_route = extract_str(raw_result, "trigger_route").map(str::to_owned);
+        let evidence_mode = extract_str(raw_result, "evidence_mode").map(str::to_owned);
+        let decision_mode = extract_str(raw_result, "decision_mode").map(str::to_owned);
+        let fused_score = raw_result["fused_score"].as_f64();
+
         let created = now();
         let mut alert = json!({
             "id": alert_id,
@@ -289,6 +332,13 @@ impl App {
             "pipeline_id": pipeline_id,
             "stream_id": stream_id,
             "stream_name": stream_name,
+            "analysis_mode": analysis_mode,
+            "engine": engine,
+            "active_plugins": active_plugins,
+            "trigger_route": trigger_route,
+            "evidence_mode": evidence_mode,
+            "decision_mode": decision_mode,
+            "fused_score": fused_score,
             "tenant_id": tenant_id,
             "external_id": external_id,
             "stream_external_id": stream_external_id,
@@ -300,6 +350,8 @@ impl App {
             "risk_level": risk_level,
             "small_model": {
                 "algorithm_id": algorithm_id,
+                "engine": engine,
+                "plugins": active_plugins,
                 "score": small_score,
                 "detections": detections,
                 "detection_count": detections.len(),

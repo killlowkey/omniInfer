@@ -643,9 +643,102 @@ impl App {
             self.db.put("pipelines", &p)?;
         }
         for s in [
-            json!({"id":"cam-plaza","name":"园区主通道安防监控","url":"sample://cctv_pedestrians.mp4","fps":2.0,"threshold":0.35,"cooldown":15.0,"algorithm_id":"yolo-industrial","pipeline_id":"security","engine":"onnx","region":"华北园区","mode":"realtime","running":false,"annotate":true,"created":now()}),
-            json!({"id":"cam-factory","name":"工业车间安全作业区","url":"sample://worker_safety.mp4","fps":2.0,"threshold":0.35,"cooldown":15.0,"algorithm_id":"ppe-inspector","pipeline_id":"ppe","engine":"plugin","region":"华东工厂","mode":"realtime","running":false,"annotate":true,"created":now()}),
-            json!({"id":"cam-conveyor","name":"工业产线实时质检","url":"sample://factory_conveyor.mp4","fps":2.0,"threshold":0.35,"cooldown":15.0,"algorithm_id":"yolo-industrial","pipeline_id":"quality","engine":"onnx","region":"华东工厂","mode":"realtime","running":false,"annotate":true,"created":now()}),
+            json!({
+                "id": "cam-plaza",
+                "name": "园区主通道安防监控",
+                "url": "sample://cctv_pedestrians.mp4",
+                "fps": 2.0,
+                "threshold": 0.35,
+                "cooldown": 15.0,
+                "analysis_mode": "hybrid",
+                "detect_mode": "small_model",
+                "engine": "onnx",
+                "engine_config": {"engine": "onnx", "weight": "weights/yolov8n.onnx", "device": "auto", "precision": "fp32", "threshold": 0.28},
+                "plugins": [
+                    {"plugin": "object_detect", "enabled": true, "classes": ["person", "car"], "threshold": 0.30},
+                    {"plugin": "intrusion", "enabled": true, "classes": ["person"], "threshold": 0.35}
+                ],
+                "vlm_review": {
+                    "model": "ollama-qwen3-vl",
+                    "prompt": "",
+                    "trigger_strategy": "gray_zone",
+                    "low_threshold": 0.35,
+                    "high_threshold": 0.80,
+                    "trigger_labels": [],
+                    "evidence_mode": "all",
+                    "max_crops": 3,
+                    "pad_ratio": 0.15,
+                    "decision_mode": "vlm_veto",
+                    "vlm_weight": 0.6,
+                    "consensus_threshold": 0.6
+                },
+                "algorithm_id": "",
+                "pipeline_id": "",
+                "region": "华北园区",
+                "mode": "realtime",
+                "running": false,
+                "annotate": true,
+                "created": now()
+            }),
+            json!({
+                "id": "cam-factory",
+                "name": "工业车间安全作业区",
+                "url": "sample://worker_safety.mp4",
+                "fps": 2.0,
+                "threshold": 0.35,
+                "cooldown": 15.0,
+                "analysis_mode": "hybrid",
+                "detect_mode": "small_model",
+                "engine": "onnx",
+                "engine_config": {"engine": "onnx", "weight": "weights/yolov8n.onnx", "device": "auto", "precision": "fp32", "threshold": 0.25},
+                "plugins": [
+                    {"plugin": "ppe_safety", "enabled": true, "classes": ["no_helmet", "no_vest"], "threshold": 0.28},
+                    {"plugin": "fire_smoke", "enabled": true, "classes": ["fire", "smoke"], "threshold": 0.45}
+                ],
+                "vlm_review": {
+                    "model": "ollama-qwen3-vl",
+                    "prompt": "",
+                    "trigger_strategy": "always",
+                    "low_threshold": 0.35,
+                    "high_threshold": 0.80,
+                    "trigger_labels": [],
+                    "evidence_mode": "full_and_crops",
+                    "max_crops": 3,
+                    "pad_ratio": 0.15,
+                    "decision_mode": "vlm_veto",
+                    "vlm_weight": 0.6,
+                    "consensus_threshold": 0.6
+                },
+                "algorithm_id": "",
+                "pipeline_id": "",
+                "region": "华东工厂",
+                "mode": "realtime",
+                "running": false,
+                "annotate": true,
+                "created": now()
+            }),
+            json!({
+                "id": "cam-conveyor",
+                "name": "工业产线实时质检",
+                "url": "sample://factory_conveyor.mp4",
+                "fps": 2.0,
+                "threshold": 0.35,
+                "cooldown": 15.0,
+                "analysis_mode": "small_only",
+                "detect_mode": "small_model",
+                "engine": "onnx",
+                "engine_config": {"engine": "onnx", "weight": "weights/yolov8n.onnx", "device": "auto", "precision": "fp32", "threshold": 0.28},
+                "plugins": [
+                    {"plugin": "defect_inspect", "enabled": true, "classes": ["scratch", "surface_anomaly"], "threshold": 0.40}
+                ],
+                "algorithm_id": "",
+                "pipeline_id": "",
+                "region": "华东工厂",
+                "mode": "realtime",
+                "running": false,
+                "annotate": true,
+                "created": now()
+            }),
         ] {
             self.db.put("streams", &s)?;
         }

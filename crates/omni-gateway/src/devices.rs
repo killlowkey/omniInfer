@@ -652,10 +652,47 @@ pub async fn bind_channels(
 ) -> Api {
     let dev = app.db.get("devices", &key)?;
     let protocol = field(&dev, "protocol")?.to_owned();
-    let algorithm_id = field(&body, "algorithm_id")?.to_owned();
-    let pipeline_id = field(&body, "pipeline_id")?.to_owned();
-    let algo = app.db.get("algorithms", &algorithm_id)?;
-    app.db.get("pipelines", &pipeline_id)?;
+    let algorithm_id = body["algorithm_id"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let pipeline_id = body["pipeline_id"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let analysis_mode = body["analysis_mode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let has_plugins = body["plugins"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty());
+    if !pipeline_id.is_empty() {
+        app.db.get("pipelines", &pipeline_id)?;
+    }
+    let fallback_engine = if !algorithm_id.is_empty() {
+        app.db.get("algorithms", &algorithm_id)?["engine"].clone()
+    } else if analysis_mode.as_deref() == Some("large_only") {
+        json!("large_only")
+    } else {
+        body["engine_config"]["engine"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| json!(s))
+            .unwrap_or_else(|| json!("onnx"))
+    };
+    if !has_plugins
+        && analysis_mode.as_deref() != Some("large_only")
+        && algorithm_id.is_empty()
+    {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "provide `plugins` or `algorithm_id`".into(),
+        ));
+    }
 
     let fps = body["fps"].as_f64().unwrap_or(2.0);
     check(fps.is_finite() && fps > 0.0 && fps <= 120.0, "invalid fps")?;
@@ -734,7 +771,7 @@ pub async fn bind_channels(
         } else {
             format!("{dev_name} · {cname}")
         };
-        let stream_val = json!({
+        let mut stream_val = json!({
             "id": sid,
             "name": display_name,
             "url": url,
@@ -744,7 +781,8 @@ pub async fn bind_channels(
             "transport": transport,
             "algorithm_id": algorithm_id,
             "pipeline_id": pipeline_id,
-            "engine": algo["engine"].clone(),
+            "analysis_mode": analysis_mode.as_deref().unwrap_or("hybrid"),
+            "engine": fallback_engine,
             "region": region,
             "tenant_id": dev["tenant_id"].clone(),
             "external_id": dev["external_id"].clone(),
@@ -757,6 +795,16 @@ pub async fn bind_channels(
             "running": false,
             "created": now(),
         });
+        if body["engine_config"].is_object() {
+            stream_val["engine_config"] = body["engine_config"].clone();
+        }
+        if body["plugins"].is_array() {
+            stream_val["plugins"] = body["plugins"].clone();
+        }
+        if body["vlm_review"].is_object() {
+            stream_val["vlm_review"] = body["vlm_review"].clone();
+        }
+        admin::normalize_and_validate_stream(&app, &mut stream_val)?;
         let already_running = {
             let _guard = app.stream_lock.lock().await;
             if let Ok(old) = app.db.get("streams", &sid)

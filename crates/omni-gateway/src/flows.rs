@@ -486,6 +486,605 @@ impl App {
             }
         }
     }
+    pub(crate) async fn execute_roi_crop(
+        &self,
+        state: &mut Value,
+        max_crops: usize,
+        pad_ratio: f64,
+        keep_full: bool,
+    ) {
+        let source_img = state["full_image"]
+            .as_str()
+            .or_else(|| state["image"].as_str())
+            .map(str::to_owned);
+        if let Some(img_str) = source_img {
+            if state["full_image"].is_null() {
+                state["full_image"] = json!(img_str);
+            }
+            let mut boxes: Vec<Value> = state["detections"]
+                .as_array()
+                .map(|dets| {
+                    dets.iter()
+                        .filter_map(|d| d.get("box"))
+                        .filter(|b| {
+                            b.as_array().is_some_and(|arr| {
+                                arr.len() == 4
+                                    && arr
+                                        .iter()
+                                        .all(|n| n.as_f64().is_some_and(f64::is_finite))
+                            })
+                        })
+                        .take(max_crops.clamp(1, 4))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut crops: Vec<Value> = Vec::new();
+            for bx in boxes.drain(..) {
+                if let Ok(crop) = self
+                    .call(
+                        &Value::Null,
+                        "/crop",
+                        json!({"image": img_str, "box": bx, "pad_ratio": pad_ratio.clamp(0.0, 0.5)}),
+                    )
+                    .await
+                    && crop["image"].is_string()
+                {
+                    crops.push(crop["image"].clone());
+                }
+            }
+            if !crops.is_empty() {
+                if !keep_full {
+                    state["image"] = crops[0].clone();
+                }
+                state["crop_images"] = Value::Array(crops);
+            }
+        }
+    }
+
+    pub(crate) async fn execute_vlm_review(
+        &self,
+        model: &str,
+        prompt: &str,
+        state: &mut Value,
+    ) -> anyhow::Result<u64> {
+        let _vlm_permit = self
+            .vlm_semaphore
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("vlm concurrency limiter closed"))?;
+        let vlm_started = Instant::now();
+        let stream_id = state["stream_id"].as_str();
+        let algo_id = state["algorithm_id"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+        let memories = self.negative_memories_for(stream_id, algo_id);
+        let mut base_prompt = prompt.to_owned();
+        if !memories.is_empty() {
+            base_prompt.push_str("\n\n【历史防误报记忆（以下场景已被人工确认为误报，若匹配请判 confirmed=false）】\n");
+            for (i, m) in memories.iter().enumerate() {
+                base_prompt.push_str(&format!("{}. {m}\n", i + 1));
+            }
+        }
+        let opts = json!({
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "vlm_review",
+                    "strict": false,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "confirmed": { "type": "boolean" },
+                            "description": { "type": "string" },
+                            "reason": { "type": "string" },
+                            "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
+                            "confidence": { "type": "number" }
+                        },
+                        "required": ["confirmed", "description"]
+                    }
+                }
+            },
+            "reasoning_effort": "none",
+            "temperature": 0.1
+        });
+        let resp = self
+            .answer_with_meta(model, &base_prompt, state, true, opts)
+            .await?;
+        let vlm_latency_ms = vlm_started.elapsed().as_millis() as u64;
+        let text = resp.text;
+        let result = match parse_vlm_json(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                let preview: String = text.trim().chars().take(240).collect();
+                tracing::warn!(
+                    model = %model,
+                    raw_preview = %preview,
+                    "vlm_analyze response did not contain valid JSON object"
+                );
+                return Err(e);
+            }
+        };
+        let confirmed = result["confirmed"]
+            .as_bool()
+            .or_else(|| {
+                result["confirmed"].as_str().and_then(|s| {
+                    match s.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" => Some(true),
+                        "false" | "0" | "no" => Some(false),
+                        _ => None,
+                    }
+                })
+            })
+            .or_else(|| {
+                result["confirmed"].as_i64().and_then(|n| match n {
+                    1 => Some(true),
+                    0 => Some(false),
+                    _ => None,
+                })
+            })
+            .context("expected boolean confirmed")?;
+        state["confirmed"] = json!(confirmed);
+        state["description"] = if result["description"].is_string() {
+            result["description"].clone()
+        } else {
+            json!(text.trim())
+        };
+        if let Some(reason) = result["reason"].as_str() {
+            state["reason"] = json!(reason);
+        }
+        if let Some(rl) = result["risk_level"].as_str()
+            && matches!(rl, "low" | "medium" | "high")
+        {
+            state["risk_level"] = json!(rl);
+        }
+        if let Some(conf) = result["confidence"].as_f64() {
+            state["vlm_confidence"] = json!(conf.clamp(0.0, 1.0));
+        }
+        state["vlm_model"] = json!(model);
+        state["vlm_latency_ms"] = json!(vlm_latency_ms);
+        state["vlm_input_tokens"] = json!(resp.input_tokens);
+        state["vlm_output_tokens"] = json!(resp.output_tokens);
+        Ok(vlm_latency_ms)
+    }
+
+    pub async fn execute_stream_trigger(
+        &self,
+        stream: &Value,
+        mut state: Value,
+    ) -> anyhow::Result<Value> {
+        let run_id = id();
+        let start = Instant::now();
+        let sid = stream["id"].as_str().unwrap_or("");
+        let analysis_mode = stream["analysis_mode"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if stream["detect_mode"].as_str() == Some("zero_shot") {
+                    "large_only"
+                } else {
+                    "hybrid"
+                }
+            });
+        let engine = state["engine"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| stream["engine_config"]["engine"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| stream["engine"].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or("onnx")
+            .to_owned();
+        let active_plugins: Vec<String> = state["active_plugins"]
+            .as_array()
+            .or_else(|| stream["plugins"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        if let Some(s) = item.as_str() {
+                            Some(s.to_owned())
+                        } else if item["enabled"].as_bool().unwrap_or(true) {
+                            item["plugin"].as_str().map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let small_score = state["score"].as_f64().unwrap_or(0.0);
+        state["analysis_mode"] = json!(analysis_mode);
+        state["engine"] = json!(engine);
+        state["active_plugins"] = json!(active_plugins);
+        let input_snapshot = state.clone();
+
+        let span = tracing::info_span!(
+            "stream_analysis",
+            run_id = %run_id,
+            stream_id = %sid,
+            analysis_mode = %analysis_mode
+        );
+
+        let vlm_cfg = &stream["vlm_review"];
+        let mut trace: Vec<Value> = Vec::new();
+        let mut filtered = false;
+
+        let exec_res: anyhow::Result<()> = async {
+            match analysis_mode {
+                "small_only" => {
+                    trace.push(json!({
+                        "id": "small_infer",
+                        "type": "algorithm",
+                        "duration_ms": 0,
+                        "output": {
+                            "engine": engine,
+                            "plugins": active_plugins,
+                            "score": small_score,
+                            "detection_count": state["detections"].as_array().map_or(0, Vec::len),
+                        }
+                    }));
+                    state["trigger_route"] = json!("small_only");
+                    filtered = false;
+                }
+                "large_only" => {
+                    let model = vlm_cfg["model"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| admin::pick_default_vlm_model(self))
+                        .context("no enabled VLM model configured for large_only stream")?;
+                    let evidence_mode = vlm_cfg["evidence_mode"]
+                        .as_str()
+                        .unwrap_or("full_and_temporal");
+                    if matches!(evidence_mode, "full" | "full_and_crops")
+                        && let Some(obj) = state.as_object_mut()
+                    {
+                        obj.remove("keyframes_strip");
+                    }
+                    let prompt = vlm_cfg["prompt"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            stream["zero_shot_prompt"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| state["query"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                        .unwrap_or("请作为现场视觉巡检专家检查画面是否存在安全隐患或异常事件，返回 JSON {confirmed, confidence, risk_level, description, reason}。")
+                        .to_owned();
+                    let vlm_ms = self.execute_vlm_review(&model, &prompt, &mut state).await?;
+                    let confirmed = state["confirmed"].as_bool().unwrap_or(false);
+                    filtered = !confirmed;
+                    state["trigger_route"] = json!("large_only");
+                    state["evidence_mode"] = json!(evidence_mode);
+                    trace.push(json!({
+                        "id": "vlm_patrol",
+                        "type": "vlm_analyze",
+                        "duration_ms": vlm_ms,
+                        "output": {
+                            "model": model,
+                            "confirmed": confirmed,
+                            "description": state["description"].clone(),
+                            "risk_level": state["risk_level"].clone(),
+                        }
+                    }));
+                }
+                _ => {
+                    // Hybrid mode: small model screening + configurable VLM compounding strategy
+                    trace.push(json!({
+                        "id": "small_infer",
+                        "type": "algorithm",
+                        "duration_ms": 0,
+                        "output": {
+                            "engine": engine,
+                            "plugins": active_plugins,
+                            "score": small_score,
+                            "detection_count": state["detections"].as_array().map_or(0, Vec::len),
+                        }
+                    }));
+
+                    let trigger_strategy = vlm_cfg["trigger_strategy"]
+                        .as_str()
+                        .unwrap_or("gray_zone");
+                    let low_thres = vlm_cfg["low_threshold"].as_f64().unwrap_or(0.35);
+                    let high_thres = vlm_cfg["high_threshold"].as_f64().unwrap_or(0.80);
+                    let evidence_mode = vlm_cfg["evidence_mode"]
+                        .as_str()
+                        .unwrap_or("full_and_crops");
+                    let max_crops = vlm_cfg["max_crops"].as_u64().unwrap_or(3).clamp(1, 4) as usize;
+                    let pad_ratio = vlm_cfg["pad_ratio"].as_f64().unwrap_or(0.15).clamp(0.0, 0.5);
+                    let decision_mode = vlm_cfg["decision_mode"].as_str().unwrap_or("vlm_veto");
+                    let vlm_weight = vlm_cfg["vlm_weight"].as_f64().unwrap_or(0.6).clamp(0.0, 1.0);
+                    let consensus_thres = vlm_cfg["consensus_threshold"]
+                        .as_f64()
+                        .unwrap_or(0.6)
+                        .clamp(0.0, 1.0);
+
+                    let should_call_vlm: bool;
+                    let route_label: &str;
+
+                    match trigger_strategy {
+                        "gray_zone" => {
+                            if small_score < low_thres {
+                                should_call_vlm = false;
+                                filtered = true;
+                                route_label = "gray_zone_drop";
+                            } else if small_score >= high_thres {
+                                should_call_vlm = false;
+                                filtered = false;
+                                route_label = "gray_zone_direct";
+                            } else {
+                                should_call_vlm = true;
+                                route_label = "gray_zone_vlm";
+                            }
+                        }
+                        "by_label" => {
+                            let target_labels: Vec<String> = vlm_cfg["trigger_labels"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                                        .filter(|s| !s.is_empty())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let matched = if target_labels.is_empty() {
+                                true
+                            } else {
+                                state["detections"].as_array().is_some_and(|dets| {
+                                    dets.iter().any(|d| {
+                                        d["label"]
+                                            .as_str()
+                                            .map(|l| l.trim().to_ascii_lowercase())
+                                            .is_some_and(|l| target_labels.contains(&l))
+                                    })
+                                })
+                            };
+                            if matched {
+                                should_call_vlm = true;
+                                route_label = "label_vlm";
+                            } else {
+                                should_call_vlm = false;
+                                filtered = false;
+                                route_label = "label_direct";
+                            }
+                        }
+                        _ => {
+                            should_call_vlm = true;
+                            route_label = "always_vlm";
+                        }
+                    }
+
+                    state["trigger_route"] = json!(route_label);
+                    state["evidence_mode"] = json!(evidence_mode);
+                    state["decision_mode"] = json!(decision_mode);
+                    trace.push(json!({
+                        "id": "route_gate",
+                        "type": "condition",
+                        "condition": should_call_vlm,
+                        "duration_ms": 0,
+                        "output": {
+                            "strategy": trigger_strategy,
+                            "route": route_label,
+                            "score": small_score,
+                            "low_threshold": low_thres,
+                            "high_threshold": high_thres,
+                        }
+                    }));
+
+                    if should_call_vlm {
+                        if matches!(evidence_mode, "full_and_crops" | "all") {
+                            let t_crop = Instant::now();
+                            self.execute_roi_crop(&mut state, max_crops, pad_ratio, true)
+                                .await;
+                            let crop_cnt = state["crop_images"].as_array().map_or(0, Vec::len);
+                            trace.push(json!({
+                                "id": "roi_crop",
+                                "type": "roi_crop",
+                                "duration_ms": t_crop.elapsed().as_millis() as u64,
+                                "output": {"crops_count": crop_cnt, "pad_ratio": pad_ratio}
+                            }));
+                        }
+                        if matches!(evidence_mode, "full" | "full_and_crops")
+                            && let Some(obj) = state.as_object_mut()
+                        {
+                            obj.remove("keyframes_strip");
+                        }
+
+                        let model = vlm_cfg["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| admin::pick_default_vlm_model(self))
+                            .context("no enabled VLM model configured for hybrid stream")?;
+
+                        let custom_prompt = vlm_cfg["prompt"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let auto_prompt = build_auto_vlm_prompt(
+                            &active_plugins,
+                            trigger_strategy,
+                            small_score,
+                            low_thres,
+                            high_thres,
+                        );
+                        let effective_prompt = custom_prompt.unwrap_or(&auto_prompt);
+
+                        let vlm_ms = self
+                            .execute_vlm_review(&model, effective_prompt, &mut state)
+                            .await?;
+                        let vlm_raw_confirmed = state["confirmed"].as_bool().unwrap_or(false);
+                        let vlm_conf = state["vlm_confidence"].as_f64().unwrap_or(0.85);
+                        state["vlm_raw_confirmed"] = json!(vlm_raw_confirmed);
+
+                        let final_confirmed = match decision_mode {
+                            "vlm_enhance" => {
+                                state["confirmed"] = json!(true);
+                                true
+                            }
+                            "consensus" => {
+                                let vlm_pos = if vlm_raw_confirmed {
+                                    vlm_conf
+                                } else {
+                                    1.0 - vlm_conf
+                                };
+                                let fused = ((1.0 - vlm_weight) * small_score
+                                    + vlm_weight * vlm_pos)
+                                    .clamp(0.0, 1.0);
+                                let fused_rounded = (fused * 10_000.0).round() / 10_000.0;
+                                let ok = fused_rounded >= consensus_thres;
+                                state["fused_score"] = json!(fused_rounded);
+                                state["confirmed"] = json!(ok);
+                                ok
+                            }
+                            _ => vlm_raw_confirmed,
+                        };
+                        filtered = !final_confirmed;
+
+                        trace.push(json!({
+                            "id": "vlm_review",
+                            "type": "vlm_analyze",
+                            "duration_ms": vlm_ms,
+                            "output": {
+                                "model": model,
+                                "decision_mode": decision_mode,
+                                "vlm_raw_confirmed": vlm_raw_confirmed,
+                                "confirmed": final_confirmed,
+                                "fused_score": state["fused_score"].clone(),
+                                "description": state["description"].clone(),
+                                "risk_level": state["risk_level"].clone(),
+                            }
+                        }));
+                    }
+                }
+            }
+            Ok(())
+        }
+        .instrument(span.clone())
+        .await;
+
+        let duration_ms = start.elapsed().as_millis() as u64;
+        match exec_res {
+            Ok(()) => {
+                state["pipeline_id"] = json!("");
+                state["run_id"] = json!(run_id);
+                state["trace"] = json!(trace);
+                state["filtered"] = json!(filtered);
+
+                let mut alert_triage = String::new();
+                if let Ok(Some(alert)) =
+                    self.record_pipeline_alert("", &run_id, &input_snapshot, &state)
+                {
+                    state["alert_id"] = alert["id"].clone();
+                    state["evidence"] = alert["evidence"].clone();
+                    if !alert["evidence_urls"].is_null() {
+                        state["evidence_urls"] = alert["evidence_urls"].clone();
+                    }
+                    state["triage_result"] = alert["triage_result"].clone();
+                    state["risk_level"] = alert["risk_level"].clone();
+                    alert_triage = alert["triage_result"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    for k in [
+                        "tenant_id",
+                        "external_id",
+                        "stream_external_id",
+                        "region",
+                        "metadata",
+                    ] {
+                        if !alert[k].is_null() {
+                            state[k] = alert[k].clone();
+                        }
+                    }
+                }
+
+                if let Some(obj) = state.as_object_mut() {
+                    obj.remove("image");
+                    obj.remove("full_image");
+                    obj.remove("crop_images");
+                    obj.remove("keyframes_strip");
+                }
+                let persisted = strip_heavy_images(&state);
+                self.db.put(
+                    "runs",
+                    &json!({"id": run_id, "created": now(), "result": persisted}),
+                )?;
+                if filtered {
+                    self.emit("alert.filtered", persisted.clone(), None)?;
+                } else if matches!(alert_triage.as_str(), "confirmed" | "direct_confirmed") {
+                    self.emit("alert.confirmed", persisted.clone(), None)?;
+                }
+                if !filtered {
+                    self.emit("pipeline.completed", persisted.clone(), None)?;
+                }
+                let _enter = span.enter();
+                tracing::info!(
+                    duration_ms,
+                    analysis_mode,
+                    route = %persisted["trigger_route"].as_str().unwrap_or(""),
+                    filtered,
+                    "self-contained stream trigger completed"
+                );
+                Ok(state)
+            }
+            Err(e) => {
+                let _enter = span.enter();
+                tracing::error!(duration_ms, error = %e, "self-contained stream trigger failed");
+                let fail = json!({
+                    "id": run_id,
+                    "stream_id": sid,
+                    "pipeline_id": "",
+                    "created": now(),
+                    "error": format!("{e:#}")
+                });
+                self.db.put("runs", &fail)?;
+                self.emit("pipeline.failed", fail, None)?;
+                Err(e)
+            }
+        }
+    }
+}
+
+fn build_auto_vlm_prompt(
+    plugins: &[String],
+    trigger_strategy: &str,
+    score: f64,
+    low: f64,
+    high: f64,
+) -> String {
+    let mut focus = Vec::new();
+    for p in plugins {
+        let desc = match p.as_str() {
+            "ppe_safety" => "作业人员安全帽与反光背心佩戴合规性",
+            "fire_smoke" => "明火与烟雾火灾隐患（排除反光、灯光、蒸汽误报）",
+            "intrusion" => "禁区人员或车辆越界入侵行为",
+            "defect_inspect" => "产线产品表面划痕与异物缺陷",
+            "traffic_count" => "道路人车密度与交通异常",
+            "object_detect" => "检出目标的真实性与异常风险",
+            other => other,
+        };
+        focus.push(desc);
+    }
+    let scope = if focus.is_empty() {
+        "画面中的视觉异常与安全风险".to_owned()
+    } else {
+        focus.join("、")
+    };
+    let prefix = if trigger_strategy == "gray_zone" {
+        format!(
+            "当前小模型置信度处于灰区({score:.2}，设定灰区 {low:.2}~{high:.2})，"
+        )
+    } else {
+        format!("当前小模型触发置信度为 {score:.2}，")
+    };
+    format!(
+        "{prefix}请结合提供的画面重点复核【{scope}】是否存在真实异常，返回 JSON {{confirmed, confidence, risk_level, description, reason}}。"
+    )
 }
 struct Executor<'a> {
     app: &'a App,
@@ -515,53 +1114,8 @@ impl NodeExecutor for Executor<'_> {
                 let max_crops = node["max_crops"].as_u64().unwrap_or(3).clamp(1, 4) as usize;
                 let pad_ratio = node["pad_ratio"].as_f64().unwrap_or(0.15).clamp(0.0, 0.5);
                 let keep_full = node["keep_full_image"].as_bool().unwrap_or(true);
-                let source_img = state["full_image"]
-                    .as_str()
-                    .or_else(|| state["image"].as_str())
-                    .map(str::to_owned);
-                if let Some(img_str) = source_img {
-                    if state["full_image"].is_null() {
-                        state["full_image"] = json!(img_str);
-                    }
-                    let mut boxes: Vec<Value> = state["detections"]
-                        .as_array()
-                        .map(|dets| {
-                            dets.iter()
-                                .filter_map(|d| d.get("box"))
-                                .filter(|b| {
-                                    b.as_array().is_some_and(|arr| {
-                                        arr.len() == 4
-                                            && arr
-                                                .iter()
-                                                .all(|n| n.as_f64().is_some_and(f64::is_finite))
-                                    })
-                                })
-                                .take(max_crops)
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut crops: Vec<Value> = Vec::new();
-                    for bx in boxes.drain(..) {
-                        if let Ok(crop) = app
-                            .call(
-                                &Value::Null,
-                                "/crop",
-                                json!({"image": img_str, "box": bx, "pad_ratio": pad_ratio}),
-                            )
-                            .await
-                            && crop["image"].is_string()
-                        {
-                            crops.push(crop["image"].clone());
-                        }
-                    }
-                    if !crops.is_empty() {
-                        if !keep_full {
-                            state["image"] = crops[0].clone();
-                        }
-                        state["crop_images"] = Value::Array(crops);
-                    }
-                }
+                app.execute_roi_crop(state, max_crops, pad_ratio, keep_full)
+                    .await;
             }
             "kb_retrieve" => {
                 let query = state["description"]
@@ -579,105 +1133,11 @@ impl NodeExecutor for Executor<'_> {
                 state["citations"] = json!(hits);
             }
             "vlm_analyze" => {
-                let _vlm_permit = app
-                    .vlm_semaphore
-                    .acquire()
-                    .await
-                    .map_err(|_| anyhow::anyhow!("vlm concurrency limiter closed"))?;
                 let model = field(node, "model")?;
-                let vlm_started = Instant::now();
-                let stream_id = state["stream_id"].as_str();
-                let algo_id = state["algorithm_id"].as_str();
-                let memories = app.negative_memories_for(stream_id, algo_id);
-                let mut base_prompt = node["prompt"]
+                let base_prompt = node["prompt"]
                     .as_str()
-                    .unwrap_or("返回 JSON {confirmed:bool,description:string,reason?:string,risk_level?:low|medium|high,confidence?:0..1}")
-                    .to_owned();
-                if !memories.is_empty() {
-                    base_prompt.push_str("\n\n【历史防误报记忆（以下场景已被人工确认为误报，若匹配请判 confirmed=false）】\n");
-                    for (i, m) in memories.iter().enumerate() {
-                        base_prompt.push_str(&format!("{}. {m}\n", i + 1));
-                    }
-                }
-                let opts = json!({
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": "vlm_review",
-                            "strict": false,
-                            "schema": {
-                                "type": "object",
-                                "properties": {
-                                    "confirmed": { "type": "boolean" },
-                                    "description": { "type": "string" },
-                                    "reason": { "type": "string" },
-                                    "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
-                                    "confidence": { "type": "number" }
-                                },
-                                "required": ["confirmed", "description"]
-                            }
-                        }
-                    },
-                    "reasoning_effort": "none",
-                    "temperature": 0.1
-                });
-                let resp = app
-                    .answer_with_meta(model, &base_prompt, state, true, opts)
-                    .await?;
-                let vlm_latency_ms = vlm_started.elapsed().as_millis() as u64;
-                let text = resp.text;
-                let result = match parse_vlm_json(&text) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let preview: String = text.trim().chars().take(240).collect();
-                        tracing::warn!(
-                            model = %model,
-                            raw_preview = %preview,
-                            "vlm_analyze response did not contain valid JSON object"
-                        );
-                        return Err(e);
-                    }
-                };
-                let confirmed = result["confirmed"]
-                    .as_bool()
-                    .or_else(|| {
-                        result["confirmed"].as_str().and_then(|s| {
-                            match s.trim().to_ascii_lowercase().as_str() {
-                                "true" | "1" | "yes" => Some(true),
-                                "false" | "0" | "no" => Some(false),
-                                _ => None,
-                            }
-                        })
-                    })
-                    .or_else(|| {
-                        result["confirmed"].as_i64().and_then(|n| match n {
-                            1 => Some(true),
-                            0 => Some(false),
-                            _ => None,
-                        })
-                    })
-                    .context("expected boolean confirmed")?;
-                state["confirmed"] = json!(confirmed);
-                state["description"] = if result["description"].is_string() {
-                    result["description"].clone()
-                } else {
-                    json!(text.trim())
-                };
-                if let Some(reason) = result["reason"].as_str() {
-                    state["reason"] = json!(reason);
-                }
-                if let Some(rl) = result["risk_level"].as_str()
-                    && matches!(rl, "low" | "medium" | "high")
-                {
-                    state["risk_level"] = json!(rl);
-                }
-                if let Some(conf) = result["confidence"].as_f64() {
-                    state["vlm_confidence"] = json!(conf.clamp(0.0, 1.0));
-                }
-                state["vlm_model"] = json!(model);
-                state["vlm_latency_ms"] = json!(vlm_latency_ms);
-                state["vlm_input_tokens"] = json!(resp.input_tokens);
-                state["vlm_output_tokens"] = json!(resp.output_tokens);
+                    .unwrap_or("返回 JSON {confirmed:bool,description:string,reason?:string,risk_level?:low|medium|high,confidence?:0..1}");
+                app.execute_vlm_review(model, base_prompt, state).await?;
             }
             "llm_reason" => {
                 let _vlm_permit = app
@@ -973,7 +1433,9 @@ impl Drop for ActiveStreamGuard {
 }
 pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
     let stream = app.db.get("streams", field(&v, "stream_id")?)?;
-    if stream["running"] != true || stream["pipeline_id"] != v["pipeline_id"] {
+    let stream_pid = stream["pipeline_id"].as_str().unwrap_or("").trim();
+    let req_pid = v["pipeline_id"].as_str().unwrap_or("").trim();
+    if stream["running"] != true || stream_pid != req_pid {
         return Err(anyhow::anyhow!("stream inactive").into());
     }
     let sid = field(&stream, "id")?.to_owned();
@@ -993,7 +1455,7 @@ pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
         active: app.active_stream_pipelines.clone(),
         stream_id: sid.clone(),
     };
-    let pid = field(&v, "pipeline_id")?.to_owned();
+    let pid = stream_pid.to_owned();
     let aid = stream["algorithm_id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1032,6 +1494,7 @@ pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
         json!({
             "stream_id": sid,
             "pipeline_id": pid,
+            "analysis_mode": stream["analysis_mode"].clone(),
             "tenant_id": stream["tenant_id"].clone(),
             "stream_external_id": stream["external_id"].clone(),
             "region": stream["region"].clone(),
@@ -1050,13 +1513,20 @@ pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
             stream_id = %sid,
             pipeline_id = %pid
         );
+        let stream_owned = stream.clone();
         tokio::spawn(
             logging::CURRENT_REQUEST_ID
                 .scope(rid, async move {
                     let _active_guard = active_guard;
                     let _permit = permit;
-                    if let Err(e) = app.run(&pid, trigger_input, aid).await {
-                        tracing::warn!(pipeline = %pid, error = %e, "stream pipeline failed");
+                    let res = if pid.is_empty() {
+                        app.execute_stream_trigger(&stream_owned, trigger_input)
+                            .await
+                    } else {
+                        app.run(&pid, trigger_input, aid).await
+                    };
+                    if let Err(e) = res {
+                        tracing::warn!(stream_id = %sid, pipeline = %pid, error = %e, "stream analysis failed");
                     }
                 })
                 .instrument(span),
@@ -1114,11 +1584,23 @@ pub(crate) async fn run_trigger_queue_worker(app: App) {
                     .scope(item.request_id, async move {
                         let _active_guard = active_guard;
                         let _permit = permit;
-                        if let Err(e) = run_app
-                            .run(&item.pipeline_id, item.input, item.algorithm_id)
-                            .await
-                        {
-                            tracing::warn!(pipeline = %item.pipeline_id, error = %e, "queued stream pipeline failed");
+                        let res = if item.pipeline_id.is_empty() {
+                            match run_app.db.get("streams", &item.stream_id) {
+                                Ok(s) => run_app.execute_stream_trigger(&s, item.input).await,
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            run_app
+                                .run(&item.pipeline_id, item.input, item.algorithm_id)
+                                .await
+                        };
+                        if let Err(e) = res {
+                            tracing::warn!(
+                                stream_id = %item.stream_id,
+                                pipeline = %item.pipeline_id,
+                                error = %e,
+                                "queued stream analysis failed"
+                            );
                         }
                     })
                     .instrument(span),

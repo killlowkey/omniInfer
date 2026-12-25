@@ -43,23 +43,21 @@ import {
   Badge,
   Delete,
   Empty,
+  ENGINE_LABEL,
   eventLabel,
-  Form,
-  identity,
-  Identity,
   isWorkerOnline,
   Json,
   Modal,
-  Options,
   relativeTime,
   RunResultView,
-  str,
   time,
   useConsole,
 } from './ui'
 import { ClusterScaleManager, ClusterStreamsExplorer } from './ClusterPanel'
 import { DevicesPanel } from './DevicesPanel'
+import { resolvePluginMeta } from './EnginesAndPlugins'
 import { RoiEditorModal } from './RoiEditorModal'
+import { StreamConfigModal } from './StreamConfigModal'
 import { Pagination, usePagination } from './Pagination'
 import {
   DEFAULT_OVERLAY_OPTIONS,
@@ -755,11 +753,38 @@ function StreamCard({
   const { data, refresh, notice } = useConsole()
   const snapshot = useStreamDetections(stream.id, Boolean(stream.running) && !paused)
 
-  const algName =
-    stream.detect_mode === 'zero_shot'
-      ? '零样本 VLM 巡检'
-      : (data.algorithms.find((a) => a.id === stream.algorithm_id)?.name ?? stream.algorithm_id)
-  const pipeName = data.pipelines.find((p) => p.id === stream.pipeline_id)?.name ?? stream.pipeline_id
+  const effMode =
+    stream.analysis_mode ?? (stream.detect_mode === 'zero_shot' ? 'large_only' : 'hybrid')
+  const modeBadge =
+    effMode === 'small_only'
+      ? { label: '只小模型', tone: 'info' as const }
+      : effMode === 'large_only'
+        ? { label: '只大模型', tone: 'indigo' as const }
+        : {
+            label:
+              stream.vlm_review?.trigger_strategy === 'gray_zone'
+                ? '大小模型·灰区'
+                : stream.vlm_review?.trigger_strategy === 'by_label'
+                  ? '大小模型·按类'
+                  : '大小模型',
+            tone: 'success' as const,
+          }
+  const engineId =
+    effMode === 'large_only'
+      ? ''
+      : stream.engine_config?.engine ||
+        (stream.engine && !['plugin', 'zero_shot', 'large_only'].includes(stream.engine)
+          ? stream.engine
+          : '')
+  const engineName = engineId ? (ENGINE_LABEL[engineId] ?? engineId.toUpperCase()) : ''
+  const mountedPlugins = (stream.plugins ?? []).filter((p) => p.enabled !== false)
+  const legacyAlgName =
+    stream.algorithm_id
+      ? (data.algorithms.find((a) => a.id === stream.algorithm_id)?.name ?? stream.algorithm_id)
+      : ''
+  const pipeName = stream.pipeline_id
+    ? (data.pipelines.find((p) => p.id === stream.pipeline_id)?.name ?? stream.pipeline_id)
+    : ''
   const metaTitle = `${stream.url} · 采样 ${stream.fps} FPS · 阈值 ${stream.threshold} · 冷却 ${stream.cooldown}s`
 
   return (
@@ -824,19 +849,49 @@ function StreamCard({
 
         <div className="stream-card-row2">
           <div className="stream-chain-inline">
-            <span className="chain-chip" title={algName}>
-              <Cpu />
-              <span className="chain-label">{algName}</span>
-            </span>
-            <ArrowRight className="chain-sep" />
-            <a
-              href={'#pipelines/' + stream.pipeline_id}
-              className="chain-chip chain-link"
-              title={`跳转流程：${pipeName}`}
-            >
-              <Workflow />
-              <span className="chain-label">{pipeName}</span>
-            </a>
+            <Badge tone={modeBadge.tone}>{modeBadge.label}</Badge>
+            {engineName && (
+              <span className="chain-chip" title={`引擎：${engineName}`}>
+                <Cpu />
+                <span className="chain-label">{engineName}</span>
+              </span>
+            )}
+            {mountedPlugins.length > 0 ? (
+              mountedPlugins.slice(0, 2).map((p) => {
+                const pm = resolvePluginMeta(p.plugin)
+                return (
+                  <span
+                    key={p.plugin}
+                    className="chain-chip"
+                    title={`${pm.title}${p.classes?.length ? ` · 目标：${p.classes.join(', ')}` : ''}`}
+                  >
+                    <span className="chain-label">{pm.title}</span>
+                  </span>
+                )
+              })
+            ) : legacyAlgName ? (
+              <span className="chain-chip" title={legacyAlgName}>
+                <span className="chain-label">{legacyAlgName}</span>
+              </span>
+            ) : null}
+            {mountedPlugins.length > 2 && (
+              <span className="chain-chip" title={mountedPlugins.map((p) => resolvePluginMeta(p.plugin).title).join('、')}>
+                +{mountedPlugins.length - 2}
+              </span>
+            )}
+            {pipeName && (
+              <>
+                <ArrowRight className="chain-sep" />
+                <a
+                  href={'#pipelines/' + stream.pipeline_id}
+                  className="chain-chip chain-link"
+                  title={`自定义流程：${pipeName}`}
+                >
+                  <Workflow />
+                  <span className="chain-label">{pipeName}</span>
+                </a>
+              </>
+            )}
           </div>
           <span className="stream-spec-inline" title={metaTitle}>
             {stream.fps}fps · {stream.threshold}
@@ -946,8 +1001,6 @@ export function Streams() {
   const [tab, setTab] = useState<'live' | 'devices' | 'cluster' | 'events'>('live')
   const [item, edit] = useState<Stream | null>()
   const [roiStream, setRoiStream] = useState<Stream | null>(null)
-  const [urlDraft, setUrlDraft] = useState('synthetic')
-  const [detectModeDraft, setDetectModeDraft] = useState<'small_model' | 'zero_shot'>('small_model')
   const [expandedId, setExpandedId] = useState<string>()
   const [sampleVideos, setSampleVideos] = useState<SampleVideo[]>(FALLBACK_SAMPLE_VIDEOS)
 
@@ -962,8 +1015,6 @@ export function Streams() {
   }, [])
 
   function openEditor(target: Stream | null) {
-    setUrlDraft(target?.url ?? 'synthetic')
-    setDetectModeDraft(target?.detect_mode === 'zero_shot' ? 'zero_shot' : 'small_model')
     edit(target)
   }
 
@@ -1104,207 +1155,15 @@ export function Streams() {
       )}
 
       {item !== undefined && (
-        <Modal title={item ? '编辑视频流' : '新建视频流'} close={() => edit(undefined)}>
-          <Form
-            label="保存"
-            cancel={() => edit(undefined)}
-            submit={async (f) => {
-              const schedStart = str(f, 'sched_start')
-              const schedEnd = str(f, 'sched_end')
-              const schedule =
-                schedStart && schedEnd
-                  ? [{ days: [1, 2, 3, 4, 5, 6, 7], start: schedStart, end: schedEnd }]
-                  : []
-              await save('streams', {
-                ...(item
-                  ? {
-                      region: item.region,
-                      mode: item.mode,
-                      protocol: item.protocol,
-                      device_id: item.device_id,
-                      channel_id: item.channel_id,
-                      transport: item.transport,
-                      annotate: item.annotate,
-                      roi: item.roi,
-                      exclude_rois: item.exclude_rois,
-                      tripwire: item.tripwire,
-                      classes: item.classes,
-                      tenant: item.tenant,
-                    }
-                  : {}),
-                ...identity(f, data.streams, item ?? undefined),
-                url: str(f, 'url'),
-                detect_mode: detectModeDraft,
-                zero_shot_prompt:
-                  detectModeDraft === 'zero_shot' ? str(f, 'zero_shot_prompt') : undefined,
-                algorithm_id: detectModeDraft === 'zero_shot' ? '' : str(f, 'algorithm'),
-                pipeline_id: str(f, 'pipeline'),
-                fps: Number(f.get('fps')),
-                cooldown: Number(f.get('cooldown')),
-                diff: Number(f.get('diff')),
-                threshold: Number(f.get('threshold')),
-                min_dwell_sec: Number(f.get('min_dwell_sec') || 0),
-                schedule,
-              })
-              refresh()
-              edit(undefined)
-              notice('已保存', 'success')
-            }}
-          >
-            <Identity item={item ?? undefined} idPlaceholder="gate-cam-01" />
-            <label>
-              <span>分析模式</span>
-              <select
-                value={detectModeDraft}
-                onChange={(e) =>
-                  setDetectModeDraft(e.target.value as 'small_model' | 'zero_shot')
-                }
-              >
-                <option value="small_model">大小模型协同（高速小模型初筛 + VLM 复核）</option>
-                <option value="zero_shot">零样本自然语言巡检（无需小模型，定时/帧差直达 VLM）</option>
-              </select>
-            </label>
-            <label>
-              <div className="row-between">
-                <span>视频流地址</span>
-                <div className="row" style={{ gap: 4 }}>
-                  {sampleVideos.map((v) => (
-                    <button
-                      key={v.id}
-                      type="button"
-                      className="btn-sm ghost"
-                      onClick={() => setUrlDraft(v.url)}
-                    >
-                      {v.name}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="btn-sm ghost"
-                    onClick={() => setUrlDraft('synthetic')}
-                  >
-                    synthetic
-                  </button>
-                </div>
-              </div>
-              <input
-                name="url"
-                required
-                value={urlDraft}
-                onChange={(e) => setUrlDraft(e.target.value)}
-                placeholder="rtsp://...、onvif://...、gb28181://... 或 sample://..."
-              />
-            </label>
-            {detectModeDraft === 'zero_shot' && (
-              <label>
-                <span>零样本自然语言检测规则</span>
-                <input
-                  name="zero_shot_prompt"
-                  defaultValue={
-                    item?.zero_shot_prompt ??
-                    '检查画面是否存在消防通道堵塞、违规堆放或异常人员聚集'
-                  }
-                  placeholder="输入自然语言规则，直接由 VLM 巡检判定"
-                />
-              </label>
-            )}
-            <div className="pair">
-              {detectModeDraft !== 'zero_shot' && (
-                <label>
-                  <span>检测算法</span>
-                  <select name="algorithm" required defaultValue={item?.algorithm_id ?? 'detector'}>
-                    <Options items={data.algorithms} />
-                  </select>
-                </label>
-              )}
-              <label>
-                <span>联动流程</span>
-                <select
-                  name="pipeline"
-                  required
-                  defaultValue={
-                    item?.pipeline_id ??
-                    (detectModeDraft === 'zero_shot' ? 'zero_shot_patrol' : 'tiered_triage')
-                  }
-                >
-                  <Options items={data.pipelines} />
-                </select>
-              </label>
-              <label>
-                <span>FPS</span>
-                <input
-                  name="fps"
-                  type="number"
-                  min=".01"
-                  max="120"
-                  step="any"
-                  defaultValue={item?.fps ?? 2}
-                  required
-                />
-              </label>
-              <label>
-                <span>冷却（秒）</span>
-                <input
-                  name="cooldown"
-                  type="number"
-                  min="0"
-                  step="any"
-                  defaultValue={item?.cooldown ?? 15}
-                  required
-                />
-              </label>
-              <label>
-                <span>触发阈值</span>
-                <input
-                  name="threshold"
-                  type="number"
-                  min="0"
-                  max="1"
-                  step="any"
-                  defaultValue={item?.threshold ?? 0.35}
-                  required
-                />
-              </label>
-              <label>
-                <span>帧差阈值</span>
-                <input
-                  name="diff"
-                  type="number"
-                  min="0"
-                  max="1"
-                  step="any"
-                  defaultValue={item?.diff ?? 0.02}
-                />
-              </label>
-              <label>
-                <span>最短停留触发（秒）</span>
-                <input
-                  name="min_dwell_sec"
-                  type="number"
-                  min="0"
-                  step="0.5"
-                  defaultValue={item?.min_dwell_sec ?? 0}
-                />
-              </label>
-              <label>
-                <span>布防开始时间（留空全天）</span>
-                <input
-                  name="sched_start"
-                  type="time"
-                  defaultValue={item?.schedule?.[0]?.start ?? ''}
-                />
-              </label>
-              <label>
-                <span>布防结束时间（支持跨夜）</span>
-                <input
-                  name="sched_end"
-                  type="time"
-                  defaultValue={item?.schedule?.[0]?.end ?? ''}
-                />
-              </label>
-            </div>
-          </Form>
-        </Modal>
+        <StreamConfigModal
+          item={item}
+          sampleVideos={sampleVideos}
+          onClose={() => edit(undefined)}
+          onSaved={() => {
+            refresh()
+            edit(undefined)
+          }}
+        />
       )}
     </div>
   )

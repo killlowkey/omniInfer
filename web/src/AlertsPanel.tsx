@@ -106,6 +106,29 @@ const TRIAGE_BADGE: Record<
   screened: { label: '小模型初筛', tone: 'info' },
 }
 
+const ROUTE_LABEL: Record<string, string> = {
+  small_only: '只小模型直出',
+  large_only: '纯大模型巡检',
+  always_vlm: '全量 VLM 复核',
+  gray_zone_vlm: '灰区 VLM 复核',
+  gray_zone_direct: '高置信直出',
+  gray_zone_drop: '低分规则过滤',
+  label_vlm: '指定类别复核',
+  label_direct: '非复核类直出',
+}
+
+const MODE_LABEL: Record<string, string> = {
+  small_only: '只小模型',
+  hybrid: '大小模型协同',
+  large_only: '只大模型',
+}
+
+const DECISION_LABEL: Record<string, string> = {
+  vlm_veto: '一票否决',
+  vlm_enhance: '语义增强',
+  consensus: '联合置信度',
+}
+
 const STATUS_BADGE: Record<
   AlertRecord['status'],
   { label: string; tone: 'danger' | 'success' | 'warning' | 'info' | 'neutral' }
@@ -625,8 +648,14 @@ export default function AlertsPanel() {
 
                     <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                       <Badge tone={sMeta.tone}>{sMeta.label}</Badge>
+                      {a.trigger_route && ROUTE_LABEL[a.trigger_route] && (
+                        <Badge tone="neutral">{ROUTE_LABEL[a.trigger_route]}</Badge>
+                      )}
                       <span className="muted" style={{ fontSize: 12 }}>
                         小模型 {(a.small_model.score * 100).toFixed(0)}%
+                        {typeof a.fused_score === 'number'
+                          ? ` · 融合 ${(a.fused_score * 100).toFixed(0)}%`
+                          : ''}
                         {labels.length > 0 ? ` · ${labels.join('/')}` : ''}
                       </span>
                     </div>
@@ -794,7 +823,27 @@ export default function AlertsPanel() {
               <div className="surface" style={{ padding: 12 }}>
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>小模型初筛</div>
                 <div style={{ fontSize: 12.5 }} className="stack">
-                  <div>算法：{selected.small_model.algorithm_id || '零样本巡检'}</div>
+                  {selected.analysis_mode && (
+                    <div>模式：{MODE_LABEL[selected.analysis_mode] ?? selected.analysis_mode}</div>
+                  )}
+                  {selected.engine && <div>引擎：{selected.engine}</div>}
+                  <div>
+                    插件/算法：
+                    {selected.active_plugins && selected.active_plugins.length > 0
+                      ? selected.active_plugins.join('、')
+                      : selected.small_model.algorithm_id || '零样本巡检'}
+                  </div>
+                  {selected.trigger_route && (
+                    <div>路由：{ROUTE_LABEL[selected.trigger_route] ?? selected.trigger_route}</div>
+                  )}
+                  {selected.decision_mode && (
+                    <div>
+                      融合：{DECISION_LABEL[selected.decision_mode] ?? selected.decision_mode}
+                      {typeof selected.fused_score === 'number'
+                        ? ` (${(selected.fused_score * 100).toFixed(1)}%)`
+                        : ''}
+                    </div>
+                  )}
                   <div>最高置信度：{(selected.small_model.score * 100).toFixed(1)}%</div>
                   <div>目标数：{selected.small_model.detection_count}</div>
                   {(selected.small_model.detections ?? []).slice(0, 5).map((d, i) => (

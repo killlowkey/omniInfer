@@ -45,6 +45,21 @@ impl SchedulerBackend for LocalPoolScheduler {
             {
                 continue;
             }
+            if let Some(req_plugins) = spec["plugins"].as_array()
+                && !req_plugins.is_empty()
+            {
+                let node_plugins = node["plugins"].as_array();
+                let all_present = req_plugins.iter().all(|rp| {
+                    rp.as_str().is_none_or(|name| {
+                        name.is_empty()
+                            || node_plugins
+                                .is_some_and(|np| np.iter().any(|v| v.as_str() == Some(name)))
+                    })
+                });
+                if !all_present {
+                    continue;
+                }
+            }
             let devices =
                 serde_json::from_value::<Vec<Device>>(node["devices"].clone()).unwrap_or_default();
             let matched_mem = if devices.is_empty() {
@@ -595,13 +610,19 @@ impl ShardedStreamRegistry {
     }
 
     pub fn from_db_value(v: &Value) -> Option<StreamEntry> {
+        let engine = v["engine_config"]["engine"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| v["engine"].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or("onnx")
+            .to_owned();
         Some(StreamEntry {
             id: v["id"].as_str()?.to_owned(),
             name: v["name"].as_str().unwrap_or("Stream").to_owned(),
             url: v["url"].as_str().unwrap_or("").to_owned(),
-            algorithm_id: v["algorithm_id"].as_str().unwrap_or("detector").to_owned(),
-            pipeline_id: v["pipeline_id"].as_str().unwrap_or("security").to_owned(),
-            engine: v["engine"].as_str().unwrap_or("onnx").to_owned(),
+            algorithm_id: v["algorithm_id"].as_str().unwrap_or("").to_owned(),
+            pipeline_id: v["pipeline_id"].as_str().unwrap_or("").to_owned(),
+            engine,
             region: v["region"].as_str().unwrap_or("default").to_owned(),
             mode: v["mode"].as_str().unwrap_or("realtime").to_owned(),
             fps: v["fps"].as_f64().unwrap_or(1.0) as f32,

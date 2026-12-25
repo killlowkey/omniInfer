@@ -780,9 +780,26 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
               ) {
                 throw Error('请至少选择一个通道')
               }
+              const mode = (str(f, 'analysis_mode') || 'hybrid') as 'small_only' | 'hybrid' | 'large_only'
+              const eng = str(f, 'engine') || 'onnx'
+              const plug = str(f, 'plugin') || 'object_detect'
+              const vlmModel = str(f, 'vlm_model')
               const res = await bindDeviceChannels(bindModal.device.id, {
                 channels: bindModal.selectedChannels,
-                algorithm_id: str(f, 'algorithm'),
+                analysis_mode: mode,
+                engine_config: mode === 'large_only' ? undefined : { engine: eng, weight: 'weights/yolov8n.onnx', device: 'auto', precision: 'fp32', threshold: 0.25 },
+                plugins: mode === 'large_only' ? [] : [{ plugin: plug, enabled: true }],
+                vlm_review:
+                  mode === 'small_only'
+                    ? undefined
+                    : {
+                        model: vlmModel || undefined,
+                        trigger_strategy: 'gray_zone',
+                        low_threshold: 0.35,
+                        high_threshold: 0.8,
+                        evidence_mode: 'full_and_crops',
+                        decision_mode: 'vlm_veto',
+                      },
                 pipeline_id: str(f, 'pipeline'),
                 fps: Number(f.get('fps')),
                 threshold: Number(f.get('threshold')),
@@ -834,19 +851,52 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
             )}
             <div className="pair">
               <label>
-                <span>检测算法</span>
-                <select
-                  name="algorithm"
-                  required
-                  defaultValue={data.algorithms[0]?.id ?? 'yolo-industrial'}
-                >
-                  <Options items={data.algorithms} />
+                <span>分析模式</span>
+                <select name="analysis_mode" defaultValue="hybrid">
+                  <option value="small_only">只小模型（高速直出）</option>
+                  <option value="hybrid">大小模型协同（灰区复核）</option>
+                  <option value="large_only">只大模型（零样本巡检）</option>
                 </select>
               </label>
               <label>
-                <span>联动流程</span>
-                <select name="pipeline" required defaultValue={data.pipelines[0]?.id ?? 'security'}>
-                  <Options items={data.pipelines} />
+                <span>推理引擎</span>
+                <select name="engine" defaultValue="onnx">
+                  <option value="onnx">ONNX Runtime</option>
+                  <option value="ultralytics">Ultralytics YOLO</option>
+                  <option value="tensorrt">NVIDIA TensorRT</option>
+                  <option value="openvino">Intel OpenVINO</option>
+                  <option value="ascend_cann">华为昇腾 CANN</option>
+                  <option value="rknn">瑞芯微 RKNN</option>
+                  <option value="mock">本地演示 (Mock)</option>
+                </select>
+              </label>
+              <label>
+                <span>默认算法插件</span>
+                <select name="plugin" defaultValue="object_detect">
+                  <option value="object_detect">通用目标检测</option>
+                  <option value="ppe_safety">安全帽与反光衣合规</option>
+                  <option value="fire_smoke">烟火融合检测</option>
+                  <option value="intrusion">区域入侵越界</option>
+                  <option value="traffic_count">道路车流统计</option>
+                  <option value="defect_inspect">产线表面缺陷</option>
+                </select>
+              </label>
+              <label>
+                <span>复核大模型（可选）</span>
+                <select
+                  name="vlm_model"
+                  defaultValue={
+                    data.models.find((m) => !m.disabled && m.id === 'ollama-qwen3-vl')?.id ??
+                    data.models.find((m) => !m.disabled && m.type === 'vlm')?.id ??
+                    ''
+                  }
+                >
+                  <option value="">自动选择默认 VLM</option>
+                  <Options
+                    items={data.models.filter(
+                      (m) => !m.disabled && (!m.type || m.type === 'vlm' || m.type === 'llm'),
+                    )}
+                  />
                 </select>
               </label>
               <label>
@@ -867,6 +917,13 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
               <label>
                 <span>告警冷却 (秒)</span>
                 <input name="cooldown" type="number" min="0" step="any" defaultValue={15} />
+              </label>
+              <label>
+                <span>自定义流程（可选）</span>
+                <select name="pipeline" defaultValue="">
+                  <option value="">不挂载（使用流自包含策略）</option>
+                  <Options items={data.pipelines} />
+                </select>
               </label>
             </div>
             <label className="row" style={{ gap: 8 }}>

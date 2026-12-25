@@ -6,8 +6,8 @@ from omni_worker.engines import (
     Data,
     OnnxEngine,
     annotate_frame,
-    decode,
     encode,
+    extract_frame,
     filter_detections,
     find_default_onnx_weight,
     resolve_weight_path,
@@ -31,9 +31,22 @@ class Plugin(AlgorithmPlugin):
         "total（目标总数）",
         "congestion（畅通/缓行/拥堵）",
     ]
+    supported_labels: ClassVar[list[str]] = [
+        "person",
+        "car",
+        "bus",
+        "truck",
+        "motorcycle",
+        "bicycle",
+    ]
+    default_vlm_prompt = (
+        "请复核道路人车密度、拥堵或违停/逆行等交通异常情况，"
+        "返回 JSON {confirmed, confidence, risk_level, description, reason}。"
+    )
     recommended_sample = "/samples/street_bus.jpg"
     requires_base_model = True
-    version = "2.1.0"
+    supports_raw_frame = True
+    version = "2.2.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "congestion_threshold": {
             "type": "number",
@@ -85,7 +98,8 @@ class Plugin(AlgorithmPlugin):
             self._detector = None
 
     def infer(self, data: Data) -> Data:
-        if not data.get("image"):
+        frame = extract_frame(data, required=False)
+        if frame is None:
             return {
                 "detections": [],
                 "score": 0.0,
@@ -93,13 +107,14 @@ class Plugin(AlgorithmPlugin):
                 "congestion": "畅通",
                 "congestion_code": "CLEAR",
             }
-        frame = decode(data["image"])
         h, w = frame.shape[:2]
         detections = data.get("detections")
         if detections is None:
             det = self._get_detector()
             detections = (
-                det.infer({"image": data["image"]})["detections"] if det else []
+                det.infer({"_frame": frame, "annotate": False})["detections"]
+                if det
+                else []
             )
 
         roi = data.get("roi") or self.spec.roi

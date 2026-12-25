@@ -899,6 +899,103 @@ def test_exclude_rois_tripwire_schedule_strip_and_padded_crop(client):
     strip_img = decode(strip_b64)
     assert strip_img.shape[1] == 720 and strip_img.shape[0] == 180
 
+
+def test_multi_plugin_shared_engine_and_supported_labels(client):
+    from omni_worker.schemas import Stream
+
+    # 1. All 6 built-in plugins expose supported_labels & default_vlm_prompt
+    plugins_resp = client.get("/plugins").json()["plugins"]
+    by_name = {p["name"]: p for p in plugins_resp}
+    for required in (
+        "object_detect",
+        "ppe_safety",
+        "fire_smoke",
+        "intrusion",
+        "traffic_count",
+        "defect_inspect",
+    ):
+        assert required in by_name, f"missing plugin {required}"
+        assert len(by_name[required]["supported_labels"]) >= 2
+        assert by_name[required]["default_vlm_prompt"]
+
+    # 2. Single stream mounting multiple base-dependent plugins invokes shared base engine ONCE
+    stream = Stream.model_validate(
+        {
+            "id": "multi_plug_cam",
+            "name": "多插件共享引擎测试",
+            "url": "synthetic",
+            "fps": 2.0,
+            "threshold": 0.3,
+            "cooldown": 5.0,
+            "analysis_mode": "hybrid",
+            "engine_config": {"engine": "mock", "threshold": 0.25},
+            "plugins": [
+                {"plugin": "object_detect", "enabled": True, "classes": ["person"]},
+                {"plugin": "ppe_safety", "enabled": True, "classes": ["no_helmet", "no_vest"]},
+                {"plugin": "fire_smoke", "enabled": True, "classes": ["fire", "smoke"]},
+            ],
+        }
+    )
+    frame = np.full((240, 320, 3), (30, 30, 35), dtype=np.uint8)
+
+    orig_infer = worker.app.state.registry.infer
+    base_calls = 0
+
+    def spy_infer(spec, data):
+        nonlocal base_calls
+        if spec.engine != "plugin":
+            base_calls += 1
+        return orig_infer(spec, data)
+
+    worker.app.state.registry.infer = spy_infer
+    try:
+        out = worker.app.state.streams._infer_stream_frame(stream, frame)
+    finally:
+        worker.app.state.registry.infer = orig_infer
+
+    assert base_calls == 1, f"expected shared base engine to run once, got {base_calls}"
+    assert set(out["active_plugins"]) == {"object_detect", "ppe_safety", "fire_smoke"}
+    assert any(d.get("plugin") == "object_detect" and d["label"] == "person" for d in out["detections"])
+    assert any(d.get("plugin") == "ppe_safety" and d["label"] in ("no_helmet", "no_vest") for d in out["detections"])
+    assert "object_detect" in out["plugin_results"]
+    assert "ppe_safety" in out["plugin_results"]
+    assert "fire_smoke" in out["plugin_results"]
+
+    # 3. Start/stop self-contained small_only & large_only streams without algorithm or pipeline_id
+    for mode_id, payload in [
+        (
+            "sc_small",
+            {
+                "id": "sc_small",
+                "name": "纯小模型流",
+                "url": "synthetic",
+                "fps": 2.0,
+                "threshold": 0.3,
+                "cooldown": 5.0,
+                "analysis_mode": "small_only",
+                "engine_config": {"engine": "mock"},
+                "plugins": [{"plugin": "object_detect", "enabled": True, "classes": ["person"]}],
+            },
+        ),
+        (
+            "sc_large",
+            {
+                "id": "sc_large",
+                "name": "纯大模型流",
+                "url": "synthetic",
+                "fps": 1.0,
+                "threshold": 0.5,
+                "cooldown": 10.0,
+                "analysis_mode": "large_only",
+                "vlm_review": {"model": "test-vlm", "prompt": "巡检画面异常"},
+            },
+        ),
+    ]:
+        r = client.post("/streams/start", json=payload)
+        assert r.status_code == 200, r.text
+        client.post("/streams/stop", json={"id": mode_id})
+
+
     # 5. /crop with pad_ratio expands cropped area
     canvas = np.zeros((200, 200, 3), dtype=np.uint8)
     r_crop = client.post(

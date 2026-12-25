@@ -107,7 +107,53 @@ class Crop(BaseModel):
     pad_ratio: float = Field(default=0.0, ge=0.0, le=0.5)
 
 
+AnalysisMode = Literal["small_only", "hybrid", "large_only"]
+
+
+class EngineConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    engine: str = "onnx"
+    weight: str | None = None
+    path: str | None = None
+    device: str | None = None
+    precision: str | None = None
+    url: str | None = None
+    key_env: str | None = None
+    threshold: float | None = Field(default=0.25, ge=0, le=1)
+    iou_threshold: float | None = Field(default=None, ge=0, le=1)
+    max_det: int | None = Field(default=None, ge=1, le=500)
+    labels: list[str] | None = None
+
+
+class StreamPluginMount(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    plugin: str
+    enabled: bool = True
+    classes: list[str] | None = None
+    threshold: float | None = Field(default=None, ge=0, le=1)
+    params: dict[str, Any] | None = None
+
+
+class VlmReviewConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    model: str | None = None
+    prompt: str | None = None
+    trigger_strategy: Literal["always", "gray_zone", "by_label"] = "always"
+    low_threshold: float = Field(default=0.35, ge=0, le=1)
+    high_threshold: float = Field(default=0.80, ge=0, le=1)
+    trigger_labels: list[str] = Field(default_factory=list)
+    evidence_mode: Literal["full", "full_and_crops", "full_and_temporal", "all"] = (
+        "full_and_crops"
+    )
+    max_crops: int = Field(default=3, ge=1, le=4)
+    pad_ratio: float = Field(default=0.15, ge=0.0, le=0.5)
+    decision_mode: Literal["vlm_veto", "vlm_enhance", "consensus"] = "vlm_veto"
+    vlm_weight: float = Field(default=0.6, ge=0.0, le=1.0)
+    consensus_threshold: float = Field(default=0.6, ge=0.0, le=1.0)
+
+
 class Stream(BaseModel):
+    model_config = ConfigDict(extra="allow")
     id: str
     name: str
     url: str
@@ -115,8 +161,12 @@ class Stream(BaseModel):
     threshold: float = Field(ge=0, le=1)
     cooldown: float = Field(ge=0)
     diff: float | None = Field(None, ge=0)
-    algorithm: AlgorithmSpec
-    pipeline_id: str
+    algorithm: AlgorithmSpec | None = None
+    pipeline_id: str = ""
+    analysis_mode: AnalysisMode | None = None
+    engine_config: EngineConfig | None = None
+    plugins: list[StreamPluginMount] | None = None
+    vlm_review: VlmReviewConfig | None = None
     region: str | None = None
     tenant: str | None = None
     mode: str | None = None
@@ -213,6 +263,7 @@ class Detection(BaseModel):
     box: tuple[float, float, float, float]
     track_id: int | None = None
     dwell_sec: float | None = None
+    plugin: str | None = None
 
 
 class Result(BaseModel):

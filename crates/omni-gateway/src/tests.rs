@@ -2673,3 +2673,333 @@ async fn signed_evidence_urls_cors_and_complete_openapi() {
         );
     }
 }
+
+#[tokio::test]
+async fn self_contained_stream_modes_and_hybrid_compounding() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let app = new_app();
+    let vlm_calls = Arc::new(AtomicUsize::new(0));
+    let crop_calls = Arc::new(AtomicUsize::new(0));
+    let last_chat_images = Arc::new(Mutex::new(0usize));
+    let vlm_confirm_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let vlm_conf_bits = Arc::new(std::sync::atomic::AtomicU64::new(0.85_f64.to_bits()));
+
+    let vc = vlm_calls.clone();
+    let cc = crop_calls.clone();
+    let lci = last_chat_images.clone();
+    let vcf = vlm_confirm_flag.clone();
+    let vcb = vlm_conf_bits.clone();
+
+    let mock_worker = Router::new()
+        .route(
+            "/chat",
+            post(move |Json(req): Json<Value>| {
+                let vc = vc.clone();
+                let lci = lci.clone();
+                let vcf = vcf.clone();
+                let vcb = vcb.clone();
+                async move {
+                    vc.fetch_add(1, Ordering::SeqCst);
+                    let img_cnt = req["messages"][0]["content"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|b| b["type"].as_str() == Some("image_url"))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    *lci.lock().unwrap() = img_cnt;
+                    let confirmed = vcf.load(Ordering::SeqCst);
+                    let conf = f64::from_bits(vcb.load(Ordering::SeqCst));
+                    Json(json!({
+                        "text": json!({
+                            "confirmed": confirmed,
+                            "confidence": conf,
+                            "risk_level": if confirmed { "high" } else { "low" },
+                            "description": if confirmed { "确认存在异常" } else { "背景反光误报" },
+                            "reason": "mock vlm"
+                        }).to_string(),
+                        "input_tokens": 20,
+                        "output_tokens": 12
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/crop",
+            post(move |Json(_req): Json<Value>| {
+                let cc = cc.clone();
+                async move {
+                    cc.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"image": "QQ=="}))
+                }
+            }),
+        )
+        .route("/streams/start", post(|| async { Json(json!({"ok": true})) }))
+        .route("/streams/stop", post(|| async { Json(json!({"ok": true})) }));
+
+    let worker_url = serve(mock_worker).await;
+    app.db
+        .put(
+            "nodes",
+            &json!({
+                "id": "w-self",
+                "url": worker_url,
+                "seen": now(),
+                "load": 0.1,
+                "devices": [{"kind": "cpu", "name": "CPU", "free_mb": 4096}],
+                "plugins": ["object_detect", "ppe_safety", "fire_smoke"],
+                "capabilities": {"engines": {"onnx": "native"}}
+            }),
+        )
+        .unwrap();
+
+    // Register a mock VLM model routed to our mock worker
+    app.db
+        .put(
+            "models",
+            &json!({
+                "id": "test-vlm",
+                "name": "Test VLM",
+                "engine": "mock",
+                "type": "vlm",
+                "disabled": false,
+                "created": now()
+            }),
+        )
+        .unwrap();
+
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    // 1. Create small_only stream WITHOUT pipeline_id or algorithm_id
+    let r = client
+        .post(format!("{base}/api/v1/streams"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({
+            "id": "s-small-only",
+            "name": "纯小模型流",
+            "url": "synthetic",
+            "analysis_mode": "small_only",
+            "engine_config": {"engine": "onnx", "weight": "weights/yolov8n.onnx", "device": "cpu"},
+            "plugins": [{"plugin": "object_detect", "enabled": true, "classes": ["person"]}],
+            "fps": 2.0,
+            "threshold": 0.3,
+            "cooldown": 5.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "small_only stream create failed");
+    let small_stream: Value = r.json().await.unwrap();
+    assert_eq!(small_stream["analysis_mode"], "small_only");
+    assert_eq!(small_stream["pipeline_id"], "");
+
+    let small_out = app
+        .execute_stream_trigger(
+            &small_stream,
+            json!({
+                "image": "QQ==",
+                "score": 0.65,
+                "detections": [{"label": "person", "score": 0.65, "box": [10, 10, 80, 120], "plugin": "object_detect"}],
+                "stream_id": "s-small-only",
+                "stream_name": "纯小模型流"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(small_out["filtered"], false);
+    assert_eq!(small_out["trigger_route"], "small_only");
+    assert_eq!(small_out["triage_result"], "direct_confirmed");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Hybrid stream: gray_zone + all evidence + vlm_veto
+    let r_hyb = client
+        .post(format!("{base}/api/v1/streams"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({
+            "id": "s-hybrid-gz",
+            "name": "灰区协同流",
+            "url": "synthetic",
+            "analysis_mode": "hybrid",
+            "engine_config": {"engine": "onnx", "weight": "weights/yolov8n.onnx", "device": "cpu"},
+            "plugins": [
+                {"plugin": "ppe_safety", "enabled": true, "classes": ["no_helmet"]},
+                {"plugin": "fire_smoke", "enabled": true, "classes": ["fire", "smoke"]}
+            ],
+            "vlm_review": {
+                "model": "test-vlm",
+                "trigger_strategy": "gray_zone",
+                "low_threshold": 0.35,
+                "high_threshold": 0.80,
+                "evidence_mode": "all",
+                "max_crops": 2,
+                "pad_ratio": 0.15,
+                "decision_mode": "vlm_veto"
+            },
+            "fps": 2.0,
+            "threshold": 0.35,
+            "cooldown": 5.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_hyb.status(), StatusCode::OK, "hybrid stream create failed");
+    let hyb_stream: Value = r_hyb.json().await.unwrap();
+
+    // 2a. Low score (<0.35) -> dropped without calling VLM
+    let drop_out = app
+        .execute_stream_trigger(
+            &hyb_stream,
+            json!({"image": "QQ==", "score": 0.20, "detections": [], "stream_id": "s-hybrid-gz"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drop_out["filtered"], true);
+    assert_eq!(drop_out["trigger_route"], "gray_zone_drop");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 0);
+
+    // 2b. High score (>=0.80) -> direct_confirmed without calling VLM
+    let high_out = app
+        .execute_stream_trigger(
+            &hyb_stream,
+            json!({
+                "image": "QQ==",
+                "score": 0.92,
+                "detections": [{"label": "no_helmet", "score": 0.92, "box": [10, 10, 60, 80]}],
+                "stream_id": "s-hybrid-gz"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(high_out["filtered"], false);
+    assert_eq!(high_out["trigger_route"], "gray_zone_direct");
+    assert_eq!(high_out["triage_result"], "direct_confirmed");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 0);
+
+    // 2c. Gray zone (0.55) with VLM confirmed=false -> filtered by vlm_veto, crops + strip sent (3 images total)
+    vlm_confirm_flag.store(false, Ordering::SeqCst);
+    let gz_out = app
+        .execute_stream_trigger(
+            &hyb_stream,
+            json!({
+                "image": "QQ==",
+                "keyframes_strip": "QQ==",
+                "score": 0.55,
+                "detections": [{"label": "fire", "score": 0.55, "box": [10, 10, 60, 80]}],
+                "stream_id": "s-hybrid-gz"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gz_out["filtered"], true);
+    assert_eq!(gz_out["trigger_route"], "gray_zone_vlm");
+    assert_eq!(gz_out["triage_result"], "filtered");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(crop_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*last_chat_images.lock().unwrap(), 3); // full + 1 crop + strip
+
+    // 3. Hybrid vlm_enhance retains alert even when VLM returns confirmed=false
+    let mut enhance_stream = hyb_stream.clone();
+    enhance_stream["vlm_review"]["trigger_strategy"] = json!("always");
+    enhance_stream["vlm_review"]["evidence_mode"] = json!("full");
+    enhance_stream["vlm_review"]["decision_mode"] = json!("vlm_enhance");
+    let enh_out = app
+        .execute_stream_trigger(
+            &enhance_stream,
+            json!({
+                "image": "QQ==",
+                "keyframes_strip": "QQ==",
+                "score": 0.55,
+                "detections": [{"label": "fire", "score": 0.55, "box": [10, 10, 60, 80]}],
+                "stream_id": "s-hybrid-gz"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enh_out["filtered"], false);
+    assert_eq!(enh_out["confirmed"], true);
+    assert_eq!(enh_out["vlm_raw_confirmed"], false);
+    assert_eq!(*last_chat_images.lock().unwrap(), 1); // full only (no crop, no strip)
+
+    // 4. Hybrid consensus decision fusion
+    vlm_confirm_flag.store(true, Ordering::SeqCst);
+    vlm_conf_bits.store(0.90_f64.to_bits(), Ordering::SeqCst);
+    let mut cons_stream = hyb_stream.clone();
+    cons_stream["vlm_review"]["trigger_strategy"] = json!("by_label");
+    cons_stream["vlm_review"]["trigger_labels"] = json!(["fire"]);
+    cons_stream["vlm_review"]["evidence_mode"] = json!("full");
+    cons_stream["vlm_review"]["decision_mode"] = json!("consensus");
+    cons_stream["vlm_review"]["vlm_weight"] = json!(0.6);
+    cons_stream["vlm_review"]["consensus_threshold"] = json!(0.80);
+
+    // Non-matching label -> direct confirmed without VLM
+    let before_calls = vlm_calls.load(Ordering::SeqCst);
+    let direct_lbl = app
+        .execute_stream_trigger(
+            &cons_stream,
+            json!({
+                "image": "QQ==",
+                "score": 0.70,
+                "detections": [{"label": "no_helmet", "score": 0.70, "box": [10, 10, 60, 80]}],
+                "stream_id": "s-hybrid-gz"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct_lbl["trigger_route"], "label_direct");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), before_calls);
+
+    // Matching label "fire": fused = 0.4 * 0.75 + 0.6 * 0.90 = 0.84 >= 0.80 -> confirmed
+    let cons_ok = app
+        .execute_stream_trigger(
+            &cons_stream,
+            json!({
+                "image": "QQ==",
+                "score": 0.75,
+                "detections": [{"label": "fire", "score": 0.75, "box": [10, 10, 60, 80]}],
+                "stream_id": "s-hybrid-gz"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cons_ok["trigger_route"], "label_vlm");
+    assert_eq!(cons_ok["filtered"], false);
+    assert!((cons_ok["fused_score"].as_f64().unwrap() - 0.84).abs() < 1e-4);
+
+    // 5. Large-only stream creation & direct execution
+    let r_lg = client
+        .post(format!("{base}/api/v1/streams"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({
+            "id": "s-large-only",
+            "name": "纯大模型巡检流",
+            "url": "synthetic",
+            "analysis_mode": "large_only",
+            "vlm_review": {
+                "model": "test-vlm",
+                "prompt": "检查消防通道是否畅通",
+                "evidence_mode": "full_and_temporal"
+            },
+            "fps": 1.0,
+            "threshold": 0.5,
+            "cooldown": 10.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_lg.status(), StatusCode::OK, "large_only stream create failed");
+    let lg_stream: Value = r_lg.json().await.unwrap();
+    let lg_out = app
+        .execute_stream_trigger(
+            &lg_stream,
+            json!({"image": "QQ==", "keyframes_strip": "QQ==", "stream_id": "s-large-only"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lg_out["trigger_route"], "large_only");
+    assert_eq!(lg_out["confirmed"], true);
+    assert_eq!(lg_out["filtered"], false);
+}

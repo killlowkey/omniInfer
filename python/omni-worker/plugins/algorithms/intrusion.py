@@ -6,8 +6,8 @@ from omni_worker.engines import (
     Data,
     OnnxEngine,
     annotate_frame,
-    decode,
     encode,
+    extract_frame,
     filter_detections,
     find_default_onnx_weight,
     resolve_weight_path,
@@ -31,9 +31,21 @@ class Plugin(AlgorithmPlugin):
         "intrusion（是否入侵）",
         "count（入侵目标数）",
     ]
+    supported_labels: ClassVar[list[str]] = [
+        "person",
+        "car",
+        "truck",
+        "motorcycle",
+        "bicycle",
+    ]
+    default_vlm_prompt = (
+        "请复核监控禁区内是否存在异常人员或车辆越界入侵行为，结合周边环境与时序变化排除误检，"
+        "返回 JSON {confirmed, confidence, risk_level, description, reason}。"
+    )
     recommended_sample = "/samples/cctv_plaza.jpg"
     requires_base_model = True
-    version = "2.1.0"
+    supports_raw_frame = True
+    version = "2.2.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "roi": {
             "type": "array",
@@ -86,7 +98,7 @@ class Plugin(AlgorithmPlugin):
             self._detector = None
 
     def infer(self, data: Data) -> Data:
-        frame = decode(data["image"]) if data.get("image") else None
+        frame = extract_frame(data, required=False)
         params = self.spec.params or {}
         roi = data.get("roi") or self.spec.roi or params.get("roi") or [0, 0, 1, 1]
         classes = (
@@ -100,7 +112,9 @@ class Plugin(AlgorithmPlugin):
         if detections is None and frame is not None:
             det = self._get_detector()
             detections = (
-                det.infer({"image": data["image"]})["detections"] if det else []
+                det.infer({"_frame": frame, "annotate": False})["detections"]
+                if det
+                else []
             )
         detections = detections or []
 

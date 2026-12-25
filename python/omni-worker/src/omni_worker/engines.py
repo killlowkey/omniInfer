@@ -58,6 +58,7 @@ ALLOWED_OMNI_ENGINE_SYMBOLS: frozenset[str] = frozenset(
         "annotate_frame",
         "decode",
         "encode",
+        "extract_frame",
         "filter_detections",
         "find_default_onnx_weight",
         "resolve_weight_path",
@@ -903,8 +904,11 @@ class AlgorithmPlugin(InferenceEngine):
     description: str = ""
     scene: str = ""
     outputs: ClassVar[list[str]] = []
+    supported_labels: ClassVar[list[str]] = []
+    default_vlm_prompt: str = ""
     recommended_sample: str = ""
     requires_base_model: bool = False
+    supports_raw_frame: bool = False
     version: str = "1.0.0"
     params_schema: ClassVar[dict[str, Any]] = {}
 
@@ -1771,6 +1775,12 @@ class Registry:
                         ),
                         "scene": getattr(cls, "scene", "") or "",
                         "outputs": list(getattr(cls, "outputs", []) or []),
+                        "supported_labels": list(
+                            getattr(cls, "supported_labels", []) or []
+                        ),
+                        "default_vlm_prompt": (
+                            getattr(cls, "default_vlm_prompt", "") or ""
+                        ),
                         "recommended_sample": (
                             getattr(cls, "recommended_sample", "") or ""
                         ),
@@ -1906,16 +1916,22 @@ class Registry:
                 result.score = min(result.score, max_remaining)
         return result.model_dump(mode="json")
 
-    @staticmethod
-    def _prepare_engine_input(spec: AlgorithmSpec, data: Data) -> Data:
-        if (
-            isinstance(data.get("_frame"), np.ndarray)
-            and spec.engine in ("http", "triton", "plugin")
-            and not data.get("image")
-        ):
-            copy = {k: v for k, v in data.items() if k != "_frame"}
-            copy["image"] = encode(data["_frame"])
-            return copy
+    def _prepare_engine_input(self, spec: AlgorithmSpec, data: Data) -> Data:
+        if isinstance(data.get("_frame"), np.ndarray) and not data.get("image"):
+            if spec.engine in ("http", "triton"):
+                copy = {k: v for k, v in data.items() if k != "_frame"}
+                copy["image"] = encode(data["_frame"])
+                return copy
+            if spec.engine == "plugin":
+                with self.lock:
+                    plugin_cls = self.plugins.get(spec.plugin or "")
+                if plugin_cls is not None and getattr(
+                    plugin_cls, "supports_raw_frame", False
+                ):
+                    return data
+                copy = {k: v for k, v in data.items() if k != "_frame"}
+                copy["image"] = encode(data["_frame"])
+                return copy
         return data
 
     def infer(self, spec: AlgorithmSpec, data: Data) -> Data:

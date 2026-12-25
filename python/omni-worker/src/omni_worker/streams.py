@@ -26,6 +26,7 @@ from .engines import (
     encode,
     encode_jpeg_bytes,
     filter_detections,
+    find_default_onnx_weight,
     validate_external_url,
 )
 from .gb28181 import Gb28181PlaySession, Gb28181Server
@@ -36,7 +37,35 @@ from .onvif import (
     resolve_onvif_stream_target,
     sanitize_error,
 )
-from .schemas import Stream, StreamMuxItem
+from .schemas import AlgorithmSpec, Stream, StreamMuxItem
+
+
+def _effective_analysis_mode(s: Stream) -> str:
+    if s.analysis_mode in ("small_only", "hybrid", "large_only"):
+        return s.analysis_mode
+    if s.detect_mode == "zero_shot":
+        return "large_only"
+    return "hybrid"
+
+
+def _effective_engine_name(s: Stream) -> str:
+    if _effective_analysis_mode(s) == "large_only":
+        return "large_only"
+    if s.engine_config and s.engine_config.engine:
+        return s.engine_config.engine
+    if s.algorithm and s.algorithm.engine:
+        return s.algorithm.engine
+    return "onnx"
+
+
+def _effective_roi(s: Stream) -> list[Any] | None:
+    return s.roi or (s.algorithm.roi if s.algorithm else None)
+
+
+def _enabled_plugin_mounts(s: Stream) -> list[Any]:
+    if not s.plugins:
+        return []
+    return [m for m in s.plugins if m.enabled and (m.plugin or "").strip()]
 
 MUX_KIND_KEEPALIVE = 0
 MUX_KIND_FRAME = 1
@@ -486,6 +515,8 @@ class RealtimeStreamState:
     latency_ms: float = 0.0
     infer_fps: float = 0.0
     engine: str = ""
+    active_plugins: list[str] = field(default_factory=list)
+    plugin_results: dict[str, Data] = field(default_factory=dict)
     frames_sampled: int = 0
     triggers: int = 0
     infer_error: str | None = None
@@ -518,7 +549,7 @@ class RealtimeStreamState:
         self.notify_meta()
 
     def hud_text(self) -> str:
-        eng = (self.engine or self.stream.algorithm.engine).upper()
+        eng = (self.engine or _effective_engine_name(self.stream)).upper()
         return (
             f"{self.stream.id.upper()[:20]} | {eng} "
             f"| {len(self.detections)} objs | {self.latency_ms}ms"
@@ -529,6 +560,7 @@ class RealtimeStreamState:
             "id": self.stream.id,
             "running": not self.stopped,
             "mode": "realtime",
+            "analysis_mode": _effective_analysis_mode(self.stream),
             "protocol": _stream_protocol(self.stream),
             "annotated": bool(self.stream.annotate),
             "frame_width": self.frame_width,
@@ -536,7 +568,9 @@ class RealtimeStreamState:
             "detections": self.detections,
             "score": self.score,
             "latency_ms": self.latency_ms,
-            "engine": self.engine or self.stream.algorithm.engine,
+            "engine": self.engine or _effective_engine_name(self.stream),
+            "active_plugins": list(self.active_plugins),
+            "plugin_results": dict(self.plugin_results),
             "frames_sampled": self.frames_sampled,
             "frames_captured": self.frames_captured,
             "video_fps": round(self.video_fps, 1),
@@ -631,7 +665,7 @@ class Streams:
             return cached
         work = frame
         if annotated:
-            roi_eff = state.stream.roi or state.stream.algorithm.roi
+            roi_eff = _effective_roi(state.stream)
             rendered = annotate_frame(
                 work, list(state.detections), roi_eff, state.hud_text()
             )
@@ -884,7 +918,7 @@ class Streams:
                 if cached is not None and cached[0] == seq_key:
                     img = cached[1]
                 elif use_annotated:
-                    roi_eff = state.stream.roi or state.stream.algorithm.roi
+                    roi_eff = _effective_roi(state.stream)
                     annotated = annotate_frame(
                         frame, list(state.detections), roi_eff, state.hud_text()
                     )
@@ -983,11 +1017,172 @@ class Streams:
         return tasks
 
     def _spawn_realtime(self, s: Stream) -> None:
-        state = RealtimeStreamState(stream=s, engine=s.algorithm.engine)
+        active_plugins = [m.plugin for m in _enabled_plugin_mounts(s)]
+        state = RealtimeStreamState(
+            stream=s,
+            engine=_effective_engine_name(s),
+            active_plugins=active_plugins,
+        )
         self.states[s.id] = state
         self.snapshots[s.id] = {**state.meta_payload(), "image": None}
         self.tasks[s.id] = asyncio.create_task(self._capture_loop(state))
         self.infer_tasks[s.id] = asyncio.create_task(self._infer_loop(state))
+
+    def _build_base_engine_spec(self, s: Stream) -> AlgorithmSpec:
+        cfg = s.engine_config
+        engine = (cfg.engine if cfg and cfg.engine else None) or (
+            s.algorithm.engine if s.algorithm and s.algorithm.engine != "plugin" else "onnx"
+        )
+        raw_path = (cfg.weight or cfg.path) if cfg else (s.algorithm.path if s.algorithm else None)
+        if not raw_path and engine not in ("mock", "http", "triton"):
+            default_w = find_default_onnx_weight()
+            if default_w is not None:
+                raw_path = str(default_w)
+        device = (cfg.device if cfg else None) or (s.algorithm.device if s.algorithm else None)
+        precision = (cfg.precision if cfg else None) or (
+            s.algorithm.precision if s.algorithm else None
+        )
+        url = (cfg.url if cfg else None) or (s.algorithm.url if s.algorithm else None)
+        base_thres = (
+            cfg.threshold
+            if cfg and cfg.threshold is not None
+            else (s.algorithm.threshold if s.algorithm and s.algorithm.threshold is not None else 0.2)
+        )
+        cache_id = (
+            f"_base:{engine}:{raw_path or ''}:{device or 'auto'}:{precision or 'default'}:{url or ''}"
+        )
+        return AlgorithmSpec(
+            id=cache_id,
+            name=f"Stream Base ({engine})",
+            engine=engine,
+            path=raw_path,
+            device=device,
+            precision=precision,
+            url=url,
+            threshold=base_thres,
+            iou_threshold=cfg.iou_threshold if cfg else None,
+            max_det=cfg.max_det if cfg else None,
+            labels=cfg.labels if cfg else None,
+            annotate=False,
+        )
+
+    def _infer_stream_frame(self, s: Stream, frame: np.ndarray) -> Data:
+        """Runs shared base CV engine once (if needed) and fans out to all mounted algorithm plugins."""
+        mounts = _enabled_plugin_mounts(s)
+        if not mounts:
+            if s.algorithm is None:
+                base_spec = self._build_base_engine_spec(s)
+                return self.registry.infer(
+                    base_spec,
+                    {
+                        "_frame": frame,
+                        "annotate": False,
+                        "roi": s.roi,
+                        "classes": s.classes,
+                    },
+                )
+            return self.registry.infer(
+                s.algorithm,
+                {
+                    "_frame": frame,
+                    "annotate": False,
+                    "roi": s.roi or s.algorithm.roi,
+                    "classes": s.classes or s.algorithm.classes,
+                },
+            )
+
+        t0 = time.perf_counter()
+        with self.registry.lock:
+            plugin_classes = {
+                m.plugin: self.registry.plugins.get(m.plugin) for m in mounts
+            }
+        need_base = any(
+            getattr(cls, "requires_base_model", False)
+            for cls in plugin_classes.values()
+            if cls is not None
+        )
+
+        base_spec = self._build_base_engine_spec(s) if need_base else None
+        base_dets: list[Data] | None = None
+        engine_label = _effective_engine_name(s)
+        if base_spec is not None:
+            # Use the lowest threshold across base config and base-dependent plugins so no plugin misses candidates
+            cand_thresholds = [
+                float(base_spec.threshold) if base_spec.threshold is not None else 0.25
+            ]
+            for m in mounts:
+                cls = plugin_classes.get(m.plugin)
+                if cls is not None and getattr(cls, "requires_base_model", False):
+                    if m.threshold is not None:
+                        cand_thresholds.append(float(m.threshold))
+            base_res = self.registry.infer(
+                base_spec,
+                {
+                    "_frame": frame,
+                    "annotate": False,
+                    "threshold": max(0.05, min(cand_thresholds)),
+                },
+            )
+            base_dets = list(base_res.get("detections", []))
+            engine_label = str(base_res.get("engine", base_spec.engine))
+
+        merged_dets: list[Data] = []
+        plugin_results: dict[str, Data] = {}
+        max_plugin_score = 0.0
+        for m in mounts:
+            cls = plugin_classes.get(m.plugin)
+            uses_base = bool(cls is not None and getattr(cls, "requires_base_model", False))
+            mount_spec = AlgorithmSpec(
+                id=f"_mount:{s.id}:{m.plugin}",
+                name=m.plugin,
+                engine="plugin",
+                plugin=m.plugin,
+                path=base_spec.path if base_spec else None,
+                device=base_spec.device if base_spec else (s.engine_config.device if s.engine_config else None),
+                threshold=m.threshold,
+                classes=m.classes,
+                roi=s.roi,
+                annotate=False,
+                params=m.params,
+            )
+            mount_in: Data = {
+                "_frame": frame,
+                "annotate": False,
+                "roi": s.roi,
+                "classes": m.classes if m.classes is not None else s.classes,
+            }
+            if m.threshold is not None:
+                mount_in["threshold"] = float(m.threshold)
+            if uses_base and base_dets is not None:
+                mount_in["detections"] = [dict(d) for d in base_dets]
+            res = self.registry.infer(mount_spec, mount_in)
+            p_dets = list(res.get("detections", []))
+            for d in p_dets:
+                tagged = dict(d)
+                tagged["plugin"] = m.plugin
+                merged_dets.append(tagged)
+            p_score = float(res.get("score", 0.0) or 0.0)
+            if p_score > max_plugin_score:
+                max_plugin_score = p_score
+            summary = {
+                k: v
+                for k, v in res.items()
+                if k not in ("detections", "annotated_image", "image", "engine")
+            }
+            summary["count"] = len(p_dets)
+            summary["score"] = round(p_score, 4)
+            plugin_results[m.plugin] = summary
+
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        det_score = max((float(d["score"]) for d in merged_dets), default=0.0)
+        return {
+            "detections": merged_dets,
+            "score": max(det_score, max_plugin_score),
+            "engine": engine_label,
+            "latency_ms": round(total_ms, 2),
+            "active_plugins": [m.plugin for m in mounts],
+            "plugin_results": plugin_results,
+        }
 
     async def start(self, s: Stream) -> None:
         if not _is_multiplexed_stream(s):
@@ -1123,7 +1318,8 @@ class Streams:
             extra={
                 "omni_fields": {
                     "stream_id": s.id,
-                    "engine": s.algorithm.engine,
+                    "engine": _effective_engine_name(s),
+                    "analysis_mode": _effective_analysis_mode(s),
                     "fps": s.fps,
                 }
             },
@@ -1291,15 +1487,18 @@ class Streams:
                             continue
 
                     h, w = frame.shape[:2]
+                    eff_mode = _effective_analysis_mode(s)
 
-                    # Zero-shot natural-language VLM patrol mode (no small model required)
-                    if s.detect_mode == "zero_shot":
+                    # Large-model-only natural-language VLM patrol mode (no small model required)
+                    if eff_mode == "large_only":
                         state.frames_sampled += 1
                         self.realtime_frames += 1
                         state.detections = []
                         state.score = 1.0
                         state.latency_ms = 0.0
-                        state.engine = "zero_shot"
+                        state.engine = "large_only"
+                        state.active_plugins = []
+                        state.plugin_results = {}
                         state.infer_error = None
                         state.updated_at = time.time()
                         state.meta_seq += 1
@@ -1329,23 +1528,27 @@ class Streams:
                         continue
 
                     result = await self._run_infer_sync(
-                        self.registry.infer,
-                        s.algorithm,
-                        {
-                            "_frame": frame,
-                            "annotate": False,
-                            "roi": s.roi or s.algorithm.roi,
-                            "classes": s.classes or s.algorithm.classes,
-                        },
+                        self._infer_stream_frame, s, frame
                     )
                     raw_dets = list(result.get("detections", []))
+                    mounts = _enabled_plugin_mounts(s)
+                    # When plugins are mounted, each plugin already applied its own classes filter;
+                    # only apply stream-level ROI & exclude_rois here.
+                    eff_classes = (
+                        None
+                        if mounts
+                        else (s.classes or (s.algorithm.classes if s.algorithm else None))
+                    )
                     filtered = filter_detections(
                         raw_dets,
                         w,
                         h,
-                        classes=s.classes or s.algorithm.classes,
-                        roi=s.roi or s.algorithm.roi,
+                        classes=eff_classes,
+                        roi=_effective_roi(s),
                         exclude_rois=s.exclude_rois,
+                    )
+                    use_tracker = (
+                        s.algorithm.tracker is not False if s.algorithm else True
                     )
                     tracked = (
                         tracker.update(
@@ -1354,7 +1557,7 @@ class Streams:
                             frame_width=w,
                             frame_height=h,
                         )
-                        if s.algorithm.tracker is not False
+                        if use_tracker
                         else filtered
                     )
                     det_score = max((float(d["score"]) for d in tracked), default=0.0)
@@ -1385,7 +1588,11 @@ class Streams:
                     state.detections = tracked
                     state.score = score
                     state.latency_ms = round(lat, 1)
-                    state.engine = str(result.get("engine", s.algorithm.engine))
+                    state.engine = str(result.get("engine", _effective_engine_name(s)))
+                    if "active_plugins" in result:
+                        state.active_plugins = list(result["active_plugins"])
+                    if "plugin_results" in result:
+                        state.plugin_results = dict(result["plugin_results"])
                     state.infer_error = None
                     state.updated_at = time.time()
                     state.meta_seq += 1
@@ -1515,6 +1722,7 @@ class Streams:
             max_dwell = max(
                 (float(d.get("dwell_sec", 0.0)) for d in scaled_dets), default=0.0
             )
+            eff_mode = _effective_analysis_mode(s)
             trigger_input: Data = {
                 "image": raw_b64,
                 "detections": scaled_dets,
@@ -1523,18 +1731,26 @@ class Streams:
                 "frame_height": ch,
                 "stream_id": s.id,
                 "stream_name": s.name,
+                "analysis_mode": eff_mode,
+                "engine": state.engine or _effective_engine_name(s),
+                "active_plugins": list(state.active_plugins),
                 "max_dwell_sec": round(max_dwell, 2),
             }
+            if state.plugin_results:
+                trigger_input["plugin_results"] = dict(state.plugin_results)
             if strip_b64:
                 trigger_input["keyframes_strip"] = strip_b64
-            if s.detect_mode == "zero_shot" and s.zero_shot_prompt:
-                trigger_input["query"] = s.zero_shot_prompt
+            vlm_prompt = (
+                (s.vlm_review.prompt if s.vlm_review else None) or s.zero_shot_prompt
+            )
+            if eff_mode == "large_only" and vlm_prompt:
+                trigger_input["query"] = vlm_prompt
             await self.send(
                 "/internal/trigger",
                 {
                     "stream_id": s.id,
-                    "algorithm_id": s.algorithm.id,
-                    "pipeline_id": s.pipeline_id,
+                    "algorithm_id": s.algorithm.id if s.algorithm else "",
+                    "pipeline_id": s.pipeline_id or "",
                     "input": trigger_input,
                 },
             )

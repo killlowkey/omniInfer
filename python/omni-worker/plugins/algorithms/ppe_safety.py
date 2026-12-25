@@ -9,8 +9,8 @@ from omni_worker.engines import (
     Data,
     OnnxEngine,
     annotate_frame,
-    decode,
     encode,
+    extract_frame,
     find_default_onnx_weight,
     resolve_weight_path,
     should_annotate,
@@ -32,9 +32,20 @@ class Plugin(AlgorithmPlugin):
         "violations（违规数）",
         "compliant（合规标志）",
     ]
+    supported_labels: ClassVar[list[str]] = [
+        "no_helmet",
+        "no_vest",
+        "helmet_ok",
+        "vest_ok",
+    ]
+    default_vlm_prompt = (
+        "请复核车间或工地作业人员是否未佩戴安全帽或未穿戴反光背心，"
+        "排除安全帽反光、遮挡或非作业区域人员误报，返回 JSON {confirmed, confidence, risk_level, description, reason}。"
+    )
     recommended_sample = "/samples/factory_worker_zone.jpg"
     requires_base_model = True
-    version = "2.1.0"
+    supports_raw_frame = True
+    version = "2.2.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "helmet_ratio_min": {
             "type": "number",
@@ -91,7 +102,8 @@ class Plugin(AlgorithmPlugin):
             self._detector = None
 
     def infer(self, data: Data) -> Data:
-        if not data.get("image"):
+        frame = extract_frame(data, required=False)
+        if frame is None:
             return {
                 "detections": [],
                 "score": 0.0,
@@ -100,13 +112,14 @@ class Plugin(AlgorithmPlugin):
                 "vest_violations": 0,
                 "compliant": True,
             }
-        frame = decode(data["image"])
         h, w = frame.shape[:2]
         detections = data.get("detections")
         if detections is None:
             det = self._get_detector()
             detections = (
-                det.infer({"image": data["image"]})["detections"] if det else []
+                det.infer({"_frame": frame, "annotate": False})["detections"]
+                if det
+                else []
             )
 
         params = self.spec.params or {}
@@ -200,6 +213,11 @@ class Plugin(AlgorithmPlugin):
                 }
             )
 
+        allowed = data.get("classes") or self.spec.classes
+        if allowed:
+            allowed_set = {str(c).strip().lower() for c in allowed if str(c).strip()}
+            results = [d for d in results if str(d["label"]).lower() in allowed_set]
+
         violations = helmet_violations + vest_violations
         violation_score = max(
             (
@@ -209,9 +227,15 @@ class Plugin(AlgorithmPlugin):
             ),
             default=0.0,
         )
+        if allowed and not any(
+            str(c).strip().lower() in ("no_helmet", "no_vest") for c in allowed
+        ):
+            score_out = max((float(d["score"]) for d in results), default=0.0)
+        else:
+            score_out = violation_score
         out: Data = {
             "detections": results,
-            "score": violation_score,
+            "score": score_out,
             "workers": workers,
             "violations": violations,
             "helmet_violations": helmet_violations,

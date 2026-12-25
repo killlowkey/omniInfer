@@ -196,23 +196,6 @@ impl App {
     async fn try_recover_stream_on_node(&self, stream: &Value, node: &Value) -> bool {
         let sid = stream["id"].as_str().unwrap_or("unknown");
         let nid = node["id"].as_str().unwrap_or("unknown");
-        let algorithm = if stream["detect_mode"].as_str() == Some("zero_shot") {
-            json!({
-                "id": "_zero_shot",
-                "name": "零样本 VLM 巡检",
-                "engine": "onnx"
-            })
-        } else {
-            let Ok(aid) = field(stream, "algorithm_id") else {
-                tracing::warn!(stream_id = %sid, node_id = %nid, "stream recovery skipped: missing algorithm_id");
-                return false;
-            };
-            let Ok(alg) = self.db.get("algorithms", aid) else {
-                tracing::warn!(stream_id = %sid, node_id = %nid, algorithm_id = %aid, "stream recovery skipped: algorithm not found");
-                return false;
-            };
-            alg
-        };
         let (source_config, _) = match devices::resolve_stream_source(self, stream) {
             Ok(v) => v,
             Err(e) => {
@@ -220,11 +203,13 @@ impl App {
                 return false;
             }
         };
-        let mut body = stream.clone();
-        body["algorithm"] = algorithm;
-        if let Some(cfg) = source_config {
-            body["source_config"] = cfg;
-        }
+        let (_, body) = match admin::build_worker_stream_payload(self, stream, source_config) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(stream_id = %sid, node_id = %nid, error = %e, "stream recovery skipped: invalid stream payload");
+                return false;
+            }
+        };
         match self.post(node, "/streams/start", &body).await {
             Ok(_) => {
                 tracing::info!(stream_id = %sid, node_id = %nid, "stream recovered on worker after restart");

@@ -7,8 +7,8 @@ from omni_worker.engines import (
     AlgorithmPlugin,
     Data,
     annotate_frame,
-    decode,
     encode,
+    extract_frame,
     should_annotate,
 )
 
@@ -26,9 +26,15 @@ class Plugin(AlgorithmPlugin):
         "surface_anomaly（表面异物）",
         "grade（A/B/C 质量等级）",
     ]
+    supported_labels: ClassVar[list[str]] = ["scratch", "surface_anomaly"]
+    default_vlm_prompt = (
+        "请复核工业产线产品表面是否存在真实划痕、破损或异物缺陷，排除反光与阴影干扰，"
+        "返回 JSON {confirmed, confidence, risk_level, description, reason}。"
+    )
     recommended_sample = "/samples/factory_conveyor.jpg"
     requires_base_model = False
-    version = "2.0.0"
+    supports_raw_frame = True
+    version = "2.1.0"
     params_schema: ClassVar[dict[str, Any]] = {
         "sensitivity": {"type": "number", "default": 42, "label": "局部对比度阈值"},
         "min_defect_area": {
@@ -39,9 +45,9 @@ class Plugin(AlgorithmPlugin):
     }
 
     def infer(self, data: Data) -> Data:
-        if not data.get("image"):
+        frame = extract_frame(data, required=False)
+        if frame is None:
             return {"detections": [], "score": 0.0, "grade": "A"}
-        frame = decode(data["image"])
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         blur = cv2.GaussianBlur(gray, (21, 21), 0)
         diff = cv2.absdiff(gray, blur)
@@ -75,6 +81,13 @@ class Plugin(AlgorithmPlugin):
                     "box": [float(x), float(y), float(x + bw), float(y + bh)],
                 }
             )
+
+        allowed = data.get("classes") or self.spec.classes
+        if allowed:
+            allowed_set = {str(c).strip().lower() for c in allowed if str(c).strip()}
+            detections = [
+                d for d in detections if str(d["label"]).lower() in allowed_set
+            ]
 
         grade = "C" if len(detections) >= 4 else ("B" if detections else "A")
         out: Data = {

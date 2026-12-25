@@ -54,6 +54,8 @@ export type ResolvedPluginMeta = {
   description: string
   scene: string
   outputs: string[]
+  supportedLabels: string[]
+  defaultVlmPrompt: string
   recommendedSample: string
   requiresBaseModel: boolean
   builtin: boolean
@@ -64,13 +66,46 @@ export type ResolvedPluginMeta = {
 
 type BuiltinPluginFallback = Omit<ResolvedPluginMeta, 'name' | 'builtin'>
 
-const BUILTIN_PLUGIN_META: Record<string, BuiltinPluginFallback> = {
+export const BUILTIN_PLUGIN_META: Record<string, BuiltinPluginFallback> = {
+  object_detect: {
+    title: '通用目标检测',
+    category: '基础感知',
+    description: '基于所选 CV 引擎实时检出画面中的行人、车辆与常见物品，支持灵活勾选目标类别与置信度阈值。',
+    scene: '园区安防、周界巡检、仓储盘点、交通卡口及通用目标监测',
+    outputs: ['detections（目标框与类别）', 'counts（分类计数）', 'total（目标总数）'],
+    supportedLabels: [
+      'person',
+      'car',
+      'truck',
+      'bus',
+      'motorcycle',
+      'bicycle',
+      'backpack',
+      'handbag',
+      'suitcase',
+      'cell phone',
+      'bottle',
+      'chair',
+      'dog',
+      'cat',
+    ],
+    defaultVlmPrompt:
+      '请复核画面中小模型检出的目标是否真实存在且符合异常告警条件，排除海报、倒影、误检和正常背景干扰，返回 JSON {confirmed, confidence, risk_level, description, reason}。',
+    recommendedSample: '/samples/cctv_plaza.jpg',
+    requiresBaseModel: true,
+    accentBg: 'rgba(6, 182, 212, 0.12)',
+    accentColor: '#0891b2',
+    icon: Eye,
+  },
   defect_inspect: {
     title: '产线表面缺陷检测',
     category: '工业质检',
     description: '基于自适应高斯滤波与局部对比度轮廓提取，识别产线产品表面划痕与异物，并自动输出 A/B/C 质量分级。',
     scene: '工业产线质检、瓶装/金属/包装件外观异常巡检（纯 CV 算法，无需额外检测权重）',
     outputs: ['scratch（划痕）', 'surface_anomaly（表面异物）', 'grade（A/B/C 质量等级）'],
+    supportedLabels: ['scratch', 'surface_anomaly'],
+    defaultVlmPrompt:
+      '请复核工业产线产品表面是否存在真实划痕、破损或异物缺陷，排除反光与阴影干扰，返回 JSON {confirmed, confidence, risk_level, description, reason}。',
     recommendedSample: '/samples/factory_conveyor.jpg',
     requiresBaseModel: false,
     accentBg: 'rgba(13, 148, 136, 0.11)',
@@ -83,6 +118,9 @@ const BUILTIN_PLUGIN_META: Record<string, BuiltinPluginFallback> = {
     description: '结合高饱和明焰色域与灰白低饱和烟雾轮廓双特征校验，实时识别初期明火与烟雾并触发火警。',
     scene: '工业园区、仓储库房、配电间及施工现场火灾隐患监测（纯 CV 算法，无需额外检测权重）',
     outputs: ['fire（明火区域）', 'smoke（烟雾区域）', 'alarm（火警标志）'],
+    supportedLabels: ['fire', 'smoke'],
+    defaultVlmPrompt:
+      '请复核监控画面是否出现真实明火或烟雾隐患，排除夕阳反光、橙色灯光、蒸汽水雾与警示标识误报，返回 JSON {confirmed, confidence, risk_level, description, reason}。',
     recommendedSample: '/samples/factory_worker_zone.jpg',
     requiresBaseModel: false,
     accentBg: 'rgba(239, 68, 68, 0.1)',
@@ -95,6 +133,9 @@ const BUILTIN_PLUGIN_META: Record<string, BuiltinPluginFallback> = {
     description: '结合目标检测与自定义矩形/多边形 ROI 区域过滤，实时判断指定目标（默认人员）是否闯入禁区。',
     scene: '园区周界、变电站、仓库禁区及危险作业区闯入告警（可独立运行或串联上游检测器）',
     outputs: ['person 等目标框', 'intrusion（是否入侵）', 'count（入侵目标数）'],
+    supportedLabels: ['person', 'car', 'truck', 'motorcycle', 'bicycle'],
+    defaultVlmPrompt:
+      '请复核监控禁区内是否存在异常人员或车辆越界入侵行为，结合周边环境与时序变化排除误检，返回 JSON {confirmed, confidence, risk_level, description, reason}。',
     recommendedSample: '/samples/cctv_plaza.jpg',
     requiresBaseModel: true,
     accentBg: 'rgba(91, 80, 236, 0.11)',
@@ -107,6 +148,9 @@ const BUILTIN_PLUGIN_META: Record<string, BuiltinPluginFallback> = {
     description: '先定位画面中的作业人员，再分别分析头部工业安全帽与躯干高可见度反光背心的佩戴合规性。',
     scene: '建筑工地、工厂车间、电力运维与高危作业区劳保着装合规巡检',
     outputs: ['helmet_ok / no_helmet', 'vest_ok / no_vest', 'violations（违规数）', 'compliant（合规标志）'],
+    supportedLabels: ['no_helmet', 'no_vest', 'helmet_ok', 'vest_ok'],
+    defaultVlmPrompt:
+      '请复核车间或工地作业人员是否未佩戴安全帽或未穿戴反光背心，排除安全帽反光、遮挡或非作业区域人员误报，返回 JSON {confirmed, confidence, risk_level, description, reason}。',
     recommendedSample: '/samples/factory_worker_zone.jpg',
     requiresBaseModel: true,
     accentBg: 'rgba(245, 158, 11, 0.12)',
@@ -119,6 +163,9 @@ const BUILTIN_PLUGIN_META: Record<string, BuiltinPluginFallback> = {
     description: '自动识别画面或 ROI 内的行人、机动车与非机动车分类数量，并按拥堵阈值输出畅通 / 缓行 / 拥堵等级。',
     scene: '城市主干道、园区出入口、卡口监控的车流密度监测与拥堵预警',
     outputs: ['counts（人车分类统计）', 'total（目标总数）', 'congestion（畅通/缓行/拥堵）'],
+    supportedLabels: ['person', 'car', 'bus', 'truck', 'motorcycle', 'bicycle'],
+    defaultVlmPrompt:
+      '请复核道路人车密度、拥堵或违停/逆行等交通异常情况，返回 JSON {confirmed, confidence, risk_level, description, reason}。',
     recommendedSample: '/samples/street_bus.jpg',
     requiresBaseModel: true,
     accentBg: 'rgba(61, 90, 254, 0.1)',
@@ -142,6 +189,10 @@ export function resolvePluginMeta(name: string, info?: Partial<PluginInfo>): Res
       preset?.scene ||
       '支持独立加载本地权重运行，或在流程编排中承接上游检测结果进行二次业务分析。',
     outputs: info?.outputs?.length ? info.outputs : (preset?.outputs ?? []),
+    supportedLabels: info?.supported_labels?.length
+      ? info.supported_labels
+      : (preset?.supportedLabels ?? []),
+    defaultVlmPrompt: info?.default_vlm_prompt?.trim() || preset?.defaultVlmPrompt || '',
     recommendedSample: info?.recommended_sample?.trim() || preset?.recommendedSample || '/samples/street_bus.jpg',
     requiresBaseModel:
       typeof info?.requires_base_model === 'boolean'

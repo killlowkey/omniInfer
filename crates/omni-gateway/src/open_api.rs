@@ -101,7 +101,7 @@ pub async fn upsert_stream(
         return Err(anyhow::anyhow!("object expected").into());
     }
     attach_principal_tenant(&user, &mut v)?;
-    if let Some(pid) = v["pipeline_id"].as_str() {
+    if let Some(pid) = v["pipeline_id"].as_str().filter(|s| !s.trim().is_empty()) {
         user.enforce_allowlist("allowed_pipelines", pid)?;
     }
     if let Some(aid) = v["algorithm_id"].as_str().filter(|s| !s.is_empty()) {
@@ -138,7 +138,7 @@ pub async fn update_stream(
     user.enforce_tenant(existing["tenant_id"].as_str())?;
     v["id"] = json!(sid);
     attach_principal_tenant(&user, &mut v)?;
-    if let Some(pid) = v["pipeline_id"].as_str() {
+    if let Some(pid) = v["pipeline_id"].as_str().filter(|s| !s.trim().is_empty()) {
         user.enforce_allowlist("allowed_pipelines", pid)?;
     }
     if let Some(aid) = v["algorithm_id"].as_str().filter(|s| !s.is_empty()) {
@@ -314,10 +314,10 @@ pub async fn bind_device_channels(
 ) -> Api {
     let existing = app.db.get("devices", &did)?;
     user.enforce_tenant(existing["tenant_id"].as_str())?;
-    if let Some(pid) = body["pipeline_id"].as_str() {
+    if let Some(pid) = body["pipeline_id"].as_str().filter(|s| !s.trim().is_empty()) {
         user.enforce_allowlist("allowed_pipelines", pid)?;
     }
-    if let Some(aid) = body["algorithm_id"].as_str() {
+    if let Some(aid) = body["algorithm_id"].as_str().filter(|s| !s.trim().is_empty()) {
         user.enforce_allowlist("allowed_algorithms", aid)?;
     }
     devices::bind_channels(State(app), Path(did), Json(body)).await
