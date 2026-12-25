@@ -241,6 +241,11 @@ export default function AlertsPanel() {
   const [pageSize, setPageSize] = useState(12)
   const [loading, setLoading] = useState(true)
   const [listError, setListError] = useState('')
+  const [resultMeta, setResultMeta] = useState<{
+    status: 'loading' | 'success' | 'error'
+    queryKey: string
+    reqSeq: number
+  }>({ status: 'loading', queryKey: '', reqSeq: 0 })
   const [stats, setStats] = useState<AlertStats>()
   const [statsLoading, setStatsLoading] = useState(true)
   const [statsError, setStatsError] = useState('')
@@ -254,7 +259,6 @@ export default function AlertsPanel() {
   const [semanticQuery, setSemanticQuery] = useState('')
   const [semanticActive, setSemanticActive] = useState(false)
   const [semanticMode, setSemanticMode] = useState<'llm_rerank' | 'lexical_hybrid' | null>(null)
-  const [searching, setSearching] = useState(false)
 
   // Detail drawer & triage form
   const [selected, setSelected] = useState<AlertRecord | null>(null)
@@ -283,6 +287,26 @@ export default function AlertsPanel() {
   const reqSeqRef = useRef(0)
   const statsSeqRef = useRef(0)
   const deepLinkHandledRef = useRef(false)
+  const latestQueryKeyRef = useRef('')
+  const latestItemsRef = useRef<AlertRecord[]>([])
+
+  const currentQueryKey = useMemo(
+    () =>
+      semanticActive && semanticQuery
+        ? `semantic|${semanticQuery}|${statusFilter}|${triageFilter}|${streamFilter}`
+        : `standard|${page}|${pageSize}|${statusFilter}|${triageFilter}|${streamFilter}`,
+    [semanticActive, semanticQuery, statusFilter, triageFilter, streamFilter, page, pageSize],
+  )
+  latestQueryKeyRef.current = currentQueryKey
+  latestItemsRef.current = items
+
+  const searching = semanticActive && loading
+  const listReady =
+    !loading &&
+    !listError &&
+    resultMeta.status === 'success' &&
+    resultMeta.queryKey === currentQueryKey &&
+    resultMeta.reqSeq === reqSeqRef.current
 
   const openDetail = useCallback((alert: AlertRecord) => {
     setSelected(alert)
@@ -327,51 +351,42 @@ export default function AlertsPanel() {
     }
   }, [])
 
-  const loadStandard = useCallback(async () => {
+  const loadStandardList = useCallback(async () => {
+    const queryKey = `standard|${page}|${pageSize}|${statusFilter}|${triageFilter}|${streamFilter}`
     const seq = ++reqSeqRef.current
-    const sSeq = ++statsSeqRef.current
+    setCheckedIds(new Set())
     setLoading(true)
-    setStatsLoading(true)
+    setListError('')
+    setResultMeta({ status: 'loading', queryKey, reqSeq: seq })
     try {
-      const [listOutcome, statsOutcome] = await Promise.allSettled([
-        listAlerts({
-          status: statusFilter || undefined,
-          triage_result: triageFilter || undefined,
-          stream_id: streamFilter || undefined,
-          page,
-          page_size: pageSize,
-        }),
-        getAlertStats(),
-      ])
-      if (seq === reqSeqRef.current) {
-        if (listOutcome.status === 'fulfilled') {
-          setItems(listOutcome.value.items)
-          setTotal(listOutcome.value.total)
-          setListError('')
-        } else {
-          const msg =
-            listOutcome.reason instanceof Error ? listOutcome.reason.message : '加载告警列表失败'
-          setListError(msg)
-          notice(msg, 'error')
-        }
-      }
-      if (sSeq === statsSeqRef.current) {
-        if (statsOutcome.status === 'fulfilled') {
-          setStats(statsOutcome.value)
-          setStatsError('')
-        } else {
-          const msg =
-            statsOutcome.reason instanceof Error ? statsOutcome.reason.message : '加载告警统计失败'
-          setStatsError(msg)
-        }
-      }
+      const listRes = await listAlerts({
+        status: statusFilter || undefined,
+        triage_result: triageFilter || undefined,
+        stream_id: streamFilter || undefined,
+        page,
+        page_size: pageSize,
+      })
+      if (seq !== reqSeqRef.current) return
+      setItems(listRes.items)
+      setTotal(listRes.total)
+      setListError('')
+      setCheckedIds(new Set())
+      setResultMeta({ status: 'success', queryKey, reqSeq: seq })
+    } catch (e) {
+      if (seq !== reqSeqRef.current) return
+      const msg = e instanceof Error ? e.message : '加载告警列表失败'
+      setItems([])
+      setTotal(0)
+      setCheckedIds(new Set())
+      setListError(msg)
+      setResultMeta({ status: 'error', queryKey, reqSeq: seq })
+      notice(msg, 'error')
     } finally {
       if (seq === reqSeqRef.current) setLoading(false)
-      if (sSeq === statsSeqRef.current) setStatsLoading(false)
     }
   }, [statusFilter, triageFilter, streamFilter, page, pageSize, notice])
 
-  const loadSemantic = useCallback(
+  const loadSemanticList = useCallback(
     async (queryText: string) => {
       const q = queryText.trim()
       if (!q) {
@@ -379,74 +394,69 @@ export default function AlertsPanel() {
         setSemanticQuery('')
         return
       }
+      const queryKey = `semantic|${q}|${statusFilter}|${triageFilter}|${streamFilter}`
       const seq = ++reqSeqRef.current
-      const sSeq = ++statsSeqRef.current
-      setSearching(true)
+      setCheckedIds(new Set())
       setLoading(true)
-      setStatsLoading(true)
+      setListError('')
+      setResultMeta({ status: 'loading', queryKey, reqSeq: seq })
       try {
-        const [listOutcome, statsOutcome] = await Promise.allSettled([
-          searchAlertsSemantic({
-            query: q,
-            top_k: 48,
-            stream_id: streamFilter || undefined,
-            triage_result: triageFilter || undefined,
-            status: statusFilter || undefined,
-          }),
-          getAlertStats(),
-        ])
-        if (seq === reqSeqRef.current) {
-          if (listOutcome.status === 'fulfilled') {
-            setItems(listOutcome.value.items)
-            setTotal(listOutcome.value.total)
-            setSemanticMode(listOutcome.value.search_mode ?? null)
-            setListError('')
-          } else {
-            const msg =
-              listOutcome.reason instanceof Error ? listOutcome.reason.message : '语义检索失败'
-            setListError(msg)
-            notice(msg, 'error')
-          }
-        }
-        if (sSeq === statsSeqRef.current) {
-          if (statsOutcome.status === 'fulfilled') {
-            setStats(statsOutcome.value)
-            setStatsError('')
-          } else {
-            const msg =
-              statsOutcome.reason instanceof Error
-                ? statsOutcome.reason.message
-                : '加载告警统计失败'
-            setStatsError(msg)
-          }
-        }
+        const res = await searchAlertsSemantic({
+          query: q,
+          top_k: 48,
+          stream_id: streamFilter || undefined,
+          triage_result: triageFilter || undefined,
+          status: statusFilter || undefined,
+        })
+        if (seq !== reqSeqRef.current) return
+        setItems(res.items)
+        setTotal(res.total)
+        setSemanticMode(res.search_mode ?? null)
+        setListError('')
+        setCheckedIds(new Set())
+        setResultMeta({ status: 'success', queryKey, reqSeq: seq })
+      } catch (err) {
+        if (seq !== reqSeqRef.current) return
+        const msg = err instanceof Error ? err.message : '语义检索失败'
+        setItems([])
+        setTotal(0)
+        setSemanticMode(null)
+        setCheckedIds(new Set())
+        setListError(msg)
+        setResultMeta({ status: 'error', queryKey, reqSeq: seq })
+        notice(msg, 'error')
       } finally {
-        if (seq === reqSeqRef.current) {
-          setSearching(false)
-          setLoading(false)
-        }
-        if (sSeq === statsSeqRef.current) setStatsLoading(false)
+        if (seq === reqSeqRef.current) setLoading(false)
       }
     },
     [streamFilter, triageFilter, statusFilter, notice],
   )
 
-  useEffect(() => {
+  const loadCurrentList = useCallback(() => {
     if (semanticActive && semanticQuery) {
-      void loadSemantic(semanticQuery)
-    } else {
-      void loadStandard()
+      return loadSemanticList(semanticQuery)
     }
-  }, [semanticActive, semanticQuery, loadSemantic, loadStandard])
+    return loadStandardList()
+  }, [semanticActive, semanticQuery, loadSemanticList, loadStandardList])
+
+  // Fetch stats independently on mount
+  useEffect(() => {
+    void refreshStatsOnly()
+  }, [refreshStatsOnly])
+
+  // Fetch alert list independently whenever query/filters/page change
+  useEffect(() => {
+    void loadCurrentList()
+  }, [loadCurrentList])
 
   // Clear batch selection whenever page, filters, or semantic query changes
   useEffect(() => {
     setCheckedIds(new Set())
-  }, [page, pageSize, statusFilter, triageFilter, streamFilter, semanticActive, semanticQuery])
+  }, [currentQueryKey])
 
   // Deep link support (#alerts/<alertId>) from DataFlywheel
   useEffect(() => {
-    if (deepLinkHandledRef.current || loading) return
+    if (deepLinkHandledRef.current || !listReady) return
     const targetId = readDeepLinkAlertId()
     if (!targetId) {
       deepLinkHandledRef.current = true
@@ -467,7 +477,7 @@ export default function AlertsPanel() {
       .catch(() => {
         // Ignore deep-link lookup failure silently
       })
-  }, [items, loading, openDetail])
+  }, [items, listReady, openDetail])
 
   const handleSearchSubmit = (e?: React.FormEvent) => {
     e?.preventDefault()
@@ -480,7 +490,7 @@ export default function AlertsPanel() {
     }
     setCheckedIds(new Set())
     if (semanticActive && semanticQuery === q) {
-      void loadSemantic(q)
+      void loadSemanticList(q)
     } else {
       setSemanticQuery(q)
       setSemanticActive(true)
@@ -492,15 +502,17 @@ export default function AlertsPanel() {
     setSemanticQuery('')
     setSemanticActive(false)
     setSemanticMode(null)
+    setCheckedIds(new Set())
     setPage(1)
   }
 
   const handleRefresh = () => {
-    if (semanticActive && semanticQuery) {
-      void loadSemantic(semanticQuery)
-    } else {
-      void loadStandard()
-    }
+    void loadCurrentList()
+    void refreshStatsOnly()
+  }
+
+  const retryListOnly = () => {
+    void loadCurrentList()
   }
 
   const resetAllFilters = () => {
@@ -539,6 +551,7 @@ export default function AlertsPanel() {
       },
     ) => {
       if (submittingIds.has(alert.id)) return
+      const snapSeq = reqSeqRef.current
 
       // Compute next candidate before mutating list
       const curIdx = items.findIndex((it) => it.id === alert.id)
@@ -572,17 +585,19 @@ export default function AlertsPanel() {
           ...(alert.matched_snippet ? { matched_snippet: alert.matched_snippet } : {}),
         }
 
-        if (willRemoveFromList) {
-          setItems((prev) => prev.filter((it) => it.id !== mergedUpdated.id))
-          setTotal((t) => Math.max(0, t - 1))
-          setCheckedIds((prev) => {
-            if (!prev.has(mergedUpdated.id)) return prev
-            const next = new Set(prev)
-            next.delete(mergedUpdated.id)
-            return next
-          })
-        } else {
-          setItems((prev) => prev.map((it) => (it.id === mergedUpdated.id ? mergedUpdated : it)))
+        if (reqSeqRef.current === snapSeq) {
+          if (willRemoveFromList) {
+            setItems((prev) => prev.filter((it) => it.id !== mergedUpdated.id))
+            setTotal((t) => Math.max(0, t - 1))
+            setCheckedIds((prev) => {
+              if (!prev.has(mergedUpdated.id)) return prev
+              const next = new Set(prev)
+              next.delete(mergedUpdated.id)
+              return next
+            })
+          } else {
+            setItems((prev) => prev.map((it) => (it.id === mergedUpdated.id ? mergedUpdated : it)))
+          }
         }
 
         if (extra?.fromDrawer && autoAdvance) {
@@ -597,16 +612,7 @@ export default function AlertsPanel() {
           setSelected((cur) => (cur?.id === mergedUpdated.id ? mergedUpdated : cur))
         }
 
-        try {
-          const sSeq = ++statsSeqRef.current
-          const nextStats = await getAlertStats()
-          if (sSeq === statsSeqRef.current) {
-            setStats(nextStats)
-            setStatsError('')
-          }
-        } catch (statsErr) {
-          setStatsError(statsErr instanceof Error ? statsErr.message : '告警统计刷新失败')
-        }
+        void refreshStatsOnly()
 
         const baseMsg =
           verdict === 'false_positive'
@@ -634,12 +640,21 @@ export default function AlertsPanel() {
         })
       }
     },
-    [submittingIds, items, statusFilter, autoAdvance, openDetail, notice],
+    [submittingIds, items, statusFilter, autoAdvance, openDetail, refreshStatsOnly, notice],
   )
 
+  const validCheckedIds = useMemo(() => {
+    if (!listReady) return [] as string[]
+    const visibleIds = new Set(items.map((it) => it.id))
+    return Array.from(checkedIds).filter((id) => visibleIds.has(id))
+  }, [listReady, items, checkedIds])
+
   const handleBatch = async (verdict: 'confirmed' | 'false_positive' | 'ignored') => {
-    const ids = Array.from(checkedIds)
-    if (!ids.length || batchBusy) return
+    if (!listReady || batchBusy) return
+    const snapSeq = reqSeqRef.current
+    const snapKey = currentQueryKey
+    const ids = validCheckedIds
+    if (!ids.length) return
 
     const verdictText =
       verdict === 'confirmed'
@@ -670,16 +685,26 @@ export default function AlertsPanel() {
       if (!ok) return
     }
 
+    // Re-verify list generation and visible items before dispatching batch mutation
+    if (reqSeqRef.current !== snapSeq || latestQueryKeyRef.current !== snapKey) {
+      setCheckedIds(new Set())
+      notice('列表条件已变更，已取消本次批量提交', 'info')
+      return
+    }
+    const currentIdSet = new Set(latestItemsRef.current.map((it) => it.id))
+    const verifiedIds = ids.filter((id) => currentIdSet.has(id))
+    if (!verifiedIds.length) {
+      setCheckedIds(new Set())
+      return
+    }
+
     setBatchBusy(true)
     try {
-      const res = await batchTriageAlerts({ ids, verdict })
+      const res = await batchTriageAlerts({ ids: verifiedIds, verdict })
       setCheckedIds(new Set())
       notice(`已批量${verdictText} ${res.updated} 条告警`, 'success')
-      if (semanticActive && semanticQuery) {
-        await loadSemantic(semanticQuery)
-      } else {
-        await loadStandard()
-      }
+      void refreshStatsOnly()
+      await loadCurrentList()
     } catch (err) {
       notice(err instanceof Error ? err.message : '批量处置失败', 'error')
     } finally {
@@ -747,6 +772,8 @@ export default function AlertsPanel() {
   ])
 
   const toggleCheck = (id: string) => {
+    if (!listReady) return
+    if (!items.some((it) => it.id === id)) return
     setCheckedIds((prev) => {
       const next = new Set(prev)
       if (next.has(id)) next.delete(id)
@@ -755,8 +782,10 @@ export default function AlertsPanel() {
     })
   }
 
-  const allPageChecked = items.length > 0 && items.every((it) => checkedIds.has(it.id))
+  const allPageChecked =
+    listReady && items.length > 0 && validCheckedIds.length === items.length
   const toggleSelectAllPage = () => {
+    if (!listReady || items.length === 0) return
     if (allPageChecked) {
       setCheckedIds(new Set())
     } else {
@@ -1059,7 +1088,7 @@ export default function AlertsPanel() {
             type="button"
             className="btn-sm"
             disabled={loading}
-            onClick={handleRefresh}
+            onClick={retryListOnly}
           >
             <RefreshCw size={13} className={loading ? 'animate-spin' : undefined} />
             重试列表
@@ -1182,7 +1211,7 @@ export default function AlertsPanel() {
                 </button>
               )}
 
-              {items.length > 0 && (
+              {listReady && items.length > 0 && (
                 <label
                   className="row"
                   style={{
@@ -1198,6 +1227,7 @@ export default function AlertsPanel() {
                   <input
                     type="checkbox"
                     checked={allPageChecked}
+                    disabled={!listReady}
                     onChange={toggleSelectAllPage}
                   />
                   <span>全选 ({items.length})</span>
@@ -1213,10 +1243,20 @@ export default function AlertsPanel() {
             <div className="row" style={{ gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
               <Sparkles size={14} />
               <span>
-                以文搜告警「<strong>{semanticQuery}</strong>」命中 <strong>{total}</strong> 条
-                {hasAnyFilter ? '（已叠加筛选）' : ''}
+                {loading ? (
+                  <>正在以文搜告警「<strong>{semanticQuery}</strong>」…</>
+                ) : listError ? (
+                  <>以文搜告警「<strong>{semanticQuery}</strong>」检索失败</>
+                ) : listReady ? (
+                  <>
+                    以文搜告警「<strong>{semanticQuery}</strong>」命中 <strong>{total}</strong> 条
+                    {hasAnyFilter ? '（已叠加筛选）' : ''}
+                  </>
+                ) : (
+                  <>以文搜告警「<strong>{semanticQuery}</strong>」</>
+                )}
               </span>
-              {semanticMode === 'llm_rerank' && <Badge tone="indigo">AI 语义精排</Badge>}
+              {listReady && semanticMode === 'llm_rerank' && <Badge tone="indigo">AI 语义精排</Badge>}
             </div>
             <button type="button" className="ghost btn-sm" onClick={clearSearch}>
               <X size={13} /> 退出检索
@@ -1225,11 +1265,11 @@ export default function AlertsPanel() {
         )}
 
         {/* Batch Triage Bar */}
-        {checkedIds.size > 0 && (
+        {listReady && validCheckedIds.length > 0 && (
           <div className="feed-buffer-bar">
             <span style={{ fontSize: 12.5, fontWeight: 500 }}>
-              已勾选 <strong>{checkedIds.size}</strong> 条告警
-              {checkedIds.size >= 3 ? '（批量提交前将弹窗确认）' : ''}
+              已勾选 <strong>{validCheckedIds.length}</strong> 条告警
+              {validCheckedIds.length >= 3 ? '（批量提交前将弹窗确认）' : ''}
             </span>
             <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
               <button
@@ -1285,7 +1325,26 @@ export default function AlertsPanel() {
             </div>
           ))}
         </div>
-      ) : items.length === 0 ? (
+      ) : listError ? (
+        <section className="surface">
+          <Empty
+            title={semanticActive ? '语义检索失败' : '告警列表加载失败'}
+            description={listError}
+            action={
+              <div className="row" style={{ gap: 8, justifyContent: 'center' }}>
+                <button type="button" className="primary btn-sm" onClick={retryListOnly}>
+                  <RefreshCw size={13} /> 重试列表
+                </button>
+                {semanticActive && (
+                  <button type="button" className="btn-sm" onClick={clearSearch}>
+                    退出语义检索
+                  </button>
+                )}
+              </div>
+            }
+          />
+        </section>
+      ) : !listReady || items.length === 0 ? (
         <section className="surface">
           <Empty
             title={semanticActive ? '未检索到匹配的告警事件' : '暂无符合条件的视觉告警'}
