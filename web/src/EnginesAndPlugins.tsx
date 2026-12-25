@@ -274,47 +274,62 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
               <div key={eng.id} className={`engine-card${isDisabled ? ' is-disabled' : ''}`}>
                 <div className="row-between" style={{ alignItems: 'flex-start' }}>
                   <div style={{ minWidth: 0 }}>
-                    <strong style={{ fontSize: 13.5, display: 'block' }}>{eng.name}</strong>
-                    <small>{eng.vendor}</small>
+                    <strong style={{ fontSize: 15, display: 'block', lineHeight: 1.35 }}>
+                      {eng.name}
+                    </strong>
+                    <small style={{ marginTop: 2 }}>{eng.vendor}</small>
                   </div>
-                  <div className="row" style={{ gap: 4 }}>
-                    {isDisabled ? (
-                      <Badge tone="danger">已禁用</Badge>
-                    ) : (
-                      <>
-                        {eng.domestic && <Badge tone="warning">国产</Badge>}
-                        <Badge tone={st.tone}>{st.label}</Badge>
-                      </>
-                    )}
-                  </div>
+                  <button
+                    type="button"
+                    className="mkt-card-plus"
+                    disabled={isDisabled || busyId === eng.id}
+                    title={isDisabled ? '引擎已禁用' : `快速接入 ${eng.name}`}
+                    aria-label={`接入 ${eng.name}`}
+                    onClick={() => void quickCreate(eng)}
+                  >
+                    <Plus />
+                  </button>
                 </div>
-                <div className="row-between" style={{ marginTop: 'auto' }}>
-                  <span className="muted-code">
+
+                <div className="row" style={{ gap: 6 }}>
+                  {isDisabled ? (
+                    <Badge tone="danger">已禁用</Badge>
+                  ) : (
+                    <>
+                      {eng.domestic && <Badge tone="warning">国产算力</Badge>}
+                      <Badge tone={st.tone}>{st.label}</Badge>
+                    </>
+                  )}
+                  <span className="mono-pill">
                     {eng.weight_exts?.length
                       ? eng.weight_exts.slice(0, 3).join(' ')
-                      : eng.default_key_env || '本地'}
+                      : eng.default_key_env || '本地推理'}
                   </span>
-                  <div className="row" style={{ gap: 6 }}>
-                    <button
-                      type="button"
-                      className={isDisabled ? 'btn-sm' : 'btn-sm ghost'}
-                      disabled={toggleId === eng.id}
-                      onClick={() => void toggleEngine(eng)}
-                    >
-                      {isDisabled ? <Power /> : <Ban />}
-                      {toggleId === eng.id ? '处理中' : isDisabled ? '启用' : '禁用'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-sm"
-                      disabled={isDisabled || busyId === eng.id}
-                      title={isDisabled ? '引擎已禁用' : '接入'}
-                      onClick={() => void quickCreate(eng)}
-                    >
-                      <Plus />
-                      {busyId === eng.id ? '接入中' : '接入'}
-                    </button>
-                  </div>
+                </div>
+
+                <div
+                  className="row-between"
+                  style={{ marginTop: 'auto', paddingTop: 12, borderTop: '1px solid var(--sep)' }}
+                >
+                  <button
+                    type="button"
+                    className={isDisabled ? 'btn-sm' : 'btn-sm ghost'}
+                    disabled={toggleId === eng.id}
+                    onClick={() => void toggleEngine(eng)}
+                  >
+                    {isDisabled ? <Power /> : <Ban />}
+                    {toggleId === eng.id ? '处理中' : isDisabled ? '启用' : '禁用'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm primary"
+                    disabled={isDisabled || busyId === eng.id}
+                    title={isDisabled ? '引擎已禁用' : '接入'}
+                    onClick={() => void quickCreate(eng)}
+                  >
+                    <Plus />
+                    {busyId === eng.id ? '接入中' : '立即接入'}
+                  </button>
                 </div>
               </div>
             )

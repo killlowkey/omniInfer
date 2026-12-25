@@ -7,8 +7,10 @@ import {
   Cable,
   Cctv,
   CheckCircle2,
+  ChevronLeft,
   ChevronRight,
   Cpu,
+  FileCode2,
   KeyRound,
   LayoutDashboard,
   LoaderCircle,
@@ -78,7 +80,7 @@ const PAGE_META: Record<
   playground: { title: '推理实验室', group: '工作台', icon: Sparkles },
   pipelines: { title: '流程编排', group: '编排与视觉', icon: Workflow },
   streams: { title: '视频流', group: '编排与视觉', icon: Cctv },
-  models: { title: '模型与引擎', group: '资产中心', icon: Boxes },
+  models: { title: '模型广场', group: '资产中心', icon: Boxes },
   algorithms: { title: '算法与插件', group: '资产中心', icon: Cpu },
   knowledge: { title: '知识库', group: '资产中心', icon: BookOpen },
   platform: { title: '开放平台', group: '平台与算力', icon: Cable },
@@ -98,6 +100,10 @@ const PAGE_IDS = Object.keys(PAGE_META) as PageId[]
 function readThemePref(): ThemePref {
   const saved = localStorage.getItem('omni-theme')
   return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system'
+}
+
+function readRailCollapsed(): boolean {
+  return localStorage.getItem('omni-rail-collapsed') === '1'
 }
 
 function applyTheme(pref: ThemePref) {
@@ -162,6 +168,7 @@ function App() {
   const [authModal, setAuthModal] = useState(false)
   const [spotlightOpen, setSpotlightOpen] = useState(false)
   const [menu, setMenu] = useState(false)
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(readRailCollapsed)
   const [theme, setThemeState] = useState<ThemePref>(readThemePref)
 
   const setTheme = useCallback((pref: ThemePref) => {
@@ -169,6 +176,24 @@ function App() {
     localStorage.setItem('omni-theme', pref)
     applyTheme(pref)
   }, [])
+
+  const toggleRailCollapsed = useCallback(() => {
+    setRailCollapsed((prev) => {
+      const next = !prev
+      localStorage.setItem('omni-rail-collapsed', next ? '1' : '0')
+      return next
+    })
+  }, [])
+
+  const cycleTheme = useCallback(() => {
+    const order: ThemePref[] = ['light', 'dark', 'system']
+    const next = order[(order.indexOf(theme) + 1) % order.length]
+    setTheme(next)
+  }, [theme, setTheme])
+
+  useEffect(() => {
+    document.documentElement.dataset.rail = railCollapsed ? 'collapsed' : 'expanded'
+  }, [railCollapsed])
 
   useEffect(() => {
     applyTheme(theme)
@@ -202,6 +227,7 @@ function App() {
   const navigate = useCallback((hash: string) => {
     location.hash = hash
   }, [])
+  const openSpotlight = useCallback(() => setSpotlightOpen(true), [])
 
   const active = !!data
 
@@ -258,8 +284,6 @@ function App() {
         if (!ctrl.signal.aborted) setPending(false)
       }
     }
-    // Lightweight single-request background refresh via /api/v1/bootstrap
-    // instead of firing 13 parallel endpoints every 12 seconds.
     const syncBootstrap = async () => {
       try {
         const boot = await getBootstrap(ctrl.signal)
@@ -295,7 +319,6 @@ function App() {
     }
   }, [version])
 
-  // On-demand slice refresh when switching pages (only fetches the active page's dynamic state).
   useEffect(() => {
     if (!active || authError) return
     const PAGE_SLICES: Partial<Record<PageId, readonly (keyof Data)[]>> = {
@@ -314,9 +337,7 @@ function App() {
           setData((prev) => (prev ? { ...prev, ...slice } : prev))
         }
       })
-      .catch(() => {
-        // Ignore transient slice refresh errors; main bootstrap heartbeat reports status
-      })
+      .catch(() => {})
     return () => ctrl.abort()
   }, [page, active, authError])
 
@@ -421,38 +442,86 @@ function App() {
     return list
   }, [data, navigate, refresh, setTheme])
 
-  function badgeCount(id: PageId): string | undefined {
-    if (!data) return undefined
-    if (id === 'pipelines') return String(data.pipelines.length)
-    if (id === 'streams') {
-      const running = data.streams.filter((s) => s.running).length
-      return running ? `${running}/${data.streams.length}` : String(data.streams.length)
-    }
-    if (id === 'models') return String(data.models.length)
-    if (id === 'algorithms') return String(data.algorithms.length)
-    if (id === 'knowledge') return String(data['knowledge-bases'].length)
-    if (id === 'nodes') {
-      const real = data.nodes.filter((n) => !n.virtual)
-      return `${real.filter(isWorkerOnline).length}/${real.length}`
-    }
-    return undefined
-  }
-
-  const meta = PAGE_META[page]
   const realNodes = data ? data.nodes.filter((n) => !n.virtual) : []
   const onlineWorkers = realNodes.filter(isWorkerOnline).length
+  const ThemeIcon = theme === 'light' ? Sun : theme === 'dark' ? Moon : Monitor
+  const themeTitle = theme === 'light' ? '浅色外观' : theme === 'dark' ? '深色外观' : '跟随系统'
 
   return (
     <>
+      <header className="topbar">
+        <div className="topbar-left">
+          <button
+            type="button"
+            className="icon-btn mobile-menu-btn"
+            aria-label="展开导航"
+            onClick={() => setMenu(true)}
+          >
+            <Menu />
+          </button>
+          <a href="#overview" className="topbar-brand">
+            <img src="/mark.svg" alt="OmniInfer" />
+            <strong>OmniInfer</strong>
+          </a>
+        </div>
+
+        <div className="topbar-right">
+          <button
+            type="button"
+            className="spotlight-trigger"
+            onClick={() => setSpotlightOpen(true)}
+            aria-label="快捷搜索"
+          >
+            <Search style={{ width: 14, height: 14 }} />
+            <span className="hide-sm">搜索模型、流程或页面</span>
+            <span className="kbd hide-sm">⌘K</span>
+          </button>
+
+          <a
+            href="#nodes"
+            className={`topbar-status-pill hide-sm ${error ? 'is-bad' : live === 'connected' ? 'is-ok' : 'is-warn'}`}
+            title="查看算力集群状态"
+          >
+            <span className={`dot ${error ? 'bad' : live === 'connected' ? 'pulse' : 'warn'}`} />
+            <span>
+              {error ? '连接异常' : live === 'connected' ? `${onlineWorkers} 节点在线` : '连接中'}
+            </span>
+          </a>
+
+          <button
+            type="button"
+            className="topbar-circle-btn"
+            disabled={pending || !token}
+            onClick={refresh}
+            title="刷新数据"
+            aria-label="刷新数据"
+          >
+            <RefreshCw className={pending ? 'animate-spin' : ''} />
+          </button>
+
+          <button
+            type="button"
+            className="topbar-circle-btn"
+            onClick={cycleTheme}
+            title={`外观模式：${themeTitle}（点击切换）`}
+            aria-label={`外观模式：${themeTitle}`}
+          >
+            <ThemeIcon />
+          </button>
+        </div>
+      </header>
+
       {menu && <button type="button" className="shade" aria-label="收起导航" onClick={() => setMenu(false)} />}
-      <aside className={`rail ${menu ? 'open' : ''}`} aria-label="主导航">
-        <div className="rail-brand">
-          <img src="/mark.svg" alt="OmniInfer" />
-          <strong>OmniInfer</strong>
+
+      <aside className={`rail ${menu ? 'open' : ''} ${railCollapsed ? 'collapsed' : ''}`} aria-label="主导航">
+        <div className="rail-mobile-head">
+          <div className="topbar-brand">
+            <img src="/mark.svg" alt="OmniInfer" />
+            <strong>OmniInfer</strong>
+          </div>
           <button
             type="button"
             className="icon-btn rail-close"
-            style={{ marginLeft: 'auto' }}
             onClick={() => setMenu(false)}
             aria-label="关闭导航"
           >
@@ -460,115 +529,91 @@ function App() {
           </button>
         </div>
 
-        {NAV_GROUPS.map((group) => (
-          <div className="rail-group" key={group.label}>
-            <div className="rail-group-title">{group.label}</div>
-            {group.items.map((id) => {
-              const Icon = PAGE_META[id].icon
-              const count = badgeCount(id)
-              return (
-                <a
-                  key={id}
-                  href={'#' + id}
-                  className="rail-link"
-                  aria-current={page === id ? 'page' : undefined}
-                  onClick={() => setMenu(false)}
-                >
-                  <Icon />
-                  <span>{PAGE_META[id].title}</span>
-                  {count !== undefined && <span className="rail-count">{count}</span>}
-                </a>
-              )
-            })}
-          </div>
-        ))}
+        <div className="rail-scroll">
+          {NAV_GROUPS.map((group) => (
+            <div className="rail-group" key={group.label}>
+              <div className="rail-group-title">{group.label}</div>
+              {group.items.map((id) => {
+                const Icon = PAGE_META[id].icon
+                return (
+                  <a
+                    key={id}
+                    href={'#' + id}
+                    className="rail-link"
+                    aria-current={page === id ? 'page' : undefined}
+                    title={railCollapsed ? PAGE_META[id].title : undefined}
+                    onClick={() => setMenu(false)}
+                  >
+                    <Icon />
+                    <span className="rail-link-text">{PAGE_META[id].title}</span>
+                  </a>
+                )
+              })}
+            </div>
+          ))}
+        </div>
 
         <div className="rail-footer">
-          <div className="theme-switch" role="group" aria-label="外观模式">
-            {(
-              [
-                ['light', '浅色', Sun],
-                ['dark', '深色', Moon],
-                ['system', '自动', Monitor],
-              ] as const
-            ).map(([val, label, Icon]) => (
-              <button
-                key={val}
-                type="button"
-                aria-pressed={theme === val}
-                onClick={() => setTheme(val)}
-              >
-                <Icon />
-                {label}
-              </button>
-            ))}
+          <div className="rail-quick-row">
+            <button
+              type="button"
+              className="rail-dock-icon"
+              onClick={cycleTheme}
+              title={`外观：${themeTitle}`}
+              aria-label={`外观：${themeTitle}`}
+            >
+              <ThemeIcon />
+            </button>
+            <a
+              href="/openapi.json"
+              target="_blank"
+              rel="noreferrer"
+              className="rail-dock-icon"
+              title="OpenAPI 3.1 规范"
+              aria-label="OpenAPI 3.1 规范"
+            >
+              <FileCode2 />
+            </a>
+            <a
+              href="#logs"
+              className="rail-dock-icon"
+              title="系统日志"
+              aria-label="系统日志"
+            >
+              <ScrollText />
+            </a>
           </div>
 
-          <div className="rail-status">
-            <span className={`dot ${error ? 'bad' : live === 'connected' ? 'pulse' : 'warn'}`} />
-            <span>
-              {error ? '连接异常' : live === 'connected' ? `${onlineWorkers} 节点在线` : '连接中'}
-            </span>
-          </div>
+          <button
+            type="button"
+            className="rail-key-pill"
+            onClick={() => setAuthModal(true)}
+            title="管理密钥 / API-KEY"
+          >
+            <KeyRound />
+            <span className="rail-link-text">API-KEY</span>
+          </button>
         </div>
+
+        <button
+          type="button"
+          className="rail-collapse-handle"
+          onClick={toggleRailCollapsed}
+          title={railCollapsed ? '展开侧边栏' : '收起侧边栏'}
+          aria-label={railCollapsed ? '展开侧边栏' : '收起侧边栏'}
+        >
+          {railCollapsed ? <ChevronRight /> : <ChevronLeft />}
+        </button>
       </aside>
 
       <div className="shell-main">
-        <header className="topbar">
-          <div className="topbar-left">
-            <button
-              type="button"
-              className="icon-btn mobile-menu-btn"
-              aria-label="展开导航"
-              onClick={() => setMenu(true)}
-            >
-              <Menu />
-            </button>
-            <div className="breadcrumb">
-              <span className="hide-sm">{meta.group}</span>
-              <ChevronRight className="hide-sm" />
-              <strong>{meta.title}</strong>
-            </div>
-          </div>
-
-          <div className="topbar-right">
-            <button
-              type="button"
-              className="spotlight-trigger"
-              onClick={() => setSpotlightOpen(true)}
-            >
-              <Search style={{ width: 13, height: 13 }} />
-              <span className="hide-sm">搜索</span>
-              <span className="kbd hide-sm">⌘K</span>
-            </button>
-            <button
-              type="button"
-              className="icon-btn btn-sm"
-              disabled={pending || !token}
-              onClick={refresh}
-              title="刷新"
-              aria-label="刷新"
-            >
-              <RefreshCw className={pending ? 'animate-spin' : ''} />
-            </button>
-            <button
-              type="button"
-              className="btn-sm"
-              onClick={() => setAuthModal(true)}
-              aria-label="密钥"
-            >
-              <KeyRound />
-              <span className="hide-sm">密钥</span>
-            </button>
-          </div>
-        </header>
-
         {!token ? (
           <div className="auth-screen">
             <div className="auth-card">
               <div className="auth-hero">
                 <img src="/mark.svg" alt="OmniInfer" />
                 <h1>OmniInfer</h1>
+                <small>多模态与视觉智能推理控制台</small>
               </div>
               <Form
                 label="进入控制台"
@@ -615,7 +660,9 @@ function App() {
             )}
 
             {data ? (
-              <Console.Provider value={{ data, refresh, notice, live, navigate, theme, setTheme }}>
+              <Console.Provider
+                value={{ data, refresh, notice, live, navigate, theme, setTheme, openSpotlight }}
+              >
                 <ErrorBoundary resetKey={route}>
                   <Suspense
                     fallback={
@@ -666,7 +713,7 @@ function App() {
       </div>
 
       {authModal && (
-        <Modal title="管理密钥" size="sm" close={() => setAuthModal(false)}>
+        <Modal title="管理密钥" subtitle="配置网关访问凭证 OMNI_ADMIN_KEY" size="sm" close={() => setAuthModal(false)}>
           <Form
             label="保存"
             cancel={() => setAuthModal(false)}

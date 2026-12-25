@@ -53,6 +53,7 @@ export const Console = createContext<{
   navigate: (hash: string) => void
   theme: ThemePref
   setTheme: (pref: ThemePref) => void
+  openSpotlight: () => void
 }>(null!)
 
 export const useConsole = () => useContext(Console)
@@ -81,8 +82,8 @@ export const STEP_META: Record<
   input: {
     label: '入口',
     group: 'trigger',
-    accent: '#0f62fe',
-    tint: 'rgba(15, 98, 254, 0.12)',
+    accent: '#3d5afe',
+    tint: 'rgba(61, 90, 254, 0.1)',
     icon: Play,
   },
   algorithm: {

@@ -238,12 +238,12 @@ function RadialGauge({ pct, tone }: { pct: number; tone: 'ok' | 'warn' | 'danger
   const offset = c * (1 - clamped / 100)
   const stroke =
     tone === 'danger'
-      ? '#f87171'
+      ? '#ef4444'
       : tone === 'warn'
-        ? '#fbbf24'
+        ? '#f59e0b'
         : tone === 'ok'
-          ? '#34d399'
-          : '#38bdf8'
+          ? '#10b981'
+          : '#3d5afe'
 
   return (
     <svg className="ov-ring" viewBox="0 0 42 42" aria-hidden="true">
@@ -444,8 +444,8 @@ export default function Overview() {
   const callMix = useMemo(
     () => [
       { key: 'algo', label: '视觉算法', val: algoCalls, color: '#06b6d4', soft: 'rgba(6, 182, 212, 0.14)' },
-      { key: 'chat', label: '语言 / 多模态', val: chatCalls, color: '#3b82f6', soft: 'rgba(59, 130, 246, 0.14)' },
-      { key: 'embed', label: '向量嵌入', val: embedCalls, color: '#8b5cf6', soft: 'rgba(139, 92, 246, 0.14)' },
+      { key: 'chat', label: '语言 / 多模态', val: chatCalls, color: '#3d5afe', soft: 'rgba(61, 90, 254, 0.14)' },
+      { key: 'embed', label: '向量嵌入', val: embedCalls, color: '#7c3aed', soft: 'rgba(124, 58, 237, 0.14)' },
     ],
     [algoCalls, chatCalls, embedCalls],
   )
@@ -532,10 +532,10 @@ export default function Overview() {
   }, [displayNodes, notice])
 
   const sceneTheme = (id: string) => {
-    if (id === 'security') return { icon: ShieldCheck, color: '#3b82f6', bg: 'rgba(59, 130, 246, 0.14)' }
-    if (id === 'quality') return { icon: ScanLine, color: '#06b6d4', bg: 'rgba(6, 182, 212, 0.14)' }
-    if (id === 'qa') return { icon: BookOpen, color: '#8b5cf6', bg: 'rgba(139, 92, 246, 0.14)' }
-    return { icon: Workflow, color: '#10b981', bg: 'rgba(16, 185, 129, 0.14)' }
+    if (id === 'security') return { icon: ShieldCheck, color: '#3d5afe', bg: 'rgba(61, 90, 254, 0.1)' }
+    if (id === 'quality') return { icon: ScanLine, color: '#0891b2', bg: 'rgba(8, 145, 178, 0.1)' }
+    if (id === 'qa') return { icon: BookOpen, color: '#7c3aed', bg: 'rgba(124, 58, 237, 0.1)' }
+    return { icon: Workflow, color: '#059669', bg: 'rgba(5, 150, 105, 0.1)' }
   }
 
   const streamUtilPct = totalStreams > 0 ? Math.round((runningStreams / totalStreams) * 100) : 0
@@ -544,9 +544,8 @@ export default function Overview() {
 
   return (
     <div className="ov-root">
-      {/* Command Hero Deck */}
+      {/* Luminous Bailian Workspace Hero */}
       <section className="ov-hero" aria-label="系统运行指挥台">
-        <div className="ov-hero-grid-bg" aria-hidden="true" />
         <div className="ov-hero-top">
           <div className="ov-hero-copy">
             <div className="ov-hero-status-row">
@@ -562,7 +561,7 @@ export default function Overview() {
                 {data.models.length} 模型 · {data.algorithms.length} 算法 · {data['knowledge-bases'].length} 知识库
               </span>
             </div>
-            <h1 className="ov-hero-title">OmniInfer 推理指挥台</h1>
+            <h1 className="ov-hero-title">OmniInfer 推理工作台</h1>
             <p className="ov-hero-sub">
               {onlineNodes > 0
                 ? `${onlineNodes} 个异构算力节点就绪，支持 ${totalCapacity.toLocaleString()} 路一致性哈希并发调度，累计处理 ${totalRequests.toLocaleString()} 次网关请求。`

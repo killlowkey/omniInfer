@@ -1,22 +1,33 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Ban,
   Boxes,
+  Check,
   Code2,
+  Copy,
   Cpu,
+  Eye,
   FileUp,
+  Filter,
   FlaskConical,
   HardDrive,
   Layers,
+  LayoutGrid,
+  List,
+  MessageSquare,
   Pencil,
   Play,
   Plus,
   Power,
   RefreshCcw,
+  RotateCcw,
+  ScanLine,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
+  X,
 } from 'lucide-react'
 import {
   deleteWeight,
@@ -59,6 +70,8 @@ import { Pagination, usePagination } from './Pagination'
 type Kind = 'models' | 'algorithms'
 type Item = Model | Algorithm
 type Prefill = Partial<Model> & Partial<Algorithm>
+type ViewMode = 'grid' | 'list'
+type StatusFilter = 'all' | 'enabled' | 'deployed' | 'disabled'
 
 const cvEngines = [
   'onnx',
@@ -108,6 +121,70 @@ function formatSize(bytes: number): string {
   return `${bytes} B`
 }
 
+function getCardAccent(kind: Kind, item: Item): { icon: typeof Sparkles; bg: string; color: string } {
+  const m = item as Model
+  if (kind === 'algorithms' || m.type === 'cv' || cvEngines.includes(item.engine)) {
+    return { icon: ScanLine, bg: 'rgba(6, 182, 212, 0.12)', color: '#0891b2' }
+  }
+  if (m.type === 'vlm') {
+    return { icon: Eye, bg: 'rgba(91, 80, 236, 0.12)', color: '#5b50ec' }
+  }
+  if (m.type === 'embedding') {
+    return { icon: Layers, bg: 'rgba(13, 148, 136, 0.12)', color: '#0d9488' }
+  }
+  return { icon: MessageSquare, bg: 'rgba(61, 90, 254, 0.11)', color: '#3d5afe' }
+}
+
+function describeItem(kind: Kind, item: Item): string {
+  const m = item as Model
+  const a = item as Algorithm
+  if (kind === 'models') {
+    const parts: string[] = []
+    if (m.model) parts.push(`映射模型 ${m.model}`)
+    if (m.path) parts.push(`权重 ${m.path}`)
+    if (m.base_url) parts.push(m.base_url)
+    if (m.fallback_id) parts.push(`备用回退 ${m.fallback_id}`)
+    if (parts.length) return parts.join(' · ')
+    if (m.type === 'vlm') return '支持图像与文本联合理解的多模态推理模型，可直接用于对话与流程视觉复核。'
+    if (m.type === 'embedding') return '用于文档切片向量化与知识库语义检索的嵌入模型。'
+    if (m.type === 'cv') return '本地视觉目标检测与推理模型，支持节点部署与视频流实时分析。'
+    return '通用大语言推理模型，兼容 OpenAI / Anthropic 接口并支持流程编排调用。'
+  }
+  const parts: string[] = []
+  if (a.plugin) parts.push(`自定义插件 ${a.plugin}`)
+  if (a.path) parts.push(`权重 ${a.path}`)
+  if (a.url) parts.push(a.url)
+  if (a.labels?.length) parts.push(`标签 ${a.labels.slice(0, 4).join('、')}`)
+  if (parts.length) return parts.join(' · ')
+  return '面向实时视频流与图像目标检测的推理算法，支持置信度阈值调节与自动标注。'
+}
+
+function CopyIdMini({ text }: { text: string }) {
+  const { notice } = useConsole()
+  const [copied, setCopied] = useState(false)
+  return (
+    <button
+      type="button"
+      className="mkt-copy-mini"
+      title={`复制 ID：${text}`}
+      aria-label={`复制 ${text}`}
+      onClick={async (e) => {
+        e.stopPropagation()
+        try {
+          await navigator.clipboard.writeText(text)
+          setCopied(true)
+          notice(`已复制 ${text}`, 'success')
+          window.setTimeout(() => setCopied(false), 1400)
+        } catch {
+          notice('复制失败', 'error')
+        }
+      }}
+    >
+      {copied ? <Check style={{ color: 'var(--ok)' }} /> : <Copy />}
+    </button>
+  )
+}
+
 function WeightsModal({ close }: { close: () => void }) {
   const { notice } = useConsole()
   const [weights, setWeights] = useState<WeightFile[]>([])
@@ -146,7 +223,7 @@ function WeightsModal({ close }: { close: () => void }) {
   }
 
   return (
-    <Modal title="权重管理" size="lg" close={close}>
+    <Modal title="权重管理" subtitle="统一管理本地视觉推理模型权重制品" size="lg" close={close}>
       <div className="stack-sm">
         <div className="row-between">
           <small>{weights.length} 个权重文件</small>
@@ -620,9 +697,9 @@ function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () =>
   )?.data?.[0]?.embedding
 
   return (
-    <Modal title={`测试 · ${item.name}`} size="lg" close={close}>
+    <Modal title={`在线测试 · ${item.name}`} subtitle={item.id} size="lg" close={close}>
       <Form
-        label="运行"
+        label="运行测试"
         cancel={close}
         submit={async (f) => {
           setResult(undefined)
@@ -730,6 +807,10 @@ export default function Catalog({ kind }: { kind: Kind }) {
   const [weightsOpen, setWeightsOpen] = useState(false)
   const [filter, setFilter] = useState('')
   const [tab, setTab] = useState('all')
+  const [engineFilter, setEngineFilter] = useState('all')
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [viewMode, setViewMode] = useState<ViewMode>('grid')
+  const [filterOpen, setFilterOpen] = useState(false)
 
   const isModel = kind === 'models'
   const label = isModel ? '模型' : '算法'
@@ -784,80 +865,175 @@ export default function Catalog({ kind }: { kind: Kind }) {
   }
 
   const tabs = isModel
-    ? [
+    ? ([
         ['all', '全部'],
-        ['chat', 'LLM / VLM'],
-        ['embedding', 'Embedding'],
-        ['cv', '视觉'],
+        ['vlm', '视觉多模态'],
+        ['llm', '大语言'],
+        ['embedding', '向量嵌入'],
+        ['cv', '视觉检测'],
         ['disabled', '已禁用'],
-      ]
-    : [
+      ] as const)
+    : ([
         ['all', '全部'],
-        ['weights', '权重'],
+        ['weights', '本地权重'],
         ['triton', 'Triton'],
-        ['plugin', '插件'],
-        ['http', 'HTTP'],
-        ['mock', '演示'],
-      ]
+        ['plugin', '自定义插件'],
+        ['http', 'HTTP 接口'],
+        ['mock', '本地演示'],
+      ] as const)
 
-  const items = data[kind].filter((i) => {
-    const m = i as Model
-    if (tab !== 'all') {
-      if (isModel) {
-        if (tab === 'disabled' && !m.disabled) return false
-        if (tab === 'chat' && !(!m.type || m.type === 'llm' || m.type === 'vlm')) return false
-        if (tab === 'embedding' && m.type !== 'embedding') return false
-        if (tab === 'cv' && !(m.type === 'cv' || cvEngines.includes(m.engine))) return false
-      } else {
-        if (tab === 'weights' && !cvEngines.includes(i.engine)) return false
-        if (tab !== 'weights' && i.engine !== tab) return false
-      }
+  const engineFacets = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const item of data[kind]) {
+      counts.set(item.engine, (counts.get(item.engine) ?? 0) + 1)
     }
-    if (!filter.trim()) return true
-    const q = filter.toLowerCase()
-    return [i.name, i.id, i.engine, m.model, m.path, (i as Algorithm).plugin, (i as Algorithm).url]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase()
-      .includes(q)
-  })
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1])
+  }, [data, kind])
+
+  const items = useMemo(() => {
+    return data[kind].filter((i) => {
+      const m = i as Model
+      if (tab !== 'all') {
+        if (isModel) {
+          if (tab === 'disabled' && !m.disabled) return false
+          if (tab === 'vlm' && m.type !== 'vlm') return false
+          if (tab === 'llm' && !(!m.type || m.type === 'llm')) return false
+          if (tab === 'embedding' && m.type !== 'embedding') return false
+          if (tab === 'cv' && !(m.type === 'cv' || cvEngines.includes(m.engine))) return false
+        } else {
+          if (tab === 'weights' && !cvEngines.includes(i.engine)) return false
+          if (tab !== 'weights' && i.engine !== tab) return false
+        }
+      }
+      if (engineFilter !== 'all' && i.engine !== engineFilter) return false
+      if (isModel && statusFilter !== 'all') {
+        if (statusFilter === 'disabled' && !m.disabled) return false
+        if (statusFilter === 'enabled' && m.disabled) return false
+        if (statusFilter === 'deployed' && !m.deployed_on) return false
+      }
+      if (!filter.trim()) return true
+      const q = filter.toLowerCase()
+      return [
+        i.name,
+        i.id,
+        i.engine,
+        ENGINE_LABEL[i.engine],
+        m.model,
+        m.path,
+        m.base_url,
+        (i as Algorithm).plugin,
+        (i as Algorithm).url,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    })
+  }, [data, kind, isModel, tab, engineFilter, statusFilter, filter])
+
+  const activeFilterCount =
+    (tab !== 'all' ? 1 : 0) + (engineFilter !== 'all' ? 1 : 0) + (statusFilter !== 'all' ? 1 : 0)
+
+  const resetFilters = () => {
+    setTab('all')
+    setEngineFilter('all')
+    setStatusFilter('all')
+    setFilter('')
+  }
 
   const paged = usePagination(items, {
-    defaultPageSize: 10,
-    pageSizeOptions: [10, 20, 50],
-    resetDeps: [kind, tab, filter],
+    defaultPageSize: viewMode === 'grid' ? 12 : 10,
+    pageSizeOptions: viewMode === 'grid' ? [12, 24, 48] : [10, 20, 50],
+    resetDeps: [kind, tab, engineFilter, statusFilter, filter, viewMode],
   })
 
   return (
     <div className="stack">
-      <div className="row-between">
-        <div className="tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={section === 'list'}
-            onClick={() => setSection('list')}
-          >
-            <Icon />
-            已接入{label} ({data[kind].length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={section === 'extra'}
-            onClick={() => setSection('extra')}
-          >
-            {isModel ? <Layers /> : <Code2 />}
-            {isModel ? '引擎库' : '插件工作台'}
-          </button>
+      {/* Bailian-style Discovery Hero */}
+      <section className="mkt-hero">
+        <h1 className="mkt-hero-title">
+          {isModel ? '海量模型，即刻体验' : '视觉算法，即插即用'}
+        </h1>
+        <p className="mkt-hero-sub">
+          {isModel
+            ? '统一纳管本地 Ollama、多模态大模型与国产异构算力引擎，一键测试、对话与流程调度'
+            : '灵活接入本地检测权重、Triton 推理服务与自定义 Python 插件，实时赋能视频流分析'}
+        </p>
+
+        {section === 'list' && (
+          <>
+            <div className="mkt-hero-search">
+              <Search className="mkt-search-icon" />
+              <input
+                type="search"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                placeholder={isModel ? '搜索模型名称、ID、引擎或接口地址…' : '搜索算法名称、权重路径、插件名…'}
+                aria-label={`搜索${label}`}
+              />
+              {filter && (
+                <button
+                  type="button"
+                  className="icon-btn mkt-search-clear"
+                  aria-label="清空搜索"
+                  onClick={() => setFilter('')}
+                >
+                  <X />
+                </button>
+              )}
+            </div>
+
+            <div className="mkt-quick-pills" role="tablist" aria-label={`${label}分类快捷筛选`}>
+              {tabs.map(([id, text]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  className={`mkt-quick-pill ${tab === id ? 'active' : ''}`}
+                  aria-selected={tab === id}
+                  onClick={() => setTab(id)}
+                >
+                  {text}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* Bailian Section Bar: Title + Count + Segmented Section + View Switch + Filter Drawer Toggle */}
+      <div className="mkt-section-bar">
+        <div className="mkt-title-group">
+          <h2 className="mkt-title">{section === 'list' ? label : isModel ? '引擎库' : '插件工作台'}</h2>
+          {section === 'list' && <span className="mkt-count-pill">{items.length}</span>}
+          <div className="tabs" role="tablist" style={{ marginLeft: 6 }}>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={section === 'list'}
+              onClick={() => setSection('list')}
+            >
+              <Icon />
+              已接入{label} ({data[kind].length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={section === 'extra'}
+              onClick={() => setSection('extra')}
+            >
+              {isModel ? <Layers /> : <Code2 />}
+              {isModel ? '引擎库' : '插件工作台'}
+            </button>
+          </div>
         </div>
 
-        <div className="row">
+        <div className="mkt-controls">
           <button type="button" className="btn-sm" onClick={() => setWeightsOpen(true)}>
             <FileUp />
-            权重
+            权重管理
           </button>
           {!isModel && (
             <Action
@@ -876,6 +1052,45 @@ export default function Catalog({ kind }: { kind: Kind }) {
             <Plus />
             接入{label}
           </button>
+
+          {section === 'list' && (
+            <>
+              <div className="mkt-view-toggle" role="group" aria-label="视图切换">
+                <button
+                  type="button"
+                  className={`mkt-view-btn ${viewMode === 'grid' ? 'active' : ''}`}
+                  aria-pressed={viewMode === 'grid'}
+                  title="卡片网格视图"
+                  aria-label="卡片网格视图"
+                  onClick={() => setViewMode('grid')}
+                >
+                  <LayoutGrid />
+                </button>
+                <button
+                  type="button"
+                  className={`mkt-view-btn ${viewMode === 'list' ? 'active' : ''}`}
+                  aria-pressed={viewMode === 'list'}
+                  title="列表视图"
+                  aria-label="列表视图"
+                  onClick={() => setViewMode('list')}
+                >
+                  <List />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className={`mkt-filter-toggle ${filterOpen ? 'active' : ''}`}
+                aria-expanded={filterOpen}
+                title="更多筛选"
+                aria-label="展开或收起更多筛选"
+                onClick={() => setFilterOpen((v) => !v)}
+              >
+                <Filter />
+                {activeFilterCount > 0 && <span className="mkt-filter-badge">{activeFilterCount}</span>}
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -883,168 +1098,492 @@ export default function Catalog({ kind }: { kind: Kind }) {
         isModel ? <EngineMatrix onQuickAdd={handleEngineQuickAdd} /> : <PluginStudio />
       ) : (
         <>
-          <section className="surface surface-tight">
-          <div className="toolbar">
-            <div className="tabs" role="tablist">
-              {tabs.map(([id, text]) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  className="tab-btn"
-                  aria-selected={tab === id}
-                  onClick={() => setTab(id)}
-                >
-                  {text}
-                </button>
-              ))}
-            </div>
-            <div className="search-box">
-              <Search />
-              <input
-                type="search"
-                placeholder={`搜索${label}`}
-                aria-label={`搜索${label}`}
-                value={filter}
-                onChange={(e) => setFilter(e.target.value)}
-              />
-            </div>
-          </div>
+          <div className={`mkt-layout ${filterOpen ? 'with-filter' : ''}`}>
+            <div style={{ minWidth: 0 }}>
+              {items.length ? (
+                viewMode === 'grid' ? (
+                  <div className="mkt-grid">
+                    {paged.pageItems.map((i) => {
+                      const m = i as Model
+                      const a = i as Algorithm
+                      const deployable = isModel && (m.type === 'cv' || cvEngines.includes(m.engine))
+                      const isChatModel = isModel && (!m.type || m.type === 'llm' || m.type === 'vlm')
+                      const locked = Boolean(isModel && m.deployed_on)
+                      const isDisabled = Boolean(isModel && m.disabled)
+                      const accent = getCardAccent(kind, i)
+                      const AccentIcon = accent.icon
+                      const engName = ENGINE_LABEL[i.engine] ?? i.engine
+                      const typeTag = isModel
+                        ? MODEL_TYPE_LABEL[m.type ?? 'llm'] ?? (m.type ?? 'LLM').toUpperCase()
+                        : a.plugin
+                          ? '插件'
+                          : a.url
+                            ? '远程服务'
+                            : '权重'
 
-          {items.length ? (
-            <div>
-              {paged.pageItems.map((i) => {
-                const m = i as Model
-                const a = i as Algorithm
-                const deployable = isModel && (m.type === 'cv' || cvEngines.includes(m.engine))
-                const isChatModel = isModel && (!m.type || m.type === 'llm' || m.type === 'vlm')
-                const locked = Boolean(isModel && m.deployed_on)
-                const isDisabled = Boolean(isModel && m.disabled)
-                return (
-                  <div className={`list-row${isDisabled ? ' is-disabled' : ''}`} key={i.id}>
-                    <span className="glyph">
-                      <Icon />
-                    </span>
-                    <div className="grow">
-                      <div className="row" style={{ gap: 6 }}>
-                        <strong>{i.name}</strong>
-                        <span className="mono-pill">{i.id}</span>
-                        <Badge tone="info">{ENGINE_LABEL[i.engine] ?? i.engine}</Badge>
-                        {isModel && m.type && (
-                          <Badge tone="neutral">{MODEL_TYPE_LABEL[m.type] ?? m.type.toUpperCase()}</Badge>
-                        )}
-                        {isDisabled && <Badge tone="danger">已禁用</Badge>}
-                        {locked && <Badge tone="success">{m.deployed_on}</Badge>}
-                      </div>
-                      <div className="list-meta">
-                        {isModel ? (
-                          <>
-                            {m.model && <small>{m.model}</small>}
-                            {m.path && <small>{m.path}</small>}
-                            {m.base_url && <small>{m.base_url}</small>}
-                            {m.fallback_id && <small>备用 {m.fallback_id}</small>}
-                          </>
-                        ) : (
-                          <>
-                            {a.plugin && <small>{a.plugin}</small>}
-                            {a.url && <small>{a.url}</small>}
-                            {a.path && <small>{a.path}</small>}
-                            {a.device && <small>{a.device.toUpperCase()}</small>}
-                            {a.threshold !== undefined && <small>阈值 {a.threshold}</small>}
-                          </>
-                        )}
-                      </div>
+                      return (
+                        <article
+                          key={i.id}
+                          className={`mkt-card${isDisabled ? ' is-disabled' : ''}`}
+                        >
+                          <div className="mkt-card-top">
+                            <span
+                              className="mkt-card-icon"
+                              style={{ background: accent.bg, color: accent.color }}
+                            >
+                              <AccentIcon />
+                            </span>
+
+                            <div className="row" style={{ gap: 6 }}>
+                              {isDisabled && <Badge tone="danger">已禁用</Badge>}
+                              {locked && <Badge tone="success">{m.deployed_on}</Badge>}
+                              {isChatModel && !isDisabled ? (
+                                <a
+                                  href={'#playground/' + i.id}
+                                  className="mkt-card-plus"
+                                  title="立即在推理实验室体验"
+                                  aria-label={`体验 ${i.name}`}
+                                >
+                                  <Sparkles />
+                                </a>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="mkt-card-plus"
+                                  disabled={isDisabled}
+                                  title={isDisabled ? '模型已禁用' : '在线测试'}
+                                  aria-label={`测试 ${i.name}`}
+                                  onClick={() => setTest(i)}
+                                >
+                                  <FlaskConical />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="mkt-card-head">
+                            <div className="mkt-card-title-row">
+                              <h3 className="mkt-card-title" title={i.name}>
+                                {i.name}
+                              </h3>
+                            </div>
+                            <div className="mkt-card-id-row">
+                              <span className="mkt-card-id" title={i.id}>
+                                {i.id}
+                              </span>
+                              <CopyIdMini text={i.id} />
+                            </div>
+                          </div>
+
+                          <p className="mkt-card-desc" title={describeItem(kind, i)}>
+                            {describeItem(kind, i)}
+                          </p>
+
+                          <div className="mkt-card-caps">
+                            <Badge tone="info">{engName}</Badge>
+                            <Badge tone="neutral">{typeTag}</Badge>
+                            {isModel && m.fallback_id && <Badge tone="indigo">备用 {m.fallback_id}</Badge>}
+                            {!isModel && a.device && (
+                              <Badge tone="neutral">{a.device.toUpperCase()}</Badge>
+                            )}
+                          </div>
+
+                          <div className="mkt-card-metrics">
+                            <div className="mkt-metric">
+                              <strong title={m.model || a.plugin || engName}>
+                                {isModel ? m.model || typeTag : a.threshold !== undefined ? a.threshold : '0.25'}
+                              </strong>
+                              <small>{isModel ? '调用模型标识' : '置信度阈值'}</small>
+                            </div>
+                            <div className="mkt-metric">
+                              <strong>
+                                {isModel
+                                  ? locked
+                                    ? m.deployed_on
+                                    : isDisabled
+                                      ? '已停用'
+                                      : '就绪'
+                                  : a.device
+                                    ? a.device.toUpperCase()
+                                    : 'AUTO'}
+                              </strong>
+                              <small>{isModel ? '运行状态' : '计算设备'}</small>
+                            </div>
+                          </div>
+
+                          <div className="mkt-card-actions">
+                            <div className="row" style={{ gap: 6 }}>
+                              {isModel && isDisabled ? (
+                                <Action
+                                  size="sm"
+                                  run={async () => {
+                                    await setModelDisabled(i.id, false)
+                                    refresh()
+                                    notice(`已启用 ${i.name}`, 'success')
+                                  }}
+                                >
+                                  <Power />
+                                  启用模型
+                                </Action>
+                              ) : isChatModel ? (
+                                <a className="button btn-sm primary" href={'#playground/' + i.id}>
+                                  <Sparkles />
+                                  立即体验
+                                </a>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn-sm primary"
+                                  disabled={isDisabled}
+                                  onClick={() => setTest(i)}
+                                >
+                                  <FlaskConical />
+                                  在线测试
+                                </button>
+                              )}
+
+                              {deployable && !isDisabled && (
+                                <Action
+                                  size="sm"
+                                  run={async () => {
+                                    await request('models/' + i.id + (m.deployed_on ? '/unload' : '/load'), {})
+                                    refresh()
+                                    notice(
+                                      m.deployed_on ? `已卸载 ${i.name}` : `已部署 ${i.name}`,
+                                      'success',
+                                    )
+                                  }}
+                                >
+                                  {m.deployed_on ? <Square /> : <Play />}
+                                  {m.deployed_on ? '卸载' : '部署'}
+                                </Action>
+                              )}
+                            </div>
+
+                            <div className="row" style={{ gap: 2 }}>
+                              {isChatModel && !isDisabled && (
+                                <button
+                                  type="button"
+                                  className="icon-btn btn-sm"
+                                  title="接口测试"
+                                  aria-label={`接口测试 ${i.name}`}
+                                  onClick={() => setTest(i)}
+                                >
+                                  <FlaskConical />
+                                </button>
+                              )}
+                              {isModel && !isDisabled && (
+                                <Action
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={locked}
+                                  title={locked ? '需先卸载' : '禁用模型'}
+                                  run={async () => {
+                                    await setModelDisabled(i.id, true)
+                                    refresh()
+                                    notice(`已禁用 ${i.name}`, 'success')
+                                  }}
+                                >
+                                  <Ban />
+                                </Action>
+                              )}
+                              <button
+                                type="button"
+                                className="icon-btn btn-sm"
+                                disabled={locked}
+                                title={locked ? '需先卸载' : '编辑'}
+                                aria-label={`编辑 ${i.name}`}
+                                onClick={() => setEditorState({ kind, item: i })}
+                              >
+                                <Pencil />
+                              </button>
+                              <Delete
+                                kind={kind}
+                                item={i}
+                                disabled={locked}
+                                title={locked ? '需先卸载' : '删除'}
+                              />
+                            </div>
+                          </div>
+                        </article>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <section className="surface surface-tight">
+                    {paged.pageItems.map((i) => {
+                      const m = i as Model
+                      const a = i as Algorithm
+                      const deployable = isModel && (m.type === 'cv' || cvEngines.includes(m.engine))
+                      const isChatModel = isModel && (!m.type || m.type === 'llm' || m.type === 'vlm')
+                      const locked = Boolean(isModel && m.deployed_on)
+                      const isDisabled = Boolean(isModel && m.disabled)
+                      const accent = getCardAccent(kind, i)
+                      const AccentIcon = accent.icon
+                      return (
+                        <div className={`list-row${isDisabled ? ' is-disabled' : ''}`} key={i.id}>
+                          <span
+                            className="glyph"
+                            style={{ background: accent.bg, color: accent.color }}
+                          >
+                            <AccentIcon />
+                          </span>
+                          <div className="grow">
+                            <div className="row" style={{ gap: 6 }}>
+                              <strong>{i.name}</strong>
+                              <span className="mono-pill">{i.id}</span>
+                              <CopyIdMini text={i.id} />
+                              <Badge tone="info">{ENGINE_LABEL[i.engine] ?? i.engine}</Badge>
+                              {isModel && m.type && (
+                                <Badge tone="neutral">
+                                  {MODEL_TYPE_LABEL[m.type] ?? m.type.toUpperCase()}
+                                </Badge>
+                              )}
+                              {isDisabled && <Badge tone="danger">已禁用</Badge>}
+                              {locked && <Badge tone="success">{m.deployed_on}</Badge>}
+                            </div>
+                            <div className="list-meta">
+                              {isModel ? (
+                                <>
+                                  {m.model && <small>{m.model}</small>}
+                                  {m.path && <small>{m.path}</small>}
+                                  {m.base_url && <small>{m.base_url}</small>}
+                                  {m.fallback_id && <small>备用 {m.fallback_id}</small>}
+                                </>
+                              ) : (
+                                <>
+                                  {a.plugin && <small>{a.plugin}</small>}
+                                  {a.url && <small>{a.url}</small>}
+                                  {a.path && <small>{a.path}</small>}
+                                  {a.device && <small>{a.device.toUpperCase()}</small>}
+                                  {a.threshold !== undefined && <small>阈值 {a.threshold}</small>}
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="row">
+                            {isModel && (
+                              <Action
+                                size="sm"
+                                variant={isDisabled ? 'default' : 'ghost'}
+                                disabled={locked && !isDisabled}
+                                title={
+                                  locked && !isDisabled ? '需先卸载' : isDisabled ? '启用模型' : '禁用模型'
+                                }
+                                run={async () => {
+                                  await setModelDisabled(i.id, !isDisabled)
+                                  refresh()
+                                  notice(
+                                    isDisabled ? `已启用 ${i.name}` : `已禁用 ${i.name}`,
+                                    'success',
+                                  )
+                                }}
+                              >
+                                {isDisabled ? <Power /> : <Ban />}
+                                {isDisabled ? '启用' : '禁用'}
+                              </Action>
+                            )}
+                            {deployable && (
+                              <Action
+                                size="sm"
+                                disabled={isDisabled && !m.deployed_on}
+                                title={isDisabled && !m.deployed_on ? '模型已禁用' : undefined}
+                                run={async () => {
+                                  await request('models/' + i.id + (m.deployed_on ? '/unload' : '/load'), {})
+                                  refresh()
+                                  notice(
+                                    m.deployed_on ? `已卸载 ${i.name}` : `已部署 ${i.name}`,
+                                    'success',
+                                  )
+                                }}
+                              >
+                                {m.deployed_on ? <Square /> : <Play />}
+                                {m.deployed_on ? '卸载' : '部署'}
+                              </Action>
+                            )}
+                            {isChatModel &&
+                              (isDisabled ? (
+                                <button type="button" className="btn-sm" disabled title="模型已禁用">
+                                  <Sparkles />
+                                  体验
+                                </button>
+                              ) : (
+                                <a className="button btn-sm primary" href={'#playground/' + i.id}>
+                                  <Sparkles />
+                                  体验
+                                </a>
+                              ))}
+                            <button
+                              type="button"
+                              className="btn-sm ghost"
+                              disabled={isDisabled}
+                              title={isDisabled ? '模型已禁用' : '测试'}
+                              onClick={() => setTest(i)}
+                            >
+                              <FlaskConical />
+                              测试
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-sm ghost"
+                              disabled={locked}
+                              title={locked ? '需先卸载' : '编辑'}
+                              onClick={() => setEditorState({ kind, item: i })}
+                            >
+                              <Pencil />
+                              编辑
+                            </button>
+                            <Delete
+                              kind={kind}
+                              item={i}
+                              disabled={locked}
+                              title={locked ? '需先卸载' : '删除'}
+                            />
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </section>
+                )
+              ) : (
+                <section className="surface">
+                  <Empty
+                    title={`未找到匹配的${label}`}
+                    description={
+                      activeFilterCount > 0 || filter
+                        ? '尝试清空搜索关键词或重置右侧筛选条件'
+                        : `点击右上角「接入${label}」即可快速开始`
+                    }
+                    action={
+                      activeFilterCount > 0 || filter ? (
+                        <button type="button" className="btn-sm" onClick={resetFilters}>
+                          <RotateCcw />
+                          重置筛选
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="primary btn-sm"
+                          onClick={() => setEditorState({ kind })}
+                        >
+                          <Plus />
+                          接入{label}
+                        </button>
+                      )
+                    }
+                  />
+                </section>
+              )}
+            </div>
+
+            {/* Bailian Collapsible Right Filter Panel ("更多筛选") */}
+            {filterOpen && (
+              <aside className="mkt-filter-panel" aria-label="更多筛选">
+                <div className="mkt-filter-head">
+                  <strong>更多筛选</strong>
+                  <div className="row" style={{ gap: 2 }}>
+                    <button
+                      type="button"
+                      className="icon-btn btn-sm"
+                      title="重置筛选"
+                      aria-label="重置筛选"
+                      onClick={resetFilters}
+                    >
+                      <RotateCcw />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn btn-sm"
+                      title="收起筛选"
+                      aria-label="收起筛选"
+                      onClick={() => setFilterOpen(false)}
+                    >
+                      <X />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mkt-filter-group">
+                  <div className="mkt-filter-group-title">
+                    <SlidersHorizontal />
+                    <span>{isModel ? '模型分类' : '算法类型'}</span>
+                  </div>
+                  <div className="mkt-filter-options">
+                    {tabs.map(([id, text]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`mkt-filter-option ${tab === id ? 'active' : ''}`}
+                        onClick={() => setTab(id)}
+                      >
+                        <span>{text}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {engineFacets.length > 0 && (
+                  <div className="mkt-filter-group">
+                    <div className="mkt-filter-group-title">
+                      <Layers />
+                      <span>推理引擎</span>
                     </div>
-
-                    <div className="row">
-                      {isModel && (
-                        <Action
-                          size="sm"
-                          variant={isDisabled ? 'default' : 'ghost'}
-                          disabled={locked && !isDisabled}
-                          title={locked && !isDisabled ? '需先卸载' : isDisabled ? '启用模型' : '禁用模型'}
-                          run={async () => {
-                            await setModelDisabled(i.id, !isDisabled)
-                            refresh()
-                            notice(isDisabled ? `已启用 ${i.name}` : `已禁用 ${i.name}`, 'success')
-                          }}
-                        >
-                          {isDisabled ? <Power /> : <Ban />}
-                          {isDisabled ? '启用' : '禁用'}
-                        </Action>
-                      )}
-                      {deployable && (
-                        <Action
-                          size="sm"
-                          disabled={isDisabled && !m.deployed_on}
-                          title={isDisabled && !m.deployed_on ? '模型已禁用' : undefined}
-                          run={async () => {
-                            await request('models/' + i.id + (m.deployed_on ? '/unload' : '/load'), {})
-                            refresh()
-                            notice(m.deployed_on ? `已卸载 ${i.name}` : `已部署 ${i.name}`, 'success')
-                          }}
-                        >
-                          {m.deployed_on ? <Square /> : <Play />}
-                          {m.deployed_on ? '卸载' : '部署'}
-                        </Action>
-                      )}
-                      {isChatModel &&
-                        (isDisabled ? (
-                          <button type="button" className="btn-sm" disabled title="模型已禁用">
-                            <Sparkles />
-                            对话
-                          </button>
-                        ) : (
-                          <a className="button btn-sm" href={'#playground/' + i.id}>
-                            <Sparkles />
-                            对话
-                          </a>
-                        ))}
+                    <div className="mkt-filter-options">
                       <button
                         type="button"
-                        className="btn-sm ghost"
-                        disabled={isDisabled}
-                        title={isDisabled ? '模型已禁用' : '测试'}
-                        onClick={() => setTest(i)}
+                        className={`mkt-filter-option ${engineFilter === 'all' ? 'active' : ''}`}
+                        onClick={() => setEngineFilter('all')}
                       >
-                        <FlaskConical />
-                        测试
+                        <span>全部引擎</span>
+                        <small>{data[kind].length}</small>
                       </button>
-                      <button
-                        type="button"
-                        className="btn-sm ghost"
-                        disabled={locked}
-                        title={locked ? '需先卸载' : '编辑'}
-                        onClick={() => setEditorState({ kind, item: i })}
-                      >
-                        <Pencil />
-                        编辑
-                      </button>
-                      <Delete
-                        kind={kind}
-                        item={i}
-                        disabled={locked}
-                        title={locked ? '需先卸载' : '删除'}
-                      />
+                      {engineFacets.map(([engId, count]) => (
+                        <button
+                          key={engId}
+                          type="button"
+                          className={`mkt-filter-option ${engineFilter === engId ? 'active' : ''}`}
+                          onClick={() => setEngineFilter(engId)}
+                        >
+                          <span>{ENGINE_LABEL[engId] ?? engId}</span>
+                          <small>{count}</small>
+                        </button>
+                      ))}
                     </div>
                   </div>
-                )
-              })}
-            </div>
-          ) : (
-            <Empty
-              title={`暂无${label}`}
-              action={
-                !filter && tab === 'all' ? (
-                  <button type="button" className="primary btn-sm" onClick={() => setEditorState({ kind })}>
-                    <Plus />
-                    接入{label}
-                  </button>
-                ) : undefined
-              }
-            />
-          )}
-          </section>
+                )}
+
+                {isModel && (
+                  <div className="mkt-filter-group">
+                    <div className="mkt-filter-group-title">
+                      <Power />
+                      <span>运行状态</span>
+                    </div>
+                    <div className="mkt-filter-options">
+                      {(
+                        [
+                          ['all', '全部状态'],
+                          ['enabled', '已启用'],
+                          ['deployed', '已部署到节点'],
+                          ['disabled', '已禁用'],
+                        ] as const
+                      ).map(([val, text]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`mkt-filter-option ${statusFilter === val ? 'active' : ''}`}
+                          onClick={() => setStatusFilter(val)}
+                        >
+                          <span>{text}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </aside>
+            )}
+          </div>
+
           <Pagination
             page={paged.page}
             pageSize={paged.pageSize}
