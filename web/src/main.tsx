@@ -11,6 +11,8 @@ import {
   ChevronRight,
   Cpu,
   Database,
+  Eye,
+  EyeOff,
   FileCode2,
   LayoutDashboard,
   LoaderCircle,
@@ -32,9 +34,7 @@ import {
 } from 'lucide-react'
 import {
   ApiError,
-  applyAppKey,
   changeAdminPassword,
-  claimAppKey,
   eventStream,
   getAuthMe,
   getBootstrap,
@@ -48,13 +48,10 @@ import {
   type Log,
 } from './api'
 import {
-  Badge,
   Console,
-  CopyButton,
   Form,
   isWorkerOnline,
   Modal,
-  SCOPE_META,
   Spotlight,
   str,
   type SpotlightAction,
@@ -172,6 +169,46 @@ class ErrorBoundary extends Component<
   }
 }
 
+function PasswordInput({
+  name,
+  required,
+  defaultValue,
+  placeholder,
+  minLength,
+  autoComplete,
+}: {
+  name: string
+  required?: boolean
+  defaultValue?: string
+  placeholder?: string
+  minLength?: number
+  autoComplete?: string
+}) {
+  const [visible, setVisible] = useState(false)
+  return (
+    <div className="password-field">
+      <input
+        type={visible ? 'text' : 'password'}
+        name={name}
+        required={required}
+        defaultValue={defaultValue}
+        placeholder={placeholder}
+        minLength={minLength}
+        autoComplete={autoComplete}
+      />
+      <button
+        type="button"
+        className="password-toggle"
+        onClick={() => setVisible((v) => !v)}
+        aria-label={visible ? '隐藏密码' : '显示密码'}
+        title={visible ? '隐藏密码' : '显示密码'}
+      >
+        {visible ? <EyeOff /> : <Eye />}
+      </button>
+    </div>
+  )
+}
+
 function AuthPortal({
   onLoggedIn,
   notice,
@@ -179,268 +216,48 @@ function AuthPortal({
   onLoggedIn: (user: AuthUser) => void
   notice: (msg: string, tone?: Toast['tone']) => void
 }) {
-  const [mode, setMode] = useState<'login' | 'apply' | 'claim'>('login')
-  const [receipt, setReceipt] = useState<{ request_id: string; claim_secret: string }>()
-  const [claimResult, setClaimResult] = useState<{
-    status: string
-    key?: string
-    app_id?: string
-    reject_reason?: string
-    message?: string
-  }>()
-
   return (
     <div className="auth-screen">
-      <div className="auth-card" style={{ maxWidth: mode === 'apply' ? 560 : 420, width: '100%' }}>
+      <div className="auth-card">
         <div className="auth-hero">
           <img src="/mark.svg" alt="OmniInfer" />
           <h1>OmniInfer</h1>
           <small>多模态与视觉智能推理平台</small>
         </div>
 
-        <div className="tabs" role="tablist" style={{ marginBottom: 14 }}>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={mode === 'login'}
-            onClick={() => setMode('login')}
-          >
-            管理员登录
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={mode === 'apply'}
-            onClick={() => setMode('apply')}
-          >
-            申请应用 Key
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={mode === 'claim'}
-            onClick={() => setMode('claim')}
-          >
-            领取 Key
-          </button>
-        </div>
-
-        {mode === 'login' && (
-          <Form
-            label="登录控制台"
-            submit={async (f) => {
-              const username = str(f, 'username')
-              const password = str(f, 'password')
-              if (!username || !password) throw Error('请输入用户名和密码')
-              const res = await loginAdmin(username, password)
-              onLoggedIn({ username: res.username, role: res.role })
-              notice(`欢迎回来，${res.username}`, 'success')
-            }}
-          >
-            <label>
-              <span>管理员账号</span>
-              <input
-                name="username"
-                required
-                autoFocus
-                defaultValue="admin"
-                placeholder="admin"
-              />
-            </label>
-            <label>
-              <span>密码</span>
-              <input
-                type="password"
-                name="password"
-                required
-                defaultValue={isLocalHost ? 'admin123' : ''}
-                placeholder={isLocalHost ? '本地默认 admin123' : '输入管理员密码'}
-              />
-            </label>
-          </Form>
-        )}
-
-        {mode === 'apply' && (
-          <div className="stack-sm">
-            {receipt ? (
-              <div className="stack-sm">
-                <div className="row" style={{ gap: 6 }}>
-                  <Badge tone="success">已提交审批</Badge>
-                  <small>请妥善保存以下凭证，审批通过后可一次性领取应用密钥</small>
-                </div>
-                <div className="surface surface-tight stack-sm">
-                  <div className="row-between">
-                    <small>申请单号 (request_id)</small>
-                    <CopyButton text={receipt.request_id} />
-                  </div>
-                  <pre className="code-block" style={{ margin: 0 }}>{receipt.request_id}</pre>
-                  <div className="row-between">
-                    <small>领取回执码 (claim_secret)</small>
-                    <CopyButton text={receipt.claim_secret} />
-                  </div>
-                  <pre className="code-block" style={{ margin: 0 }}>{receipt.claim_secret}</pre>
-                </div>
-                <div className="row" style={{ gap: 8 }}>
-                  <button
-                    type="button"
-                    className="primary btn-sm"
-                    onClick={() => setMode('claim')}
-                  >
-                    前往查询 / 领取
-                  </button>
-                  <button type="button" className="btn-sm" onClick={() => setReceipt(undefined)}>
-                    继续申请其他应用
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <Form
-                label="提交独立 Key 申请"
-                submit={async (f) => {
-                  const scopes = f.getAll('scope').map(String)
-                  if (!scopes.length) throw Error('至少选择一项接口权限')
-                  const res = await applyAppKey({
-                    name: str(f, 'name'),
-                    applicant: str(f, 'applicant'),
-                    contact: str(f, 'contact') || undefined,
-                    tenant_id: str(f, 'tenant_id') || undefined,
-                    scopes,
-                    qps: Number(f.get('qps')) || 20,
-                    reason: str(f, 'reason') || undefined,
-                  })
-                  setReceipt({ request_id: res.request_id, claim_secret: res.claim_secret })
-                  notice('申请已提交，等待管理员审批', 'success')
-                }}
-              >
-                <div className="pair">
-                  <label>
-                    <span>业务应用名称</span>
-                    <input name="name" required placeholder="例如：园区安防中台" />
-                  </label>
-                  <label>
-                    <span>所属租户 / 业务线</span>
-                    <input name="tenant_id" placeholder="例如：park-north（可选）" />
-                  </label>
-                </div>
-                <div className="pair">
-                  <label>
-                    <span>申请人</span>
-                    <input name="applicant" required placeholder="姓名或团队" />
-                  </label>
-                  <label>
-                    <span>联系方式</span>
-                    <input name="contact" placeholder="邮箱 / 飞书 / 手机" />
-                  </label>
-                </div>
-                <div className="pair">
-                  <label>
-                    <span>预期 QPS</span>
-                    <input name="qps" type="number" min="1" max="10000" defaultValue={30} required />
-                  </label>
-                  <label>
-                    <span>接入用途</span>
-                    <input name="reason" placeholder="简述对接场景" />
-                  </label>
-                </div>
-                <div>
-                  <span className="field-label" style={{ marginBottom: 6 }}>
-                    申请权限范围
-                  </span>
-                  <div className="scope-grid">
-                    {Object.entries(SCOPE_META).map(([s, meta]) => (
-                      <label className="scope-card" key={s}>
-                        <input
-                          name="scope"
-                          type="checkbox"
-                          value={s}
-                          defaultChecked={
-                            s === 'streams:read' || s === 'alerts:read' || s === 'alerts:write'
-                          }
-                        />
-                        <div>
-                          <strong style={{ display: 'block', fontSize: 12 }}>{meta.label}</strong>
-                          <small className="mono" style={{ fontSize: 10.5 }}>
-                            {s}
-                          </small>
-                        </div>
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              </Form>
-            )}
-          </div>
-        )}
-
-        {mode === 'claim' && (
-          <div className="stack-sm">
-            <Form
-              label="查询 / 领取应用 Key"
-              submit={async (f) => {
-                const res = await claimAppKey(str(f, 'request_id'), str(f, 'claim_secret'))
-                setClaimResult(res)
-              }}
-            >
-              <label>
-                <span>申请单号 (request_id)</span>
-                <input
-                  name="request_id"
-                  required
-                  defaultValue={receipt?.request_id ?? ''}
-                  placeholder="req_..."
-                />
-              </label>
-              <label>
-                <span>领取回执码 (claim_secret)</span>
-                <input
-                  name="claim_secret"
-                  type="password"
-                  required
-                  defaultValue={receipt?.claim_secret ?? ''}
-                  placeholder="claim_..."
-                />
-              </label>
-            </Form>
-            {claimResult && (
-              <div className="surface surface-tight stack-sm">
-                <div className="row" style={{ gap: 6 }}>
-                  <Badge
-                    tone={
-                      claimResult.status === 'approved'
-                        ? 'success'
-                        : claimResult.status === 'rejected'
-                          ? 'danger'
-                          : 'warning'
-                    }
-                  >
-                    {claimResult.status === 'approved'
-                      ? '已签发（仅展示一次）'
-                      : claimResult.status === 'pending'
-                        ? '待管理员审批'
-                        : claimResult.status === 'rejected'
-                          ? '已驳回'
-                          : '已领取'}
-                  </Badge>
-                  {claimResult.app_id && <span className="mono-pill">{claimResult.app_id}</span>}
-                </div>
-                {claimResult.key && (
-                  <>
-                    <div className="row-between">
-                      <small>专属应用 API Key</small>
-                      <CopyButton text={claimResult.key} />
-                    </div>
-                    <pre className="code-block" style={{ margin: 0 }}>{claimResult.key}</pre>
-                  </>
-                )}
-                {claimResult.reject_reason && <small>驳回原因：{claimResult.reject_reason}</small>}
-                {claimResult.message && <small>{claimResult.message}</small>}
-              </div>
-            )}
-          </div>
-        )}
+        <Form
+          label="登录控制台"
+          submit={async (f) => {
+            const username = str(f, 'username')
+            const password = str(f, 'password')
+            if (!username || !password) throw Error('请输入用户名和密码')
+            const res = await loginAdmin(username, password)
+            onLoggedIn({ username: res.username, role: res.role })
+            notice(`欢迎回来，${res.username}`, 'success')
+          }}
+        >
+          <label>
+            <span>管理员账号</span>
+            <input
+              name="username"
+              required
+              autoFocus
+              autoComplete="username"
+              defaultValue="admin"
+              placeholder="admin"
+            />
+          </label>
+          <label>
+            <span>密码</span>
+            <PasswordInput
+              name="password"
+              required
+              autoComplete="current-password"
+              defaultValue={isLocalHost ? 'admin123' : ''}
+              placeholder={isLocalHost ? '本地默认 admin123' : '输入管理员密码'}
+            />
+          </label>
+        </Form>
       </div>
     </div>
   )
@@ -777,164 +594,164 @@ function App() {
 
   return (
     <>
-      <header className="topbar">
-        <div className="topbar-left">
-          <button
-            type="button"
-            className="icon-btn mobile-menu-btn"
-            aria-label="展开导航"
-            onClick={() => setMenu(true)}
-          >
-            <Menu />
-          </button>
-          <a href="#overview" className="topbar-brand">
-            <img src="/mark.svg" alt="OmniInfer" />
-            <strong>OmniInfer</strong>
-          </a>
-        </div>
-
-        <div className="topbar-right">
-          {authUser && (
-            <>
-              <button
-                type="button"
-                className="spotlight-trigger"
-                onClick={() => setSpotlightOpen(true)}
-                aria-label="快捷搜索"
-              >
-                <Search style={{ width: 14, height: 14 }} />
-                <span className="hide-sm">搜索模型、流程或页面</span>
-                <span className="kbd hide-sm">⌘K</span>
-              </button>
-
-              <a
-                href="#nodes"
-                className={`topbar-status-pill hide-sm ${error ? 'is-bad' : live === 'connected' ? 'is-ok' : 'is-warn'}`}
-                title="查看算力集群状态"
-              >
-                <span className={`dot ${error ? 'bad' : live === 'connected' ? 'pulse' : 'warn'}`} />
-                <span>
-                  {error ? '连接异常' : live === 'connected' ? `${onlineWorkers} 节点在线` : '连接中'}
-                </span>
-              </a>
-
-              <button
-                type="button"
-                className="topbar-circle-btn"
-                disabled={pending}
-                onClick={refresh}
-                title="刷新数据"
-                aria-label="刷新数据"
-              >
-                <RefreshCw className={pending ? 'animate-spin' : ''} />
-              </button>
-
-              <button
-                type="button"
-                className="topbar-circle-btn"
-                onClick={() => setPasswordModal(true)}
-                title={`当前管理员：${authUser.username}（点击修改密码）`}
-                aria-label="修改密码"
-              >
-                <UserCheck />
-              </button>
-
-              <button
-                type="button"
-                className="topbar-circle-btn"
-                onClick={() => void handleLogout()}
-                title="退出登录"
-                aria-label="退出登录"
-              >
-                <LogOut />
-              </button>
-            </>
-          )}
-
-          <button
-            type="button"
-            className="topbar-circle-btn"
-            onClick={cycleTheme}
-            title={`外观模式：${themeTitle}（点击切换）`}
-            aria-label={`外观模式：${themeTitle}`}
-          >
-            <ThemeIcon />
-          </button>
-        </div>
-      </header>
-
-      {menu && <button type="button" className="shade" aria-label="收起导航" onClick={() => setMenu(false)} />}
-
-      <aside className={`rail ${menu ? 'open' : ''} ${railCollapsed ? 'collapsed' : ''}`} aria-label="主导航">
-        <div className="rail-mobile-head">
-          <div className="topbar-brand">
-            <img src="/mark.svg" alt="OmniInfer" />
-            <strong>OmniInfer</strong>
-          </div>
-          <button
-            type="button"
-            className="icon-btn rail-close"
-            onClick={() => setMenu(false)}
-            aria-label="关闭导航"
-          >
-            <X />
-          </button>
-        </div>
-
-        <div className="rail-scroll">
-          {NAV_GROUPS.map((group) => (
-            <div className="rail-group" key={group.label}>
-              <div className="rail-group-title">{group.label}</div>
-              {group.items.map((id) => {
-                const Icon = PAGE_META[id].icon
-                return (
-                  <a
-                    key={id}
-                    href={'#' + id}
-                    className="rail-link"
-                    aria-current={page === id ? 'page' : undefined}
-                    title={railCollapsed ? PAGE_META[id].title : undefined}
-                    onClick={() => setMenu(false)}
-                  >
-                    <Icon />
-                    <span className="rail-link-text">{PAGE_META[id].title}</span>
-                  </a>
-                )
-              })}
-            </div>
-          ))}
-        </div>
-
-        <div className="rail-footer">
-          <div className="rail-quick-row">
+      {authUser && (
+        <header className="topbar">
+          <div className="topbar-left">
             <button
               type="button"
-              className="rail-dock-icon"
+              className="icon-btn mobile-menu-btn"
+              aria-label="展开导航"
+              onClick={() => setMenu(true)}
+            >
+              <Menu />
+            </button>
+            <a href="#overview" className="topbar-brand">
+              <img src="/mark.svg" alt="OmniInfer" />
+              <strong>OmniInfer</strong>
+            </a>
+          </div>
+
+          <div className="topbar-right">
+            <button
+              type="button"
+              className="spotlight-trigger"
+              onClick={() => setSpotlightOpen(true)}
+              aria-label="快捷搜索"
+            >
+              <Search style={{ width: 14, height: 14 }} />
+              <span className="hide-sm">搜索模型、流程或页面</span>
+              <span className="kbd hide-sm">⌘K</span>
+            </button>
+
+            <a
+              href="#nodes"
+              className={`topbar-status-pill hide-sm ${error ? 'is-bad' : live === 'connected' ? 'is-ok' : 'is-warn'}`}
+              title="查看算力集群状态"
+            >
+              <span className={`dot ${error ? 'bad' : live === 'connected' ? 'pulse' : 'warn'}`} />
+              <span>
+                {error ? '连接异常' : live === 'connected' ? `${onlineWorkers} 节点在线` : '连接中'}
+              </span>
+            </a>
+
+            <button
+              type="button"
+              className="topbar-circle-btn"
+              disabled={pending}
+              onClick={refresh}
+              title="刷新数据"
+              aria-label="刷新数据"
+            >
+              <RefreshCw className={pending ? 'animate-spin' : ''} />
+            </button>
+
+            <button
+              type="button"
+              className="topbar-circle-btn"
+              onClick={() => setPasswordModal(true)}
+              title={`当前管理员：${authUser.username}（点击修改密码）`}
+              aria-label="修改密码"
+            >
+              <UserCheck />
+            </button>
+
+            <button
+              type="button"
+              className="topbar-circle-btn"
+              onClick={() => void handleLogout()}
+              title="退出登录"
+              aria-label="退出登录"
+            >
+              <LogOut />
+            </button>
+
+            <button
+              type="button"
+              className="topbar-circle-btn"
               onClick={cycleTheme}
-              title={`外观：${themeTitle}`}
-              aria-label={`外观：${themeTitle}`}
+              title={`外观模式：${themeTitle}（点击切换）`}
+              aria-label={`外观模式：${themeTitle}`}
             >
               <ThemeIcon />
             </button>
-            <a
-              href="/openapi.json"
-              target="_blank"
-              rel="noreferrer"
-              className="rail-dock-icon"
-              title="OpenAPI 3.1 规范"
-              aria-label="OpenAPI 3.1 规范"
+          </div>
+        </header>
+      )}
+
+      {authUser && menu && (
+        <button type="button" className="shade" aria-label="收起导航" onClick={() => setMenu(false)} />
+      )}
+
+      {authUser && (
+        <aside className={`rail ${menu ? 'open' : ''} ${railCollapsed ? 'collapsed' : ''}`} aria-label="主导航">
+          <div className="rail-mobile-head">
+            <div className="topbar-brand">
+              <img src="/mark.svg" alt="OmniInfer" />
+              <strong>OmniInfer</strong>
+            </div>
+            <button
+              type="button"
+              className="icon-btn rail-close"
+              onClick={() => setMenu(false)}
+              aria-label="关闭导航"
             >
-              <FileCode2 />
-            </a>
-            <a
-              href="#logs"
-              className="rail-dock-icon"
-              title="系统日志"
-              aria-label="系统日志"
-            >
-              <ScrollText />
-            </a>
-            {authUser && (
+              <X />
+            </button>
+          </div>
+
+          <div className="rail-scroll">
+            {NAV_GROUPS.map((group) => (
+              <div className="rail-group" key={group.label}>
+                <div className="rail-group-title">{group.label}</div>
+                {group.items.map((id) => {
+                  const Icon = PAGE_META[id].icon
+                  return (
+                    <a
+                      key={id}
+                      href={'#' + id}
+                      className="rail-link"
+                      aria-current={page === id ? 'page' : undefined}
+                      title={railCollapsed ? PAGE_META[id].title : undefined}
+                      onClick={() => setMenu(false)}
+                    >
+                      <Icon />
+                      <span className="rail-link-text">{PAGE_META[id].title}</span>
+                    </a>
+                  )
+                })}
+              </div>
+            ))}
+          </div>
+
+          <div className="rail-footer">
+            <div className="rail-quick-row">
+              <button
+                type="button"
+                className="rail-dock-icon"
+                onClick={cycleTheme}
+                title={`外观：${themeTitle}`}
+                aria-label={`外观：${themeTitle}`}
+              >
+                <ThemeIcon />
+              </button>
+              <a
+                href="/openapi.json"
+                target="_blank"
+                rel="noreferrer"
+                className="rail-dock-icon"
+                title="OpenAPI 3.1 规范"
+                aria-label="OpenAPI 3.1 规范"
+              >
+                <FileCode2 />
+              </a>
+              <a
+                href="#logs"
+                className="rail-dock-icon"
+                title="系统日志"
+                aria-label="系统日志"
+              >
+                <ScrollText />
+              </a>
               <button
                 type="button"
                 className="rail-dock-icon"
@@ -944,22 +761,22 @@ function App() {
               >
                 <Lock />
               </button>
-            )}
+            </div>
           </div>
-        </div>
 
-        <button
-          type="button"
-          className="rail-collapse-handle"
-          onClick={toggleRailCollapsed}
-          title={railCollapsed ? '展开侧边栏' : '收起侧边栏'}
-          aria-label={railCollapsed ? '展开侧边栏' : '收起侧边栏'}
-        >
-          {railCollapsed ? <ChevronRight /> : <ChevronLeft />}
-        </button>
-      </aside>
+          <button
+            type="button"
+            className="rail-collapse-handle"
+            onClick={toggleRailCollapsed}
+            title={railCollapsed ? '展开侧边栏' : '收起侧边栏'}
+            aria-label={railCollapsed ? '展开侧边栏' : '收起侧边栏'}
+          >
+            {railCollapsed ? <ChevronRight /> : <ChevronLeft />}
+          </button>
+        </aside>
+      )}
 
-      <div className="shell-main">
+      <div className={`shell-main ${authUser ? '' : 'shell-main-auth'}`}>
         {!authChecked ? (
           <div className="surface row" style={{ justifyContent: 'center', padding: 64 }}>
             <LoaderCircle className="animate-spin" />
@@ -1072,15 +889,25 @@ function App() {
           >
             <label>
               <span>当前密码</span>
-              <input type="password" name="old_password" required />
+              <PasswordInput name="old_password" required autoComplete="current-password" />
             </label>
             <label>
               <span>新密码（至少 8 位）</span>
-              <input type="password" name="new_password" required minLength={8} />
+              <PasswordInput
+                name="new_password"
+                required
+                minLength={8}
+                autoComplete="new-password"
+              />
             </label>
             <label>
               <span>确认新密码</span>
-              <input type="password" name="confirm_password" required minLength={8} />
+              <PasswordInput
+                name="confirm_password"
+                required
+                minLength={8}
+                autoComplete="new-password"
+              />
             </label>
           </Form>
         </Modal>

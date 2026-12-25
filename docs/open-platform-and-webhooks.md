@@ -2,7 +2,7 @@
 
 OmniInfer 采用**双轨鉴权隔离**架构，不设统一的全局业务 API Key：
 
-- **管理控制台 (`/api/v1/*`)**：管理员使用账号密码通过 `POST /api/v1/auth/login` 登录，服务端签发 `HttpOnly` Session Cookie（`omni_session`）。首次启动通过 `OMNI_ADMIN_USER`（默认 `admin`）与 `OMNI_ADMIN_PASSWORD`（本地回环默认 `admin123`，非回环须 >= 12 位）初始化。
+- **管理控制台 (`/api/v1/*`)**：管理员使用账号密码通过 `POST /api/v1/auth/login` 登录，服务端签发默认 30 天有效（`OMNI_SESSION_TTL_SEC`，默认 `2592000` 秒）的 HS256 JWT（同时写入 `HttpOnly` Cookie `omni_session` 并在响应体返回 `token`，支持 Cookie 或 `Authorization: Bearer <jwt>` 鉴权）。首次启动通过 `OMNI_ADMIN_USER`（默认 `admin`）与 `OMNI_ADMIN_PASSWORD`（本地回环默认 `admin123`，非回环须 >= 12 位）初始化。
 - **对外开放接口 (`/v1/*`, `/open/v1/*`)**：每个接入的业务系统须独立申请并持有自己的专属 App Key（`omni-...`），支持独立租户隔离（`tenant_id`）、资源白名单、QPS 限流与标准限流响应头（`X-RateLimit-Limit` / `X-RateLimit-Remaining` / `X-RateLimit-Reset` / `Retry-After`）、双密钥平滑轮换、写操作幂等键（`Idempotency-Key`）与每日用量审计。
 
 ## 独立应用密钥申请流程
@@ -10,7 +10,7 @@ OmniInfer 采用**双轨鉴权隔离**架构，不设统一的全局业务 API K
 支持两种签发方式：
 
 1. **业务方自助申请 + 管理员审批**：
-   - 业务方通过登录页“申请应用 Key”或调用 `POST /open/v1/apps/apply` 提交应用名称、申请人、所属租户与权限范围，获得 `request_id` 与 `claim_secret`。
+   - 业务方调用 `POST /open/v1/apps/apply` 提交应用名称、申请人、所属租户与权限范围，获得 `request_id` 与 `claim_secret`。
    - 管理员在控制台“开放平台 -> 申请审批”批准并签发。
    - 业务方调用 `POST /open/v1/apps/claim` 凭 `request_id` 与 `claim_secret` **一次性领取**明文 `key`（领取后服务端自动擦除明文，仅留摘要）。
 2. **管理员直接签发**：管理员在控制台“开放平台 -> 应用”直接创建应用、配置 `tenant_id`、Scope 与白名单，并支持带宽限期（默认 24 小时）的双密钥无缝轮换。

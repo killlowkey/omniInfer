@@ -390,7 +390,7 @@ export default function Platform() {
           <div className="surface-head">
             <div>
               <h2>应用 Key 申请审批 ({requests.length})</h2>
-              <small>业务方可通过登录页“申请应用 Key”或 POST /open/v1/apps/apply 提交独立密钥申请</small>
+              <small>业务方可通过 POST /open/v1/apps/apply 提交独立密钥申请</small>
             </div>
             <button type="button" className="btn-sm" onClick={() => void loadRequests()}>
               <RefreshCw />

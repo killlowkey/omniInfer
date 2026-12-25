@@ -188,6 +188,7 @@ async fn request_trace(req: Request, next: Next) -> Response {
 pub struct App {
     db: Sqlite,
     worker: String,
+    jwt_secret: String,
     session_ttl_sec: u64,
     public_base_url: Option<String>,
     evidence_signing_key: String,
@@ -267,11 +268,28 @@ impl App {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(3600)
             .clamp(60, 86_400);
+        let jwt_secret = std::env::var("OMNI_JWT_SECRET")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                if let Ok(row) = db.get("meta", "jwt_signing_key")
+                    && let Some(k) = row["key"].as_str().filter(|s| !s.is_empty())
+                {
+                    return k.to_owned();
+                }
+                let generated = format!("jwt_{}{}", id(), id());
+                let _ = db.put(
+                    "meta",
+                    &json!({"id": "jwt_signing_key", "key": generated, "created": now()}),
+                );
+                generated
+            });
         let session_ttl_sec = std::env::var("OMNI_SESSION_TTL_SEC")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(86_400)
-            .clamp(300, 30 * 86_400);
+            .unwrap_or(auth::DEFAULT_SESSION_TTL_SEC)
+            .clamp(300, 365 * 86_400);
 
         let artifacts = artifacts::ArtifactStore::new(path)?;
         let vlm_concurrency = std::env::var("OMNI_VLM_CONCURRENCY")
@@ -284,6 +302,7 @@ impl App {
             bg_started: Arc::new(AtomicBool::new(false)),
             db,
             worker,
+            jwt_secret,
             session_ttl_sec,
             public_base_url,
             evidence_signing_key,
@@ -655,7 +674,8 @@ impl App {
             .route("/api/v1/chat/completions", post(protocol::chat))
             .route("/api/v1/messages", post(protocol::chat))
             .route("/api/v1/embeddings", post(protocol::embed))
-            .route("/api/v1/jobs", post(flows::job))
+            .route("/api/v1/jobs", get(open_api::list_jobs).post(flows::job))
+            .route("/api/v1/jobs/{id}", get(flows::status))
             .route("/api/v1/app-requests", get(app_requests::list_requests))
             .route(
                 "/api/v1/app-requests/{id}/approve",

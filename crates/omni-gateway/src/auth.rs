@@ -6,12 +6,146 @@ use axum::{
 };
 use hmac::{Hmac, Mac};
 use omni_storage::AppUsageDelta;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Instant;
 
 pub const SESSION_COOKIE_NAME: &str = "omni_session";
+pub const DEFAULT_SESSION_TTL_SEC: u64 = 30 * 86_400;
+const JWT_ISSUER: &str = "omniinfer";
 pub const SIGNED_EVIDENCE_PRINCIPAL: &str = "@signed-evidence";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JwtHeader {
+    alg: String,
+    #[serde(default)]
+    typ: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct JwtClaims {
+    pub iss: String,
+    pub sub: String,
+    pub role: String,
+    pub jti: String,
+    pub iat: u64,
+    pub exp: u64,
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    for chunk in bytes.chunks(4) {
+        let v0 = val(chunk[0])?;
+        let v1 = val(chunk[1])?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if chunk.len() >= 3 {
+            let v2 = val(chunk[2])?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if chunk.len() == 4 {
+                let v3 = val(chunk[3])?;
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn sign_jwt(claims: &JwtClaims, secret: &str) -> Result<String, Error> {
+    let header_b64 = base64url_encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let payload_bytes = serde_json::to_vec(claims).map_err(|_| {
+        Error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "jwt encode failed".into(),
+        )
+    })?;
+    let payload_b64 = base64url_encode(&payload_bytes);
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("any HMAC key length");
+    mac.update(signing_input.as_bytes());
+    let sig_b64 = base64url_encode(&mac.finalize().into_bytes());
+    Ok(format!("{signing_input}.{sig_b64}"))
+}
+
+pub(crate) fn verify_jwt_with_time(
+    token: &str,
+    secret: &str,
+    now_ts: Option<u64>,
+) -> Option<JwtClaims> {
+    let mut parts = token.split('.');
+    let header_b64 = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let sig_b64 = parts.next()?;
+    if parts.next().is_some()
+        || header_b64.is_empty()
+        || payload_b64.is_empty()
+        || sig_b64.is_empty()
+    {
+        return None;
+    }
+    let sig_bytes = base64url_decode(sig_b64)?;
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("any HMAC key length");
+    mac.update(signing_input.as_bytes());
+    mac.verify_slice(&sig_bytes).ok()?;
+
+    let header: JwtHeader = serde_json::from_slice(&base64url_decode(header_b64)?).ok()?;
+    if header.alg != "HS256"
+        || header
+            .typ
+            .as_deref()
+            .is_some_and(|t| !t.eq_ignore_ascii_case("JWT"))
+    {
+        return None;
+    }
+    let claims: JwtClaims = serde_json::from_slice(&base64url_decode(payload_b64)?).ok()?;
+    if claims.iss != JWT_ISSUER || claims.sub.trim().is_empty() || claims.jti.trim().is_empty() {
+        return None;
+    }
+    if let Some(ts) = now_ts
+        && (claims.exp <= ts || claims.iat > ts.saturating_add(60))
+    {
+        return None;
+    }
+    Some(claims)
+}
+
+pub(crate) fn verify_jwt(token: &str, secret: &str, now_ts: u64) -> Option<JwtClaims> {
+    verify_jwt_with_time(token, secret, Some(now_ts))
+}
 
 pub const ALL_APP_SCOPES: [&str; 14] = [
     "chat",
@@ -191,13 +325,18 @@ pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn bearer_or_api_key(h: &HeaderMap) -> Option<&str> {
+fn bearer_token(h: &HeaderMap) -> Option<&str> {
     h.get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| {
             let (scheme, rest) = v.split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
         })
+        .filter(|s| !s.is_empty())
+}
+
+fn bearer_or_api_key(h: &HeaderMap) -> Option<&str> {
+    bearer_token(h)
         .or_else(|| h.get("x-api-key")?.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -501,15 +640,45 @@ impl App {
         ))
     }
 
+    pub(crate) fn issue_admin_jwt(
+        &self,
+        username: &str,
+        role: &str,
+        ttl_sec: u64,
+    ) -> Result<(String, u64), Error> {
+        let ts = now();
+        let expires_at = ts.saturating_add(ttl_sec);
+        let jti = id();
+        let claims = JwtClaims {
+            iss: JWT_ISSUER.into(),
+            sub: username.into(),
+            role: role.into(),
+            jti: jti.clone(),
+            iat: ts,
+            exp: expires_at,
+        };
+        let token = sign_jwt(&claims, &self.jwt_secret)?;
+        self.db
+            .create_session(&hash(&jti), username, ts, expires_at)?;
+        Ok((token, expires_at))
+    }
+
     pub(crate) fn check_admin_session(&self, headers: &HeaderMap) -> Result<Principal, StatusCode> {
-        let raw = session_cookie(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-        let tok_hash = hash(&raw);
+        let raw = session_cookie(headers)
+            .or_else(|| bearer_token(headers).map(str::to_owned))
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let ts = now();
+        let claims = verify_jwt(&raw, &self.jwt_secret, ts).ok_or(StatusCode::UNAUTHORIZED)?;
+        let jti_hash = hash(&claims.jti);
         let username = self
             .db
-            .get_session(&tok_hash, now())
+            .get_session(&jti_hash, ts)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .ok_or(StatusCode::UNAUTHORIZED)?;
-        Ok(Principal::admin(&username, tok_hash))
+        if username != claims.sub {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(Principal::admin(&username, jti_hash))
     }
 
     pub(crate) fn record_usage(&self, app_id: &str, scope: &str, delta: AppUsageDelta) {
@@ -816,30 +985,31 @@ pub async fn login(
         ));
     }
 
-    let raw_token = format!("omnisess_{}{}", id(), id());
-    let token_hash = hash(&raw_token);
-    let ts = now();
-    let expires_at = ts + app.session_ttl_sec;
-    app.db
-        .create_session(&token_hash, username, ts, expires_at)?;
+    let (jwt, expires_at) = app.issue_admin_jwt(username, &role, app.session_ttl_sec)?;
 
-    let cookie = build_session_cookie(&raw_token, app.session_ttl_sec, is_https_request(&headers));
+    let cookie = build_session_cookie(&jwt, app.session_ttl_sec, is_https_request(&headers));
     let mut resp = Json(json!({
         "username": username,
         "role": role,
+        "token": jwt,
+        "token_type": "Bearer",
         "expires_at": expires_at,
+        "expires_in": app.session_ttl_sec,
     }))
     .into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
-    tracing::info!(username = %username, "administrator logged in");
+    tracing::info!(username = %username, expires_in = app.session_ttl_sec, "administrator logged in");
     Ok(resp)
 }
 
 pub async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response, Error> {
-    if let Some(raw) = session_cookie(&headers) {
-        let _ = app.db.delete_session(&hash(&raw));
+    if let Some(raw) =
+        session_cookie(&headers).or_else(|| bearer_token(&headers).map(str::to_owned))
+        && let Some(claims) = verify_jwt_with_time(&raw, &app.jwt_secret, None)
+    {
+        let _ = app.db.delete_session(&hash(&claims.jti));
     }
     let cookie = build_session_cookie("", 0, is_https_request(&headers));
     let mut resp = Json(json!({"ok": true})).into_response();
@@ -952,4 +1122,34 @@ fn scopes_rate_dual_key_and_no_global_api_key() {
 
     assert!(ct_eq("secret-token", "secret-token"));
     assert!(!ct_eq("secret-token", "secret-token-2"));
+}
+
+#[test]
+fn jwt_sign_verify_expiry_and_tamper() {
+    let ts = 1_700_000_000;
+    let claims = JwtClaims {
+        iss: JWT_ISSUER.into(),
+        sub: "admin".into(),
+        role: "admin".into(),
+        jti: "jti-123".into(),
+        iat: ts,
+        exp: ts + DEFAULT_SESSION_TTL_SEC,
+    };
+    let secret = "super-secret-jwt-key";
+    let token = sign_jwt(&claims, secret).unwrap();
+    assert_eq!(token.split('.').count(), 3);
+
+    let decoded = verify_jwt(&token, secret, ts + 60).unwrap();
+    assert_eq!(decoded.sub, "admin");
+    assert_eq!(decoded.jti, "jti-123");
+    assert_eq!(decoded.exp - decoded.iat, 30 * 86_400);
+
+    // Wrong secret rejected
+    assert!(verify_jwt(&token, "wrong-secret", ts + 60).is_none());
+    // Expired token rejected
+    assert!(verify_jwt(&token, secret, ts + DEFAULT_SESSION_TTL_SEC).is_none());
+    // Tampered payload rejected
+    let mut parts: Vec<&str> = token.split('.').collect();
+    parts[1] = "e30";
+    assert!(verify_jwt(&parts.join("."), secret, ts + 60).is_none());
 }

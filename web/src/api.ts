@@ -723,9 +723,14 @@ export async function request<T>(
     } catch {
       error = text.slice(0, 240)
     }
+    const isLogin = path === '/api/v1/auth/login'
     throw new ApiError(
       response.status,
-      response.status === 401 ? '登录状态已失效，请重新登录' : error || response.statusText,
+      response.status === 401
+        ? isLogin
+          ? '账号或密码错误'
+          : '登录状态已失效，请重新登录'
+        : error || response.statusText,
       reqId,
     )
   }
@@ -737,7 +742,14 @@ export function getAuthMe(signal?: AbortSignal) {
 }
 
 export function loginAdmin(username: string, password: string) {
-  return request<AuthUser & { expires_at: number }>('/api/v1/auth/login', { username, password })
+  return request<
+    AuthUser & {
+      token: string
+      token_type: string
+      expires_at: number
+      expires_in: number
+    }
+  >('/api/v1/auth/login', { username, password })
 }
 
 export function logoutAdmin() {

@@ -705,6 +705,11 @@ select {
   transition: margin-left 200ms var(--ease);
 }
 
+.shell-main.shell-main-auth {
+  margin-left: 0;
+  padding-top: 0;
+}
+
 .kbd {
   display: inline-flex;
   align-items: center;
@@ -3511,7 +3516,7 @@ dialog.modal::backdrop {
 
 /* Auth Screen */
 .auth-screen {
-  min-height: calc(100dvh - var(--topbar));
+  min-height: 100dvh;
   display: grid;
   place-items: center;
   padding: 24px;
@@ -3539,6 +3544,51 @@ dialog.modal::backdrop {
   width: 52px;
   height: 52px;
   border-radius: 14px;
+}
+
+.password-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.password-field input {
+  width: 100%;
+  padding-right: 40px;
+}
+
+.password-field input::-ms-reveal,
+.password-field input::-ms-clear {
+  display: none;
+}
+
+.password-toggle {
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+
+.password-toggle:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: transparent;
+  color: var(--ink);
+}
+
+.password-toggle svg {
+  width: 16px;
+  height: 16px;
 }
 
 /* Mobile Backdrop */

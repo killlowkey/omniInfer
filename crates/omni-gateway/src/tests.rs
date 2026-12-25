@@ -11,12 +11,8 @@ fn new_app() -> App {
 }
 
 fn admin_cookie(app: &App) -> String {
-    let raw = format!("omnisess_test_{}", id());
-    let ts = now();
-    app.db
-        .create_session(&auth::hash(&raw), "admin", ts, ts + 3600)
-        .unwrap();
-    format!("{}={raw}", auth::SESSION_COOKIE_NAME)
+    let (token, _) = app.issue_admin_jwt("admin", "admin", 3600).unwrap();
+    format!("{}={token}", auth::SESSION_COOKIE_NAME)
 }
 
 fn test_app_key(app: &App, scopes: &[&str], tenant_id: Option<&str>) -> String {
@@ -2267,7 +2263,7 @@ async fn dual_track_auth_isolation_and_login_flow() {
     let base = serve(app.clone().router("web/dist")).await;
     let client = reqwest::Client::new();
 
-    // 1. Admin login issues HttpOnly session cookie
+    // 1. Admin login issues 30-day HS256 JWT in HttpOnly cookie and response body
     let login_resp = client
         .post(format!("{base}/api/v1/auth/login"))
         .json(&json!({"username": "admin", "password": "admin123"}))
@@ -2284,9 +2280,16 @@ async fn dual_track_auth_isolation_and_login_flow() {
         .to_owned();
     assert!(set_cookie.contains("omni_session="));
     assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains(&format!("Max-Age={}", auth::DEFAULT_SESSION_TTL_SEC)));
     let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+    let login_body: Value = login_resp.json().await.unwrap();
+    let jwt = login_body["token"].as_str().unwrap().to_owned();
+    assert_eq!(jwt.split('.').count(), 3);
+    assert_eq!(login_body["token_type"], "Bearer");
+    assert_eq!(login_body["expires_in"], auth::DEFAULT_SESSION_TTL_SEC);
+    assert_eq!(cookie_pair, format!("omni_session={jwt}"));
 
-    // 2. Session cookie works on /api/v1/auth/me and /api/v1/models
+    // 2. Session cookie and Bearer JWT both work on /api/v1/auth/me and /api/v1/jobs
     let me: Value = client
         .get(format!("{base}/api/v1/auth/me"))
         .header(header::COOKIE, &cookie_pair)
@@ -2298,7 +2301,27 @@ async fn dual_track_auth_isolation_and_login_flow() {
         .unwrap();
     assert_eq!(me["username"], "admin");
 
-    // 3. Session cookie MUST NOT work on /open/v1/* or /v1/* (no unified API key!)
+    let jobs_resp = client
+        .get(format!("{base}/api/v1/jobs"))
+        .header(header::COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jobs_resp.status(), StatusCode::OK);
+    assert!(jobs_resp.json::<Value>().await.unwrap().is_array());
+
+    let me_bearer: Value = client
+        .get(format!("{base}/api/v1/auth/me"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_bearer["username"], "admin");
+
+    // 3. Session cookie and admin JWT MUST NOT work on /open/v1/* or /v1/* (no unified API key!)
     let open_with_cookie = client
         .get(format!("{base}/v1/models"))
         .header(header::COOKIE, &cookie_pair)
@@ -2306,6 +2329,13 @@ async fn dual_track_auth_isolation_and_login_flow() {
         .await
         .unwrap();
     assert_eq!(open_with_cookie.status(), StatusCode::UNAUTHORIZED);
+    let open_with_jwt = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_with_jwt.status(), StatusCode::UNAUTHORIZED);
 
     // 4. Admin password MUST NOT work as Bearer token on /v1/models or /api/v1/models
     let global_attempt = client
