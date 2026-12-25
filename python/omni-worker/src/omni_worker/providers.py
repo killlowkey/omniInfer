@@ -191,7 +191,46 @@ class LlmProviderAdapter(ABC):
         raise NotImplementedError("provider has no embeddings API")
 
 
+def _extract_reasoning_text(obj: Any) -> str:
+    for field in ("reasoning_content", "reasoning"):
+        val = getattr(obj, field, None)
+        if isinstance(val, str) and val:
+            return val
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict):
+        for field in ("reasoning_content", "reasoning"):
+            val = extra.get(field)
+            if isinstance(val, str) and val:
+                return val
+    return ""
+
+
+def _extract_message_text(msg: Any) -> str:
+    content = getattr(msg, "content", None)
+    if isinstance(content, str) and content.strip():
+        return content
+    reasoning = _extract_reasoning_text(msg)
+    if reasoning:
+        return reasoning
+    return content if isinstance(content, str) else ""
+
+
 class OpenAIAdapter(LlmProviderAdapter):
+    def options(self, c: Chat) -> dict[str, Any]:
+        opts = super().options(c)
+        if c.response_format is not None:
+            opts["response_format"] = c.response_format
+        reasoning_effort = c.reasoning_effort
+        if (
+            reasoning_effort is None
+            and self.spec.engine == "ollama"
+            and c.response_format is not None
+        ):
+            reasoning_effort = "none"
+        if reasoning_effort is not None:
+            opts["reasoning_effort"] = reasoning_effort
+        return opts
+
     def client(self) -> openai.AsyncOpenAI:
         import openai
 
@@ -211,26 +250,63 @@ class OpenAIAdapter(LlmProviderAdapter):
             )
         return openai.AsyncOpenAI(api_key=key, base_url=url)
 
+    async def _create_completion(
+        self, client: openai.AsyncOpenAI, opts: dict[str, Any], *, stream: bool
+    ) -> Any:
+        import openai
+
+        candidates: list[dict[str, Any]] = [opts]
+        if "reasoning_effort" in opts:
+            no_effort = {k: v for k, v in opts.items() if k != "reasoning_effort"}
+            candidates.append(no_effort)
+        rf = opts.get("response_format")
+        if isinstance(rf, dict) and rf.get("type") == "json_schema":
+            downgraded = {**candidates[-1], "response_format": {"type": "json_object"}}
+            candidates.append(downgraded)
+        if "response_format" in opts:
+            plain = {
+                k: v
+                for k, v in opts.items()
+                if k not in ("reasoning_effort", "response_format")
+            }
+            if plain not in candidates:
+                candidates.append(plain)
+
+        last_err: Exception | None = None
+        for idx, candidate in enumerate(candidates):
+            try:
+                return await client.chat.completions.create(**candidate, stream=stream)
+            except openai.BadRequestError as exc:
+                last_err = exc
+                if idx + 1 >= len(candidates):
+                    raise
+        assert last_err is not None
+        raise last_err
+
     async def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]:
+        opts = self.options(c)
         async with self.client() as client:
             if c.stream:
-                chunks = await client.chat.completions.create(
-                    **self.options(c), stream=True
-                )
+                chunks = await self._create_completion(client, opts, stream=True)
+                saw_content = False
+                reasoning_fallback: list[str] = []
                 async for chunk in chunks:
                     if not chunk.choices:
                         continue
                     delta = chunk.choices[0].delta
-                    text = delta.content or getattr(delta, "reasoning_content", None)
-                    if text:
-                        yield {"text": text}
+                    if delta.content:
+                        saw_content = True
+                        yield {"text": delta.content}
+                    elif not saw_content:
+                        rc = _extract_reasoning_text(delta)
+                        if rc:
+                            reasoning_fallback.append(rc)
+                if not saw_content and reasoning_fallback:
+                    yield {"text": "".join(reasoning_fallback)}
             else:
-                res = await client.chat.completions.create(
-                    **self.options(c), stream=False
-                )
+                res = await self._create_completion(client, opts, stream=False)
                 if res.choices:
-                    msg = res.choices[0].message
-                    text = msg.content or getattr(msg, "reasoning_content", None) or ""
+                    text = _extract_message_text(res.choices[0].message)
                 else:
                     text = ""
                 yield {

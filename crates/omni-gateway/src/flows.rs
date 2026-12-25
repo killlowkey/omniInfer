@@ -22,12 +22,78 @@ fn strip_heavy_images(v: &Value) -> Value {
     out
 }
 
-pub(crate) fn parse_vlm_json(text: &str) -> anyhow::Result<Value> {
-    let trimmed = text.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+fn repair_json_candidate(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+                if ch == '\'' {
+                    out.push('\'');
+                } else {
+                    out.push('\\');
+                    out.push(ch);
+                }
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                if ch == '"' {
+                    in_string = false;
+                }
+                out.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+                out.push(ch);
+            } else if ch == ',' {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && matches!(chars[j], '}' | ']') {
+                    i += 1;
+                    continue;
+                }
+                out.push(ch);
+            } else {
+                out.push(ch);
+            }
+        }
+        i += 1;
+    }
+    if escaped {
+        out.push('\\');
+    }
+    out
+}
+
+fn try_parse_json_object(s: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(s)
         && v.is_object()
     {
-        return Ok(v);
+        return Some(v);
+    }
+    let repaired = repair_json_candidate(s);
+    if repaired != s
+        && let Ok(v) = serde_json::from_str::<Value>(&repaired)
+        && v.is_object()
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn collect_json_objects(trimmed: &str) -> Vec<Value> {
+    let mut found = Vec::new();
+    if let Some(v) = try_parse_json_object(trimmed) {
+        found.push(v);
+        return found;
     }
     // Extract fenced markdown code blocks cleanly without clobbering prose
     let mut rest = trimmed;
@@ -41,10 +107,8 @@ pub(crate) fn parse_vlm_json(text: &str) -> anyhow::Result<Value> {
             Some(close) => body[..close].trim(),
             None => body.trim(),
         };
-        if let Ok(v) = serde_json::from_str::<Value>(candidate)
-            && v.is_object()
-        {
-            return Ok(v);
+        if let Some(v) = try_parse_json_object(candidate) {
+            found.push(v);
         }
         match body.find("```") {
             Some(close) => rest = &body[close + 3..],
@@ -79,14 +143,40 @@ pub(crate) fn parse_vlm_json(text: &str) -> anyhow::Result<Value> {
                 depth -= 1;
                 if depth == 0
                     && let Some(s) = start.take()
-                    && let Ok(v) = serde_json::from_str::<Value>(&trimmed[s..=idx])
-                    && v.is_object()
+                    && let Some(v) = try_parse_json_object(&trimmed[s..=idx])
                 {
-                    return Ok(v);
+                    found.push(v);
                 }
             }
             _ => {}
         }
+    }
+    found
+}
+
+fn pick_best_vlm_object(candidates: Vec<Value>) -> Option<Value> {
+    if let Some(v) = candidates
+        .iter()
+        .find(|v| v.get("confirmed").is_some())
+        .cloned()
+    {
+        return Some(v);
+    }
+    candidates.into_iter().next()
+}
+
+pub(crate) fn parse_vlm_json(text: &str) -> anyhow::Result<Value> {
+    let trimmed = text.trim();
+    if let Some(end_think) = trimmed.rfind("</think>") {
+        let after = trimmed[end_think + "</think>".len()..].trim();
+        if !after.is_empty()
+            && let Some(v) = pick_best_vlm_object(collect_json_objects(after))
+        {
+            return Ok(v);
+        }
+    }
+    if let Some(v) = pick_best_vlm_object(collect_json_objects(trimmed)) {
+        return Ok(v);
     }
     anyhow::bail!("VLM response did not contain valid JSON object")
 }
@@ -129,10 +219,33 @@ impl App {
         state: &Value,
         vision: bool,
     ) -> anyhow::Result<String> {
-        let text = format!(
-            "{prompt}\n输入：{}\n检测：{}\n复核：{}\n参考资料：{}",
-            state["query"], state["detections"], state["description"], state["citations"]
-        );
+        self.answer_with_options(model, prompt, state, vision, Value::Null)
+            .await
+    }
+    pub async fn answer_with_options(
+        &self,
+        model: &str,
+        prompt: &str,
+        state: &Value,
+        vision: bool,
+        extra: Value,
+    ) -> anyhow::Result<String> {
+        let mut sections = vec![prompt.to_owned()];
+        for (label, key) in [
+            ("输入", "query"),
+            ("检测", "detections"),
+            ("复核", "description"),
+            ("参考资料", "citations"),
+        ] {
+            let val = &state[key];
+            let empty = val.is_null()
+                || val.as_str().is_some_and(|s| s.trim().is_empty())
+                || val.as_array().is_some_and(Vec::is_empty);
+            if !empty {
+                sections.push(format!("{label}：{val}"));
+            }
+        }
+        let text = sections.join("\n");
         let mut content = vec![json!({"type":"text","text":text})];
         if vision {
             if let Some(img) = state["image"].as_str() {
@@ -144,7 +257,18 @@ impl App {
                 content.push(json!({"type":"image_url","image_url":{"url":url}}))
             }
         }
-        let response=self.chat(json!({"model":model,"messages":[{"role":"user","content":content}],"max_tokens":1024,"stream":false})).await?;
+        let mut payload = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": 1024,
+            "stream": false
+        });
+        if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let response = self.chat(payload).await?;
         let output: omni_core::UnifiedChatResponse = response.json().await?;
         Ok(output.text)
     }
@@ -272,23 +396,67 @@ impl NodeExecutor for Executor<'_> {
                 state["citations"] = json!(hits);
             }
             "vlm_analyze" => {
+                let model = field(node, "model")?;
+                let opts = json!({
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "vlm_review",
+                            "strict": true,
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "confirmed": { "type": "boolean" },
+                                    "description": { "type": "string" }
+                                },
+                                "required": ["confirmed", "description"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "reasoning_effort": "none",
+                    "temperature": 0.1
+                });
                 let text = app
-                    .answer(
-                        field(node, "model")?,
+                    .answer_with_options(
+                        model,
                         node["prompt"]
                             .as_str()
                             .unwrap_or("返回 JSON {confirmed:bool,description:string}"),
                         state,
                         true,
+                        opts,
                     )
                     .await?;
-                let result = parse_vlm_json(&text)?;
+                let result = match parse_vlm_json(&text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let preview: String = text.trim().chars().take(240).collect();
+                        tracing::warn!(
+                            model = %model,
+                            raw_preview = %preview,
+                            "vlm_analyze response did not contain valid JSON object"
+                        );
+                        return Err(e);
+                    }
+                };
                 let confirmed = result["confirmed"]
                     .as_bool()
-                    .or_else(|| match result["confirmed"].as_str() {
-                        Some("true") | Some("True") => Some(true),
-                        Some("false") | Some("False") => Some(false),
-                        _ => None,
+                    .or_else(|| {
+                        result["confirmed"].as_str().and_then(|s| {
+                            match s.trim().to_ascii_lowercase().as_str() {
+                                "true" | "1" | "yes" => Some(true),
+                                "false" | "0" | "no" => Some(false),
+                                _ => None,
+                            }
+                        })
+                    })
+                    .or_else(|| {
+                        result["confirmed"].as_i64().and_then(|n| match n {
+                            1 => Some(true),
+                            0 => Some(false),
+                            _ => None,
+                        })
                     })
                     .context("expected boolean confirmed")?;
                 state["confirmed"] = json!(confirmed);

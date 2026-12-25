@@ -174,3 +174,179 @@ def test_disabled_model_rejected():
     )
     with pytest.raises(ValueError, match="disabled"):
         adapter(spec)
+
+
+async def test_ollama_reasoning_extraction_and_structured_options(monkeypatch):
+    spec = ModelSpec(
+        id="ollama-qwen3-vl",
+        name="Qwen3-VL",
+        engine="ollama",
+        model="qwen3-vl:2b",
+    )
+    schema = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "vlm_review",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "confirmed": {"type": "boolean"},
+                    "description": {"type": "string"},
+                },
+                "required": ["confirmed", "description"],
+            },
+        },
+    }
+    seen_bodies: list[dict] = []
+
+    def mock(request):
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if body.get("stream"):
+            return sse(
+                [
+                    {
+                        "id": "c1",
+                        "object": "chat.completion.chunk",
+                        "created": 10,
+                        "model": "qwen3-vl:2b",
+                        "choices": [
+                            {"index": 0, "delta": {"content": "", "reasoning": "think "}}
+                        ],
+                    },
+                    {
+                        "id": "c1",
+                        "object": "chat.completion.chunk",
+                        "created": 10,
+                        "model": "qwen3-vl:2b",
+                        "choices": [
+                            {"index": 0, "delta": {"content": "最终答复"}}
+                        ],
+                    },
+                ]
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 10,
+                "model": "qwen3-vl:2b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning": '{"confirmed": true, "description": "检测到人员"}',
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 15,
+                    "total_tokens": 25,
+                },
+            },
+        )
+
+    monkeypatch.setattr(
+        OpenAIAdapter,
+        "client",
+        lambda self: openai.AsyncOpenAI(
+            api_key="local",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(mock)),
+        ),
+    )
+
+    provider = adapter(spec)
+    c = Chat(
+        model=spec,
+        max_tokens=256,
+        messages=[{"role": "user", "content": "复核异常"}],
+        response_format=schema,
+    )
+    out = [obj async for obj in provider.generate(c)]
+    assert out == [
+        {
+            "text": '{"confirmed": true, "description": "检测到人员"}',
+            "input_tokens": 10,
+            "output_tokens": 15,
+        }
+    ]
+    assert seen_bodies[0]["reasoning_effort"] == "none"
+    assert seen_bodies[0]["response_format"] == schema
+
+    # Streaming ignores reasoning chunks when real content arrives
+    c_stream = Chat(
+        model=spec,
+        max_tokens=128,
+        stream=True,
+        messages=[{"role": "user", "content": "你好"}],
+    )
+    assert [obj["text"] async for obj in provider.generate(c_stream)] == ["最终答复"]
+
+
+async def test_openai_compat_downgrades_unsupported_structured_params(monkeypatch):
+    spec = ModelSpec(id="vllm-1", name="vllm", engine="vllm", model="qwen")
+    attempts: list[dict] = []
+
+    def mock(request):
+        body = json.loads(request.content)
+        attempts.append(body)
+        if "reasoning_effort" in body or (
+            isinstance(body.get("response_format"), dict)
+            and body["response_format"].get("type") == "json_schema"
+        ):
+            return httpx.Response(
+                400,
+                json={"error": {"message": "unsupported parameter"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-2",
+                "object": "chat.completion",
+                "created": 10,
+                "model": "qwen",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"confirmed": false, "description": "ok"}',
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        OpenAIAdapter,
+        "client",
+        lambda self: openai.AsyncOpenAI(
+            api_key="local",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(mock)),
+        ),
+    )
+
+    provider = adapter(spec)
+    c = Chat(
+        model=spec,
+        max_tokens=128,
+        messages=[{"role": "user", "content": "check"}],
+        reasoning_effort="none",
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "s", "schema": {"type": "object"}},
+        },
+    )
+    out = [obj async for obj in provider.generate(c)]
+    assert out[0]["text"] == '{"confirmed": false, "description": "ok"}'
+    assert len(attempts) == 3
+    assert "reasoning_effort" in attempts[0]
+    assert "reasoning_effort" not in attempts[1]
+    assert attempts[2]["response_format"] == {"type": "json_object"}

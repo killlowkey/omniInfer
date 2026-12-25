@@ -40,6 +40,10 @@ pub struct UnifiedChatRequest {
     pub stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -108,6 +112,15 @@ impl UnifiedChatRequest {
             max_tokens,
             stream: v["stream"].as_bool().unwrap_or(false),
             temperature: v["temperature"].as_f64(),
+            response_format: v
+                .get("response_format")
+                .filter(|val| val.is_object())
+                .cloned(),
+            reasoning_effort: v["reasoning_effort"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         })
     }
 }

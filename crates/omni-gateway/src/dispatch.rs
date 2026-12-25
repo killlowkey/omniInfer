@@ -287,8 +287,8 @@ impl App {
             .await;
         if let Err(ref primary_err) = result
             && let Some(id) = model["fallback_id"].as_str().filter(|s| !s.is_empty())
+            && let Ok(fallback) = self.db.get("models", id)
         {
-            let fallback = self.db.get("models", id)?;
             if self.ensure_model_enabled(&fallback).is_ok() {
                 tracing::warn!(
                     primary_model = %model_id,

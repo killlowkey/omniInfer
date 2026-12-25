@@ -81,6 +81,8 @@ class Chat(BaseModel):
     max_tokens: int = Field(gt=0)
     temperature: float | None = None
     stream: bool = False
+    response_format: dict[str, Any] | None = None
+    reasoning_effort: str | None = None
 
 
 class Embed(BaseModel):

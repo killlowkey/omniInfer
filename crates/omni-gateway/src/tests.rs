@@ -1754,3 +1754,80 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
             .is_success()
     );
 }
+
+#[tokio::test]
+async fn vlm_analyze_sends_structured_json_and_handles_thinking_output() {
+    // 1. parse_vlm_json skips <think> echoed JSON and repairs minor LLM escapes/commas
+    let raw = "<think>检测到 {\"label\":\"person\",\"score\":0.85}，需要复核</think>\n{\"confirmed\": true, \"description\": \"发现\\'person\\'入侵\",}";
+    let parsed = flows::parse_vlm_json(raw).unwrap();
+    assert_eq!(parsed["confirmed"], true);
+    assert_eq!(parsed["description"], "发现'person'入侵");
+
+    // Even without </think>, prefers object with `confirmed` over echoed detection JSON
+    let raw2 = "输入检测为 {\"label\":\"person\",\"score\":0.91}，最终结论：{\"confirmed\": false, \"description\": \"误报\"}";
+    let parsed2 = flows::parse_vlm_json(raw2).unwrap();
+    assert_eq!(parsed2["confirmed"], false);
+    assert_eq!(parsed2["description"], "误报");
+
+    // 2. vlm_analyze passes response_format json_schema + reasoning_effort=none and omits null fields
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_clone = seen.clone();
+    let worker = serve(Router::new().route(
+        "/chat",
+        post(move |Json(body): Json<Value>| {
+            let seen_clone = seen_clone.clone();
+            async move {
+                seen_clone.lock().unwrap().push(body);
+                Json(json!({
+                    "text": "{\"confirmed\": true, \"description\": \"园区通道发现行人\"}",
+                    "input_tokens": 12,
+                    "output_tokens": 18
+                }))
+            }
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_vlm", "url": worker, "seen": now(), "capabilities": ["ollama", "mock"]}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "pipelines",
+            &json!({
+                "id": "vlm_structured",
+                "nodes": [
+                    {"id": "0", "type": "input"},
+                    {"id": "1", "type": "vlm_analyze", "model": "ollama-qwen3-vl", "prompt": "复核异常"}
+                ],
+                "edges": [{"source": "0", "target": "1"}]
+            }),
+        )
+        .unwrap();
+
+    let out = app
+        .run(
+            "vlm_structured",
+            json!({"detections": [{"label": "person", "score": 0.88}]}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["confirmed"], true);
+    assert_eq!(out["description"], "园区通道发现行人");
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["reasoning_effort"], "none");
+    assert_eq!(reqs[0]["response_format"]["type"], "json_schema");
+    let prompt_text = reqs[0]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(prompt_text.contains("检测："));
+    assert!(!prompt_text.contains("输入：null"));
+    assert!(!prompt_text.contains("复核：null"));
+}
