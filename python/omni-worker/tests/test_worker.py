@@ -691,3 +691,64 @@ def test_zero_copy_frame_inference_and_artifact_sync(tmp_path, monkeypatch):
     assert r2["synced"] is False
     assert downloads == 1
     assert (tmp_path / "weights" / "synced.onnx").read_bytes() == payload
+
+
+def test_decoupled_stream_mjpeg_and_sse(client, monkeypatch):
+    import threading
+    import time
+
+    real_infer = worker.app.state.registry.infer
+
+    def slow_infer(spec, data):
+        time.sleep(0.25)
+        return real_infer(spec, data)
+
+    monkeypatch.setattr(worker.app.state.registry, "infer", slow_infer)
+    stream_cfg = {**STREAM, "id": "cam_smooth", "fps": 2.0}
+    assert client.post("/streams/start", json=stream_cfg).is_success
+    try:
+        # Capture loop must run well ahead of slow AI inference
+        time.sleep(0.35)
+        meta = client.get("/streams/cam_smooth/snapshot?meta_only=true").json()
+        assert meta["image"] is None
+        assert meta["frames_captured"] >= 4
+        assert meta["frames_captured"] > meta["frames_sampled"]
+
+        # Verify MJPEG endpoint yields multiple multipart JPEG frames and closes cleanly on stop
+        stopper = threading.Timer(
+            0.25, lambda: client.post("/streams/stop", json={"id": "cam_smooth"})
+        )
+        stopper.start()
+        mjpeg_resp = client.get("/streams/cam_smooth/mjpeg?quality=75")
+        stopper.join()
+        assert mjpeg_resp.status_code == 200
+        assert "multipart/x-mixed-replace" in mjpeg_resp.headers["content-type"]
+        raw = mjpeg_resp.content
+        assert b"Content-Type: image/jpeg" in raw
+        assert b"Content-Length:" in raw
+        assert raw.count(b"\xff\xd8") >= 2 and raw.count(b"\xff\xd9") >= 2
+
+        # Restart and verify SSE detection metadata endpoint streams JSON without image bytes
+        assert client.post("/streams/start", json=stream_cfg).is_success
+        time.sleep(0.1)
+        stopper2 = threading.Timer(
+            0.25, lambda: client.post("/streams/stop", json={"id": "cam_smooth"})
+        )
+        stopper2.start()
+        sse_resp = client.get("/streams/cam_smooth/events")
+        stopper2.join()
+        assert sse_resp.status_code == 200
+        assert "text/event-stream" in sse_resp.headers["content-type"]
+        payloads = [
+            json.loads(line[5:])
+            for line in sse_resp.text.splitlines()
+            if line.startswith("data:")
+        ]
+        assert payloads
+        assert payloads[0]["id"] == "cam_smooth"
+        assert "image" not in payloads[0]
+        assert payloads[0]["frames_captured"] >= 1
+    finally:
+        client.post("/streams/stop", json={"id": "cam_smooth"})
+        assert client.get("/streams/cam_smooth/mjpeg").status_code == 404
+        assert client.get("/streams/cam_smooth/events").status_code == 404

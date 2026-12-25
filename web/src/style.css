@@ -1655,7 +1655,8 @@ dialog.modal::backdrop {
   justify-content: center;
 }
 
-.stream-stage img {
+.stream-stage img,
+.stream-stage canvas.stream-video-canvas {
   width: 100%;
   height: 100%;
   object-fit: contain;

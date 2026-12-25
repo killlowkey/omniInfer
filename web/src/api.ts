@@ -221,6 +221,9 @@ export type StreamSnapshot = {
   latency_ms?: number
   engine?: string
   frames_sampled?: number
+  frames_captured?: number
+  video_fps?: number
+  infer_fps?: number
   triggers?: number
   updated_at?: number
   error?: string | null
@@ -1103,5 +1106,145 @@ export async function eventStream(
         }
       }
     }
+  }
+}
+
+export async function streamEvents(
+  id: string,
+  signal: AbortSignal,
+  receive: (snap: StreamSnapshot) => void,
+) {
+  const res = await fetch(`/api/v1/streams/${encodeURIComponent(id)}/events`, {
+    headers: { Authorization: 'Bearer ' + token },
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    throw new ApiError(res.status, res.statusText || 'Stream SSE connection failed')
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buf = ''
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) return
+    const lines = (buf + value).split('\n')
+    buf = lines.pop()!
+    for (const line of lines) {
+      if (line.startsWith('data:')) {
+        try {
+          receive(JSON.parse(line.slice(5)) as StreamSnapshot)
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      }
+    }
+  }
+}
+
+function findSequence(buf: Uint8Array, len: number, needle: number[], from = 0): number {
+  const end = len - needle.length
+  outer: for (let i = from; i <= end; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (buf[i + j] !== needle[j]) continue outer
+    }
+    return i
+  }
+  return -1
+}
+
+const CRLF_CRLF = [13, 10, 13, 10]
+const JPEG_SOI = [0xff, 0xd8]
+const JPEG_EOI = [0xff, 0xd9]
+const HEADER_DECODER = new TextDecoder('ascii')
+
+export async function streamMjpeg(
+  id: string,
+  signal: AbortSignal,
+  onFrame: (jpeg: Blob) => void,
+  options?: { annotated?: boolean; quality?: number },
+) {
+  const sp = new URLSearchParams()
+  if (options?.annotated) sp.set('annotated', '1')
+  if (options?.quality !== undefined) sp.set('quality', String(options.quality))
+  const qs = sp.toString()
+  const url = `/api/v1/streams/${encodeURIComponent(id)}/mjpeg${qs ? `?${qs}` : ''}`
+  const res = await fetch(url, {
+    headers: { Authorization: 'Bearer ' + token },
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    throw new ApiError(res.status, res.statusText || 'MJPEG stream connection failed')
+  }
+  const reader = res.body.getReader()
+  let buf = new Uint8Array(65536)
+  let len = 0
+  const maxBuf = 8 * 1024 * 1024
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) return
+      if (!value || value.length === 0) continue
+
+      if (len + value.length > maxBuf) {
+        // Guard against malformed streams without valid boundaries
+        len = 0
+      }
+      if (len + value.length > buf.length) {
+        let nextCap = buf.length
+        while (nextCap < len + value.length) nextCap *= 2
+        const next = new Uint8Array(Math.min(nextCap, maxBuf))
+        next.set(buf.subarray(0, len))
+        buf = next
+      }
+      buf.set(value, len)
+      len += value.length
+
+      // Drain all complete multipart JPEG frames currently in buffer
+      while (len > 4) {
+        const headerEnd = findSequence(buf, len, CRLF_CRLF, 0)
+        if (headerEnd >= 0 && headerEnd < 1024) {
+          const headerText = HEADER_DECODER.decode(buf.subarray(0, headerEnd))
+          const match = /content-length:\s*(\d+)/i.exec(headerText)
+          if (match) {
+            const frameLen = Number(match[1])
+            const bodyStart = headerEnd + 4
+            const bodyEnd = bodyStart + frameLen
+            if (frameLen > 0 && frameLen <= maxBuf) {
+              if (len < bodyEnd) break
+              const copy = buf.slice(bodyStart, bodyEnd)
+              onFrame(new Blob([copy], { type: 'image/jpeg' }))
+              let consume = bodyEnd
+              if (consume + 2 <= len && buf[consume] === 13 && buf[consume + 1] === 10) {
+                consume += 2
+              }
+              buf.copyWithin(0, consume, len)
+              len -= consume
+              continue
+            }
+          }
+        }
+        // Fallback: scan raw JPEG SOI..EOI markers when Content-Length is absent
+        const soi = findSequence(buf, len, JPEG_SOI, 0)
+        if (soi < 0) {
+          len = 0
+          break
+        }
+        const eoi = findSequence(buf, len, JPEG_EOI, soi + 2)
+        if (eoi < 0) {
+          if (soi > 0) {
+            buf.copyWithin(0, soi, len)
+            len -= soi
+          }
+          break
+        }
+        const copy = buf.slice(soi, eoi + 2)
+        onFrame(new Blob([copy], { type: 'image/jpeg' }))
+        const consume = eoi + 2
+        buf.copyWithin(0, consume, len)
+        len -= consume
+      }
+    }
+  } finally {
+    reader.releaseLock()
   }
 }

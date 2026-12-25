@@ -1,9 +1,11 @@
 import asyncio
 import heapq
+import json
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -17,6 +19,7 @@ from .engines import (
     Registry,
     annotate_frame,
     encode,
+    encode_jpeg_bytes,
     filter_detections,
     validate_external_url,
 )
@@ -123,6 +126,7 @@ class Sampler:
         self.cap: cv2.VideoCapture | None = None
         self.prev: np.ndarray | None = None
         self._static_frame: np.ndarray | None = None
+        self.source_fps: float = 0.0
         self.lock = Lock()
         self.closed = False
         self.gb_session = gb_session
@@ -210,7 +214,23 @@ class Sampler:
             raise OSError("failed to decode ONVIF snapshot JPEG")
         return self._resize_if_needed(frame)
 
-    def read_frame(self) -> np.ndarray | None:
+    def playback_fps(self) -> float:
+        """Target smooth video playback rate decoupled from AI inference cadence."""
+        if self._is_static_image:
+            return 2.0
+        if self._use_snapshot:
+            return min(10.0, max(2.0, float(self.stream.fps or 5.0)))
+        if self.resolved_url == "synthetic":
+            return min(30.0, max(20.0, float(self.stream.fps or 25.0)))
+        if self._is_live:
+            if 1.0 <= self.source_fps <= 30.0:
+                return self.source_fps
+            return 30.0
+        if 1.0 <= self.source_fps <= 60.0:
+            return min(30.0, self.source_fps)
+        return 25.0
+
+    def read_frame(self, *, apply_diff: bool = True) -> np.ndarray | None:
         with self.lock:
             if self.closed:
                 return None
@@ -226,21 +246,21 @@ class Sampler:
                     if direct is not None:
                         frame = self._resize_if_needed(direct)
                         self.count += 1
-                        return self._finalize_frame(frame)
+                        return self._finalize_frame(frame) if apply_diff else frame
                     return None
                 if rec.packets == 0:
                     return None
             if self._use_snapshot and self._snapshot_url:
                 frame = self._read_onvif_snapshot()
                 self.count += 1
-                return self._finalize_frame(frame)
+                return self._finalize_frame(frame) if apply_diff else frame
             if url == "synthetic":
                 frame = np.full((240, 320, 3), (24, 24, 28), np.uint8)
                 for gx in range(0, 320, 40):
                     cv2.line(frame, (gx, 0), (gx, 240), (36, 36, 42), 1)
                 for gy in range(0, 240, 40):
                     cv2.line(frame, (0, gy), (320, gy), (36, 36, 42), 1)
-                x = 24 + (self.count * 27 % 190)
+                x = 24 + (self.count * 6 % 190)
                 cv2.rectangle(frame, (x, 54), (x + 88, 198), (225, 232, 240), -1)
                 cv2.circle(frame, (x + 44, 78), 16, (58, 130, 246), -1)
                 cv2.putText(
@@ -276,20 +296,14 @@ class Sampler:
                         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                     else:
                         self.cap = cv2.VideoCapture(self._open_url)
-                if not self._is_live:
-                    total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                    fps_src = float(self.cap.get(cv2.CAP_PROP_FPS) or 15.0)
-                    if total_frames > 1:
-                        target_idx = int(
-                            (self.count * fps_src / max(0.1, self.stream.fps))
-                            % total_frames
-                        )
-                        self.cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
-                    else:
-                        self.cap.set(
-                            cv2.CAP_PROP_POS_MSEC, self.count * 1000 / self.stream.fps
-                        )
+                    fps_src = float(self.cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                    if 1.0 <= fps_src <= 120.0:
+                        self.source_fps = fps_src
                 ok, frame = self.cap.read()
+                if not ok and not self._is_live:
+                    # Seamless loop back to frame 0 for local video files without releasing capture
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ok, frame = self.cap.read()
                 if not ok:
                     self.cap.release()
                     self.cap = None
@@ -302,7 +316,7 @@ class Sampler:
                 else:
                     frame = self._resize_if_needed(frame)
             self.count += 1
-            return self._finalize_frame(frame)
+            return self._finalize_frame(frame) if apply_diff else frame
 
     def _finalize_frame(self, frame: np.ndarray) -> np.ndarray | None:
         if self.stream.diff:
@@ -343,9 +357,99 @@ def _is_realtime_gb28181(s: Stream) -> bool:
     )
 
 
+def _stream_protocol(s: Stream) -> str:
+    return (
+        s.protocol
+        or (
+            "onvif"
+            if s.url.lower().startswith("onvif://")
+            else "gb28181"
+            if s.url.lower().startswith("gb28181://")
+            else "rtsp"
+            if s.url.lower().startswith(("rtsp://", "rtsps://"))
+            else "media"
+        )
+    )
+
+
+@dataclass
+class RealtimeStreamState:
+    stream: Stream
+    stopped: bool = False
+    # Decoupled video capture state
+    frame_seq: int = 0
+    latest_frame: np.ndarray | None = None
+    frame_width: int = 0
+    frame_height: int = 0
+    video_fps: float = 0.0
+    frames_captured: int = 0
+    capture_error: str | None = None
+    # Decoupled AI inference state
+    meta_seq: int = 0
+    detections: list[Data] = field(default_factory=list)
+    score: float = 0.0
+    latency_ms: float = 0.0
+    infer_fps: float = 0.0
+    engine: str = ""
+    frames_sampled: int = 0
+    triggers: int = 0
+    infer_error: str | None = None
+    updated_at: float = field(default_factory=time.time)
+    # Waiter sets for zero-latency MJPEG + SSE fan-out
+    frame_waiters: set[asyncio.Event] = field(default_factory=set)
+    meta_waiters: set[asyncio.Event] = field(default_factory=set)
+    # Per-stream lazy JPEG byte cache keyed by (annotated, quality) -> (cache_key, jpg_bytes)
+    jpeg_cache: dict[tuple[bool, int], tuple[tuple[int, int], bytes]] = field(
+        default_factory=dict
+    )
+
+    def notify_frame(self) -> None:
+        for ev in list(self.frame_waiters):
+            ev.set()
+
+    def notify_meta(self) -> None:
+        for ev in list(self.meta_waiters):
+            ev.set()
+
+    def mark_stopped(self) -> None:
+        self.stopped = True
+        self.notify_frame()
+        self.notify_meta()
+
+    def hud_text(self) -> str:
+        eng = (self.engine or self.stream.algorithm.engine).upper()
+        return (
+            f"{self.stream.id.upper()[:20]} | {eng} "
+            f"| {len(self.detections)} objs | {self.latency_ms}ms"
+        )
+
+    def meta_payload(self) -> Data:
+        return {
+            "id": self.stream.id,
+            "running": not self.stopped,
+            "mode": "realtime",
+            "protocol": _stream_protocol(self.stream),
+            "annotated": bool(self.stream.annotate),
+            "frame_width": self.frame_width,
+            "frame_height": self.frame_height,
+            "detections": self.detections,
+            "score": self.score,
+            "latency_ms": self.latency_ms,
+            "engine": self.engine or self.stream.algorithm.engine,
+            "frames_sampled": self.frames_sampled,
+            "frames_captured": self.frames_captured,
+            "video_fps": round(self.video_fps, 1),
+            "infer_fps": round(self.infer_fps, 1),
+            "triggers": self.triggers,
+            "updated_at": self.updated_at,
+            "error": self.capture_error or self.infer_error,
+        }
+
+
 class Streams:
     """Hybrid two-tier stream runtime:
-    1. Realtime Media Tier: dedicated OpenCV/FFmpeg/ONVIF/GB28181 sampling + IoU tracker + annotated HUD.
+    1. Realtime Media Tier: decoupled high-FPS video capture + async latest-frame AI inference
+       + MJPEG live stream + SSE detection metadata stream.
     2. High-Density Timing-Wheel Tier: single O(log N) min-heap event loop multiplexing 10,000+ streams
        per worker (100,000+ across cluster) with minimal memory overhead.
     """
@@ -360,6 +464,8 @@ class Streams:
         self.send = send
         self.gb28181 = gb28181
         self.tasks: dict[str, asyncio.Task[None]] = {}
+        self.infer_tasks: dict[str, asyncio.Task[None]] = {}
+        self.states: dict[str, RealtimeStreamState] = {}
         self.snapshots: dict[str, Data] = {}
         self.raw_frames: dict[
             str, tuple[int, np.ndarray, list[Data], list[Any] | None, str, bool]
@@ -376,9 +482,169 @@ class Streams:
     def active_realtime_ids(self) -> list[str]:
         return sorted(self.tasks.keys())
 
-    def snapshot(self, key: str, *, raw: bool = False) -> Data | None:
+    def has_realtime(self, key: str) -> bool:
+        state = self.states.get(key)
+        return state is not None and not state.stopped
+
+    def encode_mjpeg_frame(
+        self, key: str, *, annotated: bool = False, quality: int = 78
+    ) -> tuple[tuple[int, int], bytes] | None:
+        state = self.states.get(key)
+        if state is None or state.latest_frame is None:
+            return None
+        frame = state.latest_frame
+        fseq = state.frame_seq
+        mseq = state.meta_seq if annotated else 0
+        cache_ver = (fseq, mseq)
+        ckey = (annotated, quality)
+        cached = state.jpeg_cache.get(ckey)
+        if cached is not None and cached[0] == cache_ver:
+            return cached
+        if annotated:
+            roi_eff = state.stream.roi or state.stream.algorithm.roi
+            rendered = annotate_frame(
+                frame, list(state.detections), roi_eff, state.hud_text()
+            )
+            jpg = encode_jpeg_bytes(rendered, quality)
+        else:
+            jpg = encode_jpeg_bytes(frame, quality)
+        state.jpeg_cache[ckey] = (cache_ver, jpg)
+        return (cache_ver, jpg)
+
+    async def iter_mjpeg(
+        self,
+        key: str,
+        *,
+        annotated: bool = False,
+        quality: int = 78,
+        max_fps: float = 30.0,
+    ) -> AsyncIterator[bytes]:
+        state = self.states.get(key)
+        if state is None or state.stopped:
+            return
+        ev = asyncio.Event()
+        state.frame_waiters.add(ev)
+        last_sent_ver: tuple[int, int] | None = None
+        last_emit_at = 0.0
+        min_interval = 1.0 / max(1.0, min(max_fps, 60.0))
+        try:
+            while not state.stopped and self.states.get(key) is state:
+                ev.clear()
+                now_mono = time.monotonic()
+                has_new = (
+                    state.latest_frame is not None
+                    and (
+                        last_sent_ver is None
+                        or state.frame_seq != last_sent_ver[0]
+                        or (annotated and state.meta_seq != last_sent_ver[1])
+                    )
+                )
+                keepalive_due = (
+                    state.latest_frame is not None and (now_mono - last_emit_at) >= 10.0
+                )
+                if has_new or keepalive_due:
+                    if last_emit_at > 0.0 and has_new:
+                        wait_gap = min_interval - (now_mono - last_emit_at)
+                        if wait_gap > 0.002:
+                            await asyncio.sleep(wait_gap)
+                    encoded = await asyncio.to_thread(
+                        self.encode_mjpeg_frame,
+                        key,
+                        annotated=annotated,
+                        quality=quality,
+                    )
+                    if encoded is not None:
+                        ver, jpg = encoded
+                        last_sent_ver = ver
+                        last_emit_at = time.monotonic()
+                        header = (
+                            b"--frame\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                        )
+                        yield header + jpg + b"\r\n"
+                        continue
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=10.0)
+                except TimeoutError:
+                    continue
+        finally:
+            state.frame_waiters.discard(ev)
+
+    async def iter_events(self, key: str) -> AsyncIterator[str]:
+        state = self.states.get(key)
+        if state is None or state.stopped:
+            return
+        ev = asyncio.Event()
+        state.meta_waiters.add(ev)
+        last_sent_meta = -1
+        last_sent_fps_at = 0.0
+        try:
+            while not state.stopped and self.states.get(key) is state:
+                ev.clear()
+                now_mono = time.monotonic()
+                if (
+                    state.meta_seq != last_sent_meta
+                    or (now_mono - last_sent_fps_at) >= 2.0
+                ):
+                    last_sent_meta = state.meta_seq
+                    last_sent_fps_at = now_mono
+                    payload = json.dumps(state.meta_payload(), ensure_ascii=False)
+                    yield f"data: {payload}\n\n"
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=15.0)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            state.meta_waiters.discard(ev)
+
+    def snapshot(
+        self, key: str, *, raw: bool = False, include_image: bool = True
+    ) -> Data | None:
+        state = self.states.get(key)
+        if state is not None:
+            snap = state.meta_payload()
+            if not include_image:
+                snap["image"] = None
+                if raw:
+                    snap["annotated"] = False
+                return snap
+            frame = state.latest_frame
+            if frame is not None:
+                use_annotated = (not raw) and bool(state.stream.annotate)
+                seq_key = (
+                    state.frame_seq * 1_000_000 + state.meta_seq
+                    if use_annotated
+                    else state.frame_seq
+                )
+                cache_key = (key, use_annotated)
+                cached = self._encoded_cache.get(cache_key)
+                if cached is not None and cached[0] == seq_key:
+                    img = cached[1]
+                elif use_annotated:
+                    roi_eff = state.stream.roi or state.stream.algorithm.roi
+                    annotated = annotate_frame(
+                        frame, list(state.detections), roi_eff, state.hud_text()
+                    )
+                    img = encode(annotated, 82)
+                    self._encoded_cache[cache_key] = (seq_key, img)
+                else:
+                    img = encode(frame)
+                    self._encoded_cache[cache_key] = (seq_key, img)
+                snap["image"] = img
+                snap["annotated"] = use_annotated
+            else:
+                snap["image"] = None
+                if raw:
+                    snap["annotated"] = False
+            return snap
         if key in self.snapshots:
             snap = dict(self.snapshots[key])
+            if not include_image:
+                snap["image"] = None
+                if raw:
+                    snap["annotated"] = False
+                return snap
             frame_state = self.raw_frames.get(key)
             if frame_state is not None:
                 seq, frame, tracked, roi, hud, want_annotate = frame_state
@@ -428,28 +694,45 @@ class Streams:
 
     async def stop(self, key: str) -> None:
         async with self.lock:
-            task = self._detach(key)
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            tasks = self._detach(key)
+        if tasks:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-    def _detach(self, key: str) -> asyncio.Task[None] | None:
+    def _detach(self, key: str) -> list[asyncio.Task[None]]:
+        state = self.states.pop(key, None)
+        if state is not None:
+            state.mark_stopped()
         self.snapshots.pop(key, None)
         self.raw_frames.pop(key, None)
         self._encoded_cache.pop((key, True), None)
         self._encoded_cache.pop((key, False), None)
         self.mux_streams.pop(key, None)
         self.mux_gen.pop(key, None)
-        return self.tasks.pop(key, None)
+        tasks: list[asyncio.Task[None]] = []
+        if cap_task := self.tasks.pop(key, None):
+            tasks.append(cap_task)
+        if inf_task := self.infer_tasks.pop(key, None):
+            tasks.append(inf_task)
+        return tasks
+
+    def _spawn_realtime(self, s: Stream) -> None:
+        state = RealtimeStreamState(stream=s, engine=s.algorithm.engine)
+        self.states[s.id] = state
+        self.snapshots[s.id] = {**state.meta_payload(), "image": None}
+        self.tasks[s.id] = asyncio.create_task(self._capture_loop(state))
+        self.infer_tasks[s.id] = asyncio.create_task(self._infer_loop(state))
 
     async def start(self, s: Stream) -> None:
         if not _is_multiplexed_stream(s):
             await asyncio.to_thread(validate_stream_url, s.url)
         async with self.lock:
-            old_task = self._detach(s.id)
-        if old_task is not None:
-            old_task.cancel()
-            await asyncio.gather(old_task, return_exceptions=True)
+            old_tasks = self._detach(s.id)
+        if old_tasks:
+            for t in old_tasks:
+                t.cancel()
+            await asyncio.gather(*old_tasks, return_exceptions=True)
         async with self.lock:
             if _is_multiplexed_stream(s):
                 gen = self.mux_gen.get(s.id, 0) + 1
@@ -458,29 +741,7 @@ class Streams:
                 heapq.heappush(self.mux_heap, (time.monotonic(), gen, s.id))
                 self._ensure_mux_loop()
                 return
-            self.snapshots[s.id] = {
-                "id": s.id,
-                "running": True,
-                "mode": "realtime",
-                "protocol": s.protocol
-                or (
-                    "onvif"
-                    if s.url.lower().startswith("onvif://")
-                    else "gb28181"
-                    if s.url.lower().startswith("gb28181://")
-                    else "rtsp"
-                    if s.url.lower().startswith(("rtsp://", "rtsps://"))
-                    else "media"
-                ),
-                "image": None,
-                "detections": [],
-                "score": 0.0,
-                "frames_sampled": 0,
-                "triggers": 0,
-                "updated_at": time.time(),
-                "error": None,
-            }
-            self.tasks[s.id] = asyncio.create_task(self.sample(s))
+            self._spawn_realtime(s)
 
     async def start_batch(self, items: list[Stream]) -> Data:
         for s in items:
@@ -489,8 +750,7 @@ class Streams:
         old_tasks: list[asyncio.Task[None]] = []
         async with self.lock:
             for s in items:
-                if t := self._detach(s.id):
-                    old_tasks.append(t)
+                old_tasks.extend(self._detach(s.id))
         if old_tasks:
             for t in old_tasks:
                 t.cancel()
@@ -509,19 +769,7 @@ class Streams:
                     )
                     started_mux += 1
                 else:
-                    self.snapshots[s.id] = {
-                        "id": s.id,
-                        "running": True,
-                        "mode": "realtime",
-                        "image": None,
-                        "detections": [],
-                        "score": 0.0,
-                        "frames_sampled": 0,
-                        "triggers": 0,
-                        "updated_at": time.time(),
-                        "error": None,
-                    }
-                    self.tasks[s.id] = asyncio.create_task(self.sample(s))
+                    self._spawn_realtime(s)
                     started_rt += 1
             if started_mux > 0:
                 self._ensure_mux_loop()
@@ -535,8 +783,7 @@ class Streams:
         tasks_to_stop: list[asyncio.Task[None]] = []
         async with self.lock:
             for key in ids:
-                if t := self._detach(key):
-                    tasks_to_stop.append(t)
+                tasks_to_stop.extend(self._detach(key))
         if tasks_to_stop:
             for t in tasks_to_stop:
                 t.cancel()
@@ -591,19 +838,18 @@ class Streams:
             self.mux_task.cancel()
             await asyncio.gather(self.mux_task, return_exceptions=True)
 
-    async def sample(self, s: Stream) -> None:
+    async def _capture_loop(self, state: RealtimeStreamState) -> None:
+        """Dedicated smooth video capture loop — completely decoupled from AI inference."""
+        s = state.stream
         sampler: Sampler | None = None
         gb_session: Gb28181PlaySession | None = None
-        tracker = IoUTracker()
-        next_event = 0.0
-        frames_sampled = 0
-        triggers = 0
         secret_pwd = str((s.source_config or {}).get("password") or "")
         log = logging.getLogger(__name__)
         sid_tok = stream_id_var.set(s.id)
         last_err_msg = ""
         last_err_logged_at = 0.0
         had_error = False
+        last_frame_mono = 0.0
         log.info(
             "stream sampler started",
             extra={
@@ -615,8 +861,9 @@ class Streams:
             },
         )
         try:
-            while True:
-                start = asyncio.get_running_loop().time()
+            loop = asyncio.get_running_loop()
+            while not state.stopped:
+                start = loop.time()
                 try:
                     if sampler is None:
                         if _is_realtime_gb28181(s) and not (
@@ -629,122 +876,45 @@ class Streams:
                             gb_dev, gb_ch = parse_gb28181_url(s.url, s.source_config)
                             gb_session = await self.gb28181.start_play(gb_dev, gb_ch)
                         sampler = await asyncio.to_thread(Sampler, s, gb_session)
-                    frame = await asyncio.to_thread(sampler.read_frame)
+                    frame = await asyncio.to_thread(
+                        sampler.read_frame, apply_diff=False
+                    )
                     if frame is not None:
                         if had_error:
                             had_error = False
                             last_err_msg = ""
+                            state.capture_error = None
                             log.info(
                                 "stream sampler recovered",
                                 extra={"omni_fields": {"stream_id": s.id}},
                             )
-                        frames_sampled += 1
-                        self.realtime_frames += 1
-                        result = await asyncio.to_thread(
-                            self.registry.infer,
-                            s.algorithm,
-                            {
-                                "_frame": frame,
-                                "annotate": False,
-                                "roi": s.roi or s.algorithm.roi,
-                                "classes": s.classes or s.algorithm.classes,
-                            },
-                        )
-                        raw_dets = list(result.get("detections", []))
-                        h, w = frame.shape[:2]
-                        filtered = filter_detections(
-                            raw_dets,
-                            w,
-                            h,
-                            classes=s.classes or s.algorithm.classes,
-                            roi=s.roi or s.algorithm.roi,
-                        )
-                        tracked = (
-                            tracker.update(filtered)
-                            if s.algorithm.tracker is not False
-                            else filtered
-                        )
-                        det_score = max(
-                            (float(d["score"]) for d in tracked), default=0.0
-                        )
-                        raw_score = result.get("score")
-                        if (
-                            len(filtered) == len(raw_dets)
-                            and isinstance(raw_score, (int, float))
-                            and not isinstance(raw_score, bool)
-                        ):
-                            score = float(raw_score)
-                        else:
-                            score = det_score
-                        lat = result.get("latency_ms", 0.0)
-                        roi_eff = s.roi or s.algorithm.roi
-                        hud = (
-                            f"{s.id.upper()[:20]} | {s.algorithm.engine.upper()} "
-                            f"| {len(tracked)} objs | {lat}ms"
-                        )
-                        # Store raw frame reference for lazy on-demand snapshot JPEG encoding.
-                        self.raw_frames[s.id] = (
-                            frames_sampled,
-                            frame,
-                            tracked,
-                            roi_eff,
-                            hud,
-                            bool(s.annotate),
-                        )
-                        self.snapshots[s.id] = {
-                            "id": s.id,
-                            "running": True,
-                            "mode": "realtime",
-                            "image": None,
-                            "annotated": bool(s.annotate),
-                            "frame_width": w,
-                            "frame_height": h,
-                            "detections": tracked,
-                            "score": score,
-                            "latency_ms": lat,
-                            "engine": result.get("engine", s.algorithm.engine),
-                            "frames_sampled": frames_sampled,
-                            "triggers": triggers,
-                            "updated_at": time.time(),
-                            "error": None,
-                        }
-                        if score >= s.threshold and start >= next_event:
-                            # Encode JPEG only when actually triggering an alert pipeline.
-                            raw_b64 = await asyncio.to_thread(encode, frame)
-                            trigger_input: Data = {
-                                "image": raw_b64,
-                                "detections": tracked,
-                                "score": score,
-                                "frame_width": w,
-                                "frame_height": h,
-                            }
-                            if s.annotate:
-                                annotated = await asyncio.to_thread(
-                                    annotate_frame, frame, tracked, roi_eff, hud
+                        now_mono = loop.time()
+                        if last_frame_mono > 0.0:
+                            dt = now_mono - last_frame_mono
+                            if dt > 0.001:
+                                inst_fps = min(60.0, 1.0 / dt)
+                                state.video_fps = (
+                                    inst_fps
+                                    if state.video_fps <= 0.0
+                                    else state.video_fps * 0.8 + inst_fps * 0.2
                                 )
-                                trigger_input[
-                                    "annotated_image"
-                                ] = await asyncio.to_thread(encode, annotated, 82)
-                            await self.send(
-                                "/internal/trigger",
-                                {
-                                    "stream_id": s.id,
-                                    "algorithm_id": s.algorithm.id,
-                                    "pipeline_id": s.pipeline_id,
-                                    "input": trigger_input,
-                                },
-                            )
-                            next_event = start + s.cooldown
-                            triggers += 1
-                            if s.id in self.snapshots:
-                                self.snapshots[s.id]["triggers"] = triggers
+                        last_frame_mono = now_mono
+                        h, w = frame.shape[:2]
+                        state.latest_frame = frame
+                        state.frame_width = w
+                        state.frame_height = h
+                        state.frame_seq += 1
+                        state.frames_captured += 1
+                        state.capture_error = None
+                        state.notify_frame()
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
                     err_msg = sanitize_error(str(exc) or type(exc).__name__, secret_pwd)
-                    if s.id in self.snapshots:
-                        self.snapshots[s.id]["error"] = err_msg
-                        self.snapshots[s.id]["updated_at"] = time.time()
+                    state.capture_error = err_msg
+                    state.updated_at = time.time()
+                    state.meta_seq += 1
+                    state.notify_meta()
                     now_mono = time.monotonic()
                     if (
                         err_msg != last_err_msg
@@ -760,18 +930,21 @@ class Streams:
                         last_err_msg = err_msg
                         last_err_logged_at = now_mono
                     had_error = True
-                    await asyncio.sleep(1)
-                await asyncio.sleep(
-                    max(0, start + 1 / s.fps - asyncio.get_running_loop().time())
-                )
+                    await asyncio.sleep(1.0)
+                    continue
+                target_fps = sampler.playback_fps() if sampler is not None else 25.0
+                sleep_for = start + (1.0 / max(1.0, target_fps)) - loop.time()
+                if sleep_for > 0.0:
+                    await asyncio.sleep(sleep_for)
         finally:
             log.info(
                 "stream sampler stopped",
                 extra={
                     "omni_fields": {
                         "stream_id": s.id,
-                        "frames_sampled": frames_sampled,
-                        "triggers": triggers,
+                        "frames_captured": state.frames_captured,
+                        "frames_sampled": state.frames_sampled,
+                        "triggers": state.triggers,
                     }
                 },
             )
@@ -780,3 +953,178 @@ class Streams:
                 await asyncio.shield(asyncio.to_thread(sampler.close))
             if gb_session is not None and self.gb28181 is not None:
                 await asyncio.shield(self.gb28181.stop_play(gb_session.call_id))
+
+    async def _infer_loop(self, state: RealtimeStreamState) -> None:
+        """Async latest-frame AI inference loop — never blocks video playback."""
+        s = state.stream
+        tracker = IoUTracker()
+        next_event = 0.0
+        last_inferred_seq = 0
+        last_infer_mono = 0.0
+        prev_gray: np.ndarray | None = None
+        log = logging.getLogger(__name__)
+        sid_tok = stream_id_var.set(s.id)
+        ev = asyncio.Event()
+        state.frame_waiters.add(ev)
+        last_err_msg = ""
+        last_err_logged_at = 0.0
+        try:
+            loop = asyncio.get_running_loop()
+            while not state.stopped:
+                ev.clear()
+                if state.frame_seq <= last_inferred_seq or state.latest_frame is None:
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=1.0)
+                    except TimeoutError:
+                        continue
+                    if state.stopped or state.latest_frame is None:
+                        continue
+                    if state.frame_seq <= last_inferred_seq:
+                        continue
+
+                start = loop.time()
+                frame = state.latest_frame
+                last_inferred_seq = state.frame_seq
+
+                try:
+                    if s.diff:
+                        gray = await asyncio.to_thread(
+                            lambda f: cv2.resize(
+                                cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (64, 48)
+                            ),
+                            frame,
+                        )
+                        previous, prev_gray = prev_gray, gray
+                        if (
+                            previous is not None
+                            and float(cv2.absdiff(gray, previous).mean()) / 255.0
+                            < s.diff
+                        ):
+                            sleep_for = start + 1.0 / max(0.1, s.fps) - loop.time()
+                            if sleep_for > 0.0:
+                                await asyncio.sleep(sleep_for)
+                            continue
+
+                    result = await asyncio.to_thread(
+                        self.registry.infer,
+                        s.algorithm,
+                        {
+                            "_frame": frame,
+                            "annotate": False,
+                            "roi": s.roi or s.algorithm.roi,
+                            "classes": s.classes or s.algorithm.classes,
+                        },
+                    )
+                    raw_dets = list(result.get("detections", []))
+                    h, w = frame.shape[:2]
+                    filtered = filter_detections(
+                        raw_dets,
+                        w,
+                        h,
+                        classes=s.classes or s.algorithm.classes,
+                        roi=s.roi or s.algorithm.roi,
+                    )
+                    tracked = (
+                        tracker.update(filtered)
+                        if s.algorithm.tracker is not False
+                        else filtered
+                    )
+                    det_score = max(
+                        (float(d["score"]) for d in tracked), default=0.0
+                    )
+                    raw_score = result.get("score")
+                    if (
+                        len(filtered) == len(raw_dets)
+                        and isinstance(raw_score, (int, float))
+                        and not isinstance(raw_score, bool)
+                    ):
+                        score = float(raw_score)
+                    else:
+                        score = det_score
+                    lat = float(result.get("latency_ms", 0.0))
+                    now_mono = loop.time()
+                    if last_infer_mono > 0.0:
+                        dt = now_mono - last_infer_mono
+                        if dt > 0.001:
+                            inst_ifps = min(60.0, 1.0 / dt)
+                            state.infer_fps = (
+                                inst_ifps
+                                if state.infer_fps <= 0.0
+                                else state.infer_fps * 0.7 + inst_ifps * 0.3
+                            )
+                    last_infer_mono = now_mono
+
+                    state.frames_sampled += 1
+                    self.realtime_frames += 1
+                    state.detections = tracked
+                    state.score = score
+                    state.latency_ms = round(lat, 1)
+                    state.engine = str(result.get("engine", s.algorithm.engine))
+                    state.infer_error = None
+                    state.updated_at = time.time()
+                    state.meta_seq += 1
+                    self.snapshots[s.id] = {**state.meta_payload(), "image": None}
+                    state.notify_meta()
+
+                    if score >= s.threshold and start >= next_event:
+                        roi_eff = s.roi or s.algorithm.roi
+                        raw_b64 = await asyncio.to_thread(encode, frame)
+                        trigger_input: Data = {
+                            "image": raw_b64,
+                            "detections": tracked,
+                            "score": score,
+                            "frame_width": w,
+                            "frame_height": h,
+                        }
+                        if s.annotate:
+                            annotated = await asyncio.to_thread(
+                                annotate_frame, frame, tracked, roi_eff, state.hud_text()
+                            )
+                            trigger_input["annotated_image"] = await asyncio.to_thread(
+                                encode, annotated, 82
+                            )
+                        await self.send(
+                            "/internal/trigger",
+                            {
+                                "stream_id": s.id,
+                                "algorithm_id": s.algorithm.id,
+                                "pipeline_id": s.pipeline_id,
+                                "input": trigger_input,
+                            },
+                        )
+                        next_event = start + s.cooldown
+                        state.triggers += 1
+                        state.meta_seq += 1
+                        self.snapshots[s.id] = {**state.meta_payload(), "image": None}
+                        state.notify_meta()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = str(exc) or type(exc).__name__
+                    state.infer_error = err_msg
+                    state.updated_at = time.time()
+                    state.meta_seq += 1
+                    state.notify_meta()
+                    now_mono = time.monotonic()
+                    if (
+                        err_msg != last_err_msg
+                        or (now_mono - last_err_logged_at) >= 30.0
+                    ):
+                        log.warning(
+                            "stream %s inference failed (%s): %s",
+                            s.id,
+                            type(exc).__name__,
+                            err_msg,
+                            extra={"omni_fields": {"stream_id": s.id}},
+                        )
+                        last_err_msg = err_msg
+                        last_err_logged_at = now_mono
+                    await asyncio.sleep(1.0)
+                    continue
+
+                sleep_for = start + 1.0 / max(0.1, float(s.fps or 2.0)) - loop.time()
+                if sleep_for > 0.0:
+                    await asyncio.sleep(sleep_for)
+        finally:
+            state.frame_waiters.discard(ev)
+            stream_id_var.reset(sid_tok)

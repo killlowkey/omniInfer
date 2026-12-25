@@ -346,10 +346,9 @@ app = FastAPI(lifespan=lifespan)
 
 def _is_quiet_worker_path(path: str) -> bool:
     return (
-        path == "/health"
-        or path == "/capabilities"
+        path in ("/health", "/capabilities")
         or path.startswith("/logs")
-        or path.endswith("/snapshot")
+        or path.endswith(("/snapshot", "/mjpeg", "/events"))
     )
 
 
@@ -775,11 +774,64 @@ async def stream_stats():
 async def stream_snapshot(
     key: str,
     raw: Annotated[bool, Query()] = False,
+    meta_only: Annotated[bool, Query()] = False,
 ):
-    snap = await asyncio.to_thread(app.state.streams.snapshot, key, raw=raw)
+    snap = await asyncio.to_thread(
+        app.state.streams.snapshot, key, raw=raw, include_image=not meta_only
+    )
     if snap is None:
         return Response(status_code=404)
     return snap
+
+
+@app.get("/streams/{key}/mjpeg")
+async def stream_mjpeg(
+    request: Request,
+    key: str,
+    annotated: Annotated[bool, Query()] = False,
+    quality: Annotated[int, Query(ge=40, le=95)] = 78,
+):
+    if not app.state.streams.has_realtime(key):
+        return Response(status_code=404)
+
+    async def body():
+        async for chunk in app.state.streams.iter_mjpeg(
+            key, annotated=annotated, quality=quality
+        ):
+            if await request.is_disconnected():
+                break
+            yield chunk
+
+    return StreamingResponse(
+        body(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/streams/{key}/events")
+async def stream_events(request: Request, key: str):
+    if not app.state.streams.has_realtime(key):
+        return Response(status_code=404)
+
+    async def body():
+        async for chunk in app.state.streams.iter_events(key):
+            if await request.is_disconnected():
+                break
+            yield chunk
+
+    return StreamingResponse(
+        body(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/devices/onvif/discover")

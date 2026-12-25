@@ -641,6 +641,92 @@ async fn stream_snapshot_forwards_raw_query() {
 }
 
 #[tokio::test]
+async fn stream_mjpeg_and_events_proxy() {
+    let worker = serve(
+        Router::new()
+            .route(
+                "/streams/{key}/mjpeg",
+                get(|| async {
+                    (
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            "multipart/x-mixed-replace; boundary=frame",
+                        )],
+                        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n\xff\xd8\xff\xd9\r\n".as_slice(),
+                    )
+                }),
+            )
+            .route(
+                "/streams/{key}/events",
+                get(|Path(key): Path<String>| async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        format!(
+                            "data: {}\n\n",
+                            json!({"id": key, "running": true, "detections": [], "video_fps": 25.0})
+                        ),
+                    )
+                }),
+            ),
+    )
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id":"w_live","seen":now(),"url":worker,"devices":[{"name":"cpu","kind":"cpu","free_mb":0}]}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "streams",
+            &json!({"id":"cam_live","name":"Live","url":"synthetic","fps":2.0,"threshold":0.5,"cooldown":10.0,"algorithm_id":"detector","pipeline_id":"security","running":true,"node_id":"w_live"}),
+        )
+        .unwrap();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    let mjpeg_resp = client
+        .get(format!("{base}/api/v1/streams/cam_live/mjpeg?quality=78"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mjpeg_resp.status(), StatusCode::OK);
+    assert!(
+        mjpeg_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("multipart/x-mixed-replace")
+    );
+    let mjpeg_body = mjpeg_resp.bytes().await.unwrap();
+    assert!(mjpeg_body.windows(2).any(|w| w == [0xff, 0xd8]));
+
+    let sse_resp = client
+        .get(format!("{base}/api/v1/streams/cam_live/events"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert!(
+        sse_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream")
+    );
+    let sse_body = sse_resp.text().await.unwrap();
+    assert!(sse_body.contains("\"video_fps\":25.0"));
+}
+
+#[tokio::test]
 async fn onvif_and_gb28181_device_lifecycle_and_binding() {
     let started_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sp1 = started_payloads.clone();

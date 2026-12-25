@@ -86,6 +86,8 @@ fn is_quiet_path(path: &str) -> bool {
         || path == "/metrics"
         || path.starts_with("/api/v1/logs")
         || path.ends_with("/snapshot")
+        || path.ends_with("/mjpeg")
+        || path.ends_with("/events")
         || path == "/internal/heartbeat"
 }
 
@@ -451,6 +453,8 @@ impl App {
             .route("/api/v1/streams/{id}/start", post(admin::stream_action))
             .route("/api/v1/streams/{id}/stop", post(admin::stream_action))
             .route("/api/v1/streams/{id}/snapshot", get(admin::stream_snapshot))
+            .route("/api/v1/streams/{id}/mjpeg", get(admin::stream_mjpeg))
+            .route("/api/v1/streams/{id}/events", get(admin::stream_events))
             .route("/api/v1/apps/{id}/rotate", post(admin::rotate_app))
             .route("/api/v1/nodes/{id}/ping", post(admin::ping_node))
             .route("/api/v1/webhooks/{id}/test", post(admin::push))

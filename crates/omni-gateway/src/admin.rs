@@ -684,10 +684,18 @@ pub async fn stream_snapshot(
     };
     let node = app.db.get("nodes", node_id)?;
     let want_raw = matches!(q.get("raw").map(String::as_str), Some("1" | "true"));
-    let path = if want_raw {
-        format!("/streams/{key}/snapshot?raw=true")
-    } else {
+    let meta_only = matches!(q.get("meta_only").map(String::as_str), Some("1" | "true"));
+    let mut params = Vec::new();
+    if want_raw {
+        params.push("raw=true");
+    }
+    if meta_only {
+        params.push("meta_only=true");
+    }
+    let path = if params.is_empty() {
         format!("/streams/{key}/snapshot")
+    } else {
+        format!("/streams/{key}/snapshot?{}", params.join("&"))
     };
     match app.get(&node, &path).await {
         Ok(resp) => Ok(Json(
@@ -697,6 +705,73 @@ pub async fn stream_snapshot(
             json!({"id": key, "running": true, "image": null, "detections": []}),
         )),
     }
+}
+pub async fn stream_mjpeg(
+    State(app): State<App>,
+    Path(key): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, Error> {
+    let s = app.db.get("streams", &key)?;
+    if s["running"] != true {
+        return Err(Error(StatusCode::NOT_FOUND, "stream is not running".into()));
+    }
+    let node_id = s["node_id"]
+        .as_str()
+        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "stream has no active worker".into()))?;
+    let node = app.db.get("nodes", node_id)?;
+    let mut params = Vec::new();
+    if matches!(q.get("annotated").map(String::as_str), Some("1" | "true")) {
+        params.push("annotated=true".to_owned());
+    }
+    if let Some(qual) = q.get("quality").and_then(|v| v.parse::<u8>().ok()) {
+        params.push(format!("quality={}", qual.clamp(40, 95)));
+    }
+    let path = if params.is_empty() {
+        format!("/streams/{key}/mjpeg")
+    } else {
+        format!("/streams/{key}/mjpeg?{}", params.join("&"))
+    };
+    let resp = app.get_stream(&node, &path).await?;
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("multipart/x-mixed-replace; boundary=frame")
+        .to_owned();
+    let body = Body::from_stream(resp.bytes_stream());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .header(
+            axum::http::header::CACHE_CONTROL,
+            "no-store, no-cache, must-revalidate",
+        )
+        .header("x-accel-buffering", "no")
+        .body(body)
+        .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+pub async fn stream_events(
+    State(app): State<App>,
+    Path(key): Path<String>,
+) -> Result<Response, Error> {
+    let s = app.db.get("streams", &key)?;
+    if s["running"] != true {
+        return Err(Error(StatusCode::NOT_FOUND, "stream is not running".into()));
+    }
+    let node_id = s["node_id"]
+        .as_str()
+        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "stream has no active worker".into()))?;
+    let node = app.db.get("nodes", node_id)?;
+    let path = format!("/streams/{key}/events");
+    let resp = app.get_stream(&node, &path).await?;
+    let body = Body::from_stream(resp.bytes_stream());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+        .header(axum::http::header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(body)
+        .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 pub async fn events(State(app): State<App>) -> Response {
     let mut rx = app.events.subscribe();

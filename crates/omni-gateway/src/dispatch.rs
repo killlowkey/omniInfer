@@ -80,10 +80,25 @@ impl App {
             .ok_or_else(|| NoWorkerError.into())
     }
     pub(crate) async fn get(&self, node: &Value, path: &str) -> anyhow::Result<reqwest::Response> {
+        self.get_with_client(&self.client, node, path).await
+    }
+    pub(crate) async fn get_stream(
+        &self,
+        node: &Value,
+        path: &str,
+    ) -> anyhow::Result<reqwest::Response> {
+        self.get_with_client(&self.stream_client, node, path).await
+    }
+    pub(crate) async fn get_with_client(
+        &self,
+        client: &reqwest::Client,
+        node: &Value,
+        path: &str,
+    ) -> anyhow::Result<reqwest::Response> {
         let node_id = node["id"].as_str().unwrap_or("unknown");
         let url = format!("{}{path}", field(node, "url")?.trim_end_matches('/'));
         let start = Instant::now();
-        let mut req = self.client.get(url).bearer_auth(&self.worker);
+        let mut req = client.get(url).bearer_auth(&self.worker);
         if let Some(rid) = logging::current_request_id() {
             req = req.header("x-request-id", rid);
         }

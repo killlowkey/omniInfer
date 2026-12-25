@@ -354,6 +354,7 @@ export function DetectionOverlay({
   compact?: boolean
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const renderedBoxesRef = useRef<Map<string, [number, number, number, number]>>(new Map())
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -361,7 +362,36 @@ export function DetectionOverlay({
     const parent = canvas.parentElement
     if (!parent) return
 
-    const draw = () => {
+    const visible = filterTrackedDetections(detections, options.filterCategory)
+    const prevBoxes = renderedBoxesRef.current
+    const startBoxes = new Map<string, [number, number, number, number]>()
+    const maxJump = Math.hypot(frameWidth || 1, frameHeight || 1) * 0.35
+    let needsAnim = false
+
+    for (const det of visible) {
+      if (!det.box || det.box.length < 4) continue
+      const target: [number, number, number, number] = [det.box[0], det.box[1], det.box[2], det.box[3]]
+      const prev = det.track_id !== undefined ? prevBoxes.get(det.boxKey) : undefined
+      if (prev) {
+        const pcx = (prev[0] + prev[2]) * 0.5
+        const pcy = (prev[1] + prev[3]) * 0.5
+        const tcx = (target[0] + target[2]) * 0.5
+        const tcy = (target[1] + target[3]) * 0.5
+        const dist = Math.hypot(tcx - pcx, tcy - pcy)
+        if (dist > 1 && dist < maxJump) {
+          startBoxes.set(det.boxKey, prev)
+          needsAnim = true
+          continue
+        }
+      }
+      startBoxes.set(det.boxKey, target)
+    }
+
+    const animDurationMs = 140
+    const animStart = performance.now()
+    let rafId = 0
+
+    const drawAt = (progress: number) => {
       const cw = parent.clientWidth
       const ch = parent.clientHeight
       if (cw <= 0 || ch <= 0) return
@@ -379,6 +409,7 @@ export function DetectionOverlay({
       ctx.clearRect(0, 0, cw, ch)
 
       if (!options.showBoxes || frameWidth <= 0 || frameHeight <= 0) {
+        renderedBoxesRef.current.clear()
         ctx.restore()
         return
       }
@@ -424,7 +455,8 @@ export function DetectionOverlay({
         ctx.restore()
       }
 
-      const visible = filterTrackedDetections(detections, options.filterCategory)
+      const eased = 1 - Math.pow(1 - Math.min(1, Math.max(0, progress)), 3)
+      const nextRendered = new Map<string, [number, number, number, number]>()
       const fontMain = compact
         ? '600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
         : '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
@@ -434,7 +466,14 @@ export function DetectionOverlay({
 
       for (const det of visible) {
         if (!det.box || det.box.length < 4) continue
-        const [bx1, by1, bx2, by2] = det.box
+        const [tx1, ty1, tx2, ty2] = det.box
+        const from = startBoxes.get(det.boxKey)
+        const bx1 = from ? from[0] + (tx1 - from[0]) * eased : tx1
+        const by1 = from ? from[1] + (ty1 - from[1]) * eased : ty1
+        const bx2 = from ? from[2] + (tx2 - from[2]) * eased : tx2
+        const by2 = from ? from[3] + (ty2 - from[3]) * eased : ty2
+        nextRendered.set(det.boxKey, [bx1, by1, bx2, by2])
+
         const x = dx + bx1 * sx
         const y = dy + by1 * sy
         const w = Math.max(8, (bx2 - bx1) * sx)
@@ -547,13 +586,33 @@ export function DetectionOverlay({
         }
       }
 
+      renderedBoxesRef.current = nextRendered
       ctx.restore()
     }
 
-    draw()
-    const ro = new ResizeObserver(draw)
+    const step = (now: number) => {
+      rafId = 0
+      const p = (now - animStart) / animDurationMs
+      drawAt(p)
+      if (p < 1) {
+        rafId = requestAnimationFrame(step)
+      }
+    }
+
+    if (needsAnim && options.showBoxes) {
+      rafId = requestAnimationFrame(step)
+    } else {
+      drawAt(1)
+    }
+
+    const ro = new ResizeObserver(() => {
+      if (!rafId) drawAt(1)
+    })
     ro.observe(parent)
-    return () => ro.disconnect()
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId)
+      ro.disconnect()
+    }
   }, [detections, frameWidth, frameHeight, options, roi, highlightedKey, compact])
 
   return <canvas ref={canvasRef} className="detection-overlay-canvas" aria-hidden="true" />

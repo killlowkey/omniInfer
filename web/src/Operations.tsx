@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowRight,
@@ -22,13 +22,15 @@ import {
   Zap,
 } from 'lucide-react'
 import {
+  ApiError,
   controlDevicePtz,
   getClusterOverview,
   getSampleManifest,
-  getStreamSnapshot,
   pingNode,
   request,
   save,
+  streamEvents,
+  streamMjpeg,
   type ClusterOverview,
   type Log,
   type PipelineRunResult,
@@ -424,27 +426,208 @@ export function Nodes() {
   )
 }
 
+function usePageVisible() {
+  const [visible, setVisible] = useState(() => !document.hidden)
+  useEffect(() => {
+    const onChange = () => setVisible(!document.hidden)
+    document.addEventListener('visibilitychange', onChange)
+    return () => document.removeEventListener('visibilitychange', onChange)
+  }, [])
+  return visible
+}
+
+function useStreamDetections(streamId: string, active: boolean) {
+  const [snapshot, setSnapshot] = useState<StreamSnapshot>()
+  const pageVisible = usePageVisible()
+
+  useEffect(() => {
+    if (!active) {
+      setSnapshot(undefined)
+      return
+    }
+    if (!pageVisible) return
+    const ctrl = new AbortController()
+    let retryTimer: number | undefined
+
+    const connect = async () => {
+      while (!ctrl.signal.aborted) {
+        try {
+          await streamEvents(streamId, ctrl.signal, (snap) => {
+            if (!ctrl.signal.aborted) setSnapshot(snap)
+          })
+        } catch (err) {
+          if (ctrl.signal.aborted) return
+          if (err instanceof ApiError && err.status === 404) return
+        }
+        if (ctrl.signal.aborted) return
+        await new Promise<void>((resolve) => {
+          retryTimer = window.setTimeout(resolve, 600)
+        })
+      }
+    }
+    void connect()
+    return () => {
+      ctrl.abort()
+      if (retryTimer !== undefined) clearTimeout(retryTimer)
+    }
+  }, [streamId, active, pageVisible])
+
+  return snapshot
+}
+
+function MjpegVideoCanvas({
+  streamId,
+  active,
+  quality = 78,
+  onFrameSize,
+  onHasFrame,
+}: {
+  streamId: string
+  active: boolean
+  quality?: number
+  onFrameSize: (w: number, h: number) => void
+  onHasFrame: (ready: boolean) => void
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const onFrameSizeRef = useRef(onFrameSize)
+  const onHasFrameRef = useRef(onHasFrame)
+  onFrameSizeRef.current = onFrameSize
+  onHasFrameRef.current = onHasFrame
+  const pageVisible = usePageVisible()
+
+  useEffect(() => {
+    if (!active) {
+      onHasFrameRef.current(false)
+      return
+    }
+    if (!pageVisible) return
+
+    const ctrl = new AbortController()
+    let retryTimer: number | undefined
+    let pendingBlob: Blob | null = null
+    let decoding = false
+    let rafId = 0
+    let readyBitmap: ImageBitmap | null = null
+    let hasFrameSent = false
+    let lastW = 0
+    let lastH = 0
+
+    const renderReady = () => {
+      rafId = 0
+      const bmp = readyBitmap
+      readyBitmap = null
+      if (!bmp) return
+      const canvas = canvasRef.current
+      if (canvas) {
+        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+          canvas.width = bmp.width
+          canvas.height = bmp.height
+        }
+        if (lastW !== bmp.width || lastH !== bmp.height) {
+          lastW = bmp.width
+          lastH = bmp.height
+          onFrameSizeRef.current(bmp.width, bmp.height)
+        }
+        const ctx = canvas.getContext('2d', { alpha: false })
+        if (ctx) ctx.drawImage(bmp, 0, 0)
+        if (!hasFrameSent) {
+          hasFrameSent = true
+          onHasFrameRef.current(true)
+        }
+      }
+      bmp.close()
+    }
+
+    const pumpDecode = () => {
+      if (decoding || !pendingBlob || ctrl.signal.aborted) return
+      const blob = pendingBlob
+      pendingBlob = null
+      decoding = true
+      createImageBitmap(blob)
+        .then((bmp) => {
+          if (ctrl.signal.aborted) {
+            bmp.close()
+            return
+          }
+          if (readyBitmap) readyBitmap.close()
+          readyBitmap = bmp
+          if (!rafId) rafId = requestAnimationFrame(renderReady)
+        })
+        .catch(() => {
+          // ignore malformed frame chunk
+        })
+        .finally(() => {
+          decoding = false
+          if (pendingBlob && !ctrl.signal.aborted) pumpDecode()
+        })
+    }
+
+    const onFrame = (blob: Blob) => {
+      if (ctrl.signal.aborted) return
+      // Single-slot latest-frame buffer prevents queue buildup
+      pendingBlob = blob
+      pumpDecode()
+    }
+
+    const connect = async () => {
+      while (!ctrl.signal.aborted) {
+        try {
+          await streamMjpeg(streamId, ctrl.signal, onFrame, { quality })
+        } catch (err) {
+          if (ctrl.signal.aborted) return
+          if (err instanceof ApiError && err.status === 404) return
+        }
+        if (ctrl.signal.aborted) return
+        await new Promise<void>((resolve) => {
+          retryTimer = window.setTimeout(resolve, 400)
+        })
+      }
+    }
+    void connect()
+
+    return () => {
+      ctrl.abort()
+      pendingBlob = null
+      if (retryTimer !== undefined) clearTimeout(retryTimer)
+      if (rafId) cancelAnimationFrame(rafId)
+      if (readyBitmap) {
+        readyBitmap.close()
+        readyBitmap = null
+      }
+    }
+  }, [streamId, active, quality, pageVisible])
+
+  return <canvas ref={canvasRef} className="stream-video-canvas" />
+}
+
 function StreamStage({
   stream,
   snapshot,
   large = false,
+  paused = false,
   overlayOptions = DEFAULT_OVERLAY_OPTIONS,
   highlightedKey,
 }: {
   stream: Stream
   snapshot?: StreamSnapshot
   large?: boolean
+  paused?: boolean
   overlayOptions?: OverlayOptions
   highlightedKey?: string | null
 }) {
   const [size, setSize] = useState<{ w: number; h: number }>()
+  const [hasFrame, setHasFrame] = useState(false)
   useEffect(() => {
     setSize(undefined)
-  }, [stream.id])
+    setHasFrame(false)
+  }, [stream.id, stream.running])
 
-  const imgUrl = snapshot?.image ? `data:image/jpeg;base64,${snapshot.image}` : undefined
-  const fw = snapshot?.frame_width || size?.w || 0
-  const fh = snapshot?.frame_height || size?.h || 0
+  const handleFrameSize = useCallback((w: number, h: number) => {
+    setSize((prev) => (prev?.w === w && prev?.h === h ? prev : { w, h }))
+  }, [])
+
+  const fw = size?.w || snapshot?.frame_width || 0
+  const fh = size?.h || snapshot?.frame_height || 0
   const enriched = useMemo(
     () => (fw > 0 && fh > 0 ? enrichDetections(snapshot?.detections ?? [], fw, fh) : []),
     [snapshot?.detections, fw, fh],
@@ -457,21 +640,35 @@ function StreamStage({
     () => enriched.filter((d) => d.category === 'object').length,
     [enriched],
   )
-  const renderVectorOverlay = snapshot?.annotated !== true && fw > 0 && fh > 0
+  const renderVectorOverlay = hasFrame && fw > 0 && fh > 0
+  const videoFps = snapshot?.video_fps ? Math.round(snapshot.video_fps) : 0
 
   return (
     <div className="stream-stage" style={large ? { aspectRatio: '16 / 9', borderRadius: 10 } : undefined}>
-      {imgUrl ? (
+      {stream.running ? (
         <div className="stream-media-wrap">
-          <img
-            src={imgUrl}
-            alt={stream.name}
-            onLoad={(e) => {
-              const w = e.currentTarget.naturalWidth
-              const h = e.currentTarget.naturalHeight
-              if (w > 0 && h > 0) setSize((prev) => (prev?.w === w && prev?.h === h ? prev : { w, h }))
-            }}
+          <MjpegVideoCanvas
+            streamId={stream.id}
+            active={Boolean(stream.running) && !paused}
+            onFrameSize={handleFrameSize}
+            onHasFrame={setHasFrame}
           />
+          {!hasFrame && (
+            <div
+              style={{
+                position: 'absolute',
+                inset: 0,
+                display: 'grid',
+                placeItems: 'center',
+                pointerEvents: 'none',
+              }}
+            >
+              <div style={{ textAlign: 'center', color: '#64748b', display: 'grid', gap: 6, justifyItems: 'center' }}>
+                <Cctv style={{ width: 24, height: 24, opacity: 0.6 }} />
+                <small style={{ color: '#94a3b8' }}>等待首帧…</small>
+              </div>
+            </div>
+          )}
           {renderVectorOverlay && (
             <DetectionOverlay
               detections={enriched}
@@ -487,9 +684,7 @@ function StreamStage({
       ) : (
         <div style={{ textAlign: 'center', color: '#64748b', display: 'grid', gap: 6, justifyItems: 'center' }}>
           <Cctv style={{ width: 24, height: 24, opacity: 0.6 }} />
-          <small style={{ color: '#94a3b8' }}>
-            {stream.running ? '等待首帧…' : '已停止'}
-          </small>
+          <small style={{ color: '#94a3b8' }}>已停止</small>
         </div>
       )}
 
@@ -502,7 +697,7 @@ function StreamStage({
           <span className="stream-hud-pill mono">
             {snapshot.error
               ? snapshot.error
-              : `人体 ${personCount} · 物体 ${objectCount}${snapshot.latency_ms !== undefined ? ` · ${snapshot.latency_ms}ms` : ''} · ${snapshot.frames_sampled ?? 0}f`}
+              : `人体 ${personCount} · 物体 ${objectCount}${videoFps > 0 ? ` · ${videoFps}fps` : ''}${snapshot.latency_ms ? ` · 识别 ${Math.round(snapshot.latency_ms)}ms` : ''}`}
           </span>
         )}
       </div>
@@ -512,50 +707,24 @@ function StreamStage({
 
 function StreamCard({
   stream,
+  paused = false,
   onEdit,
   onExpand,
 }: {
   stream: Stream
+  paused?: boolean
   onEdit: (s: Stream) => void
   onExpand: (id: string) => void
 }) {
   const { data, refresh, notice } = useConsole()
-  const [snapshot, setSnapshot] = useState<StreamSnapshot>()
-
-  useEffect(() => {
-    if (!stream.running) {
-      setSnapshot(undefined)
-      return
-    }
-    const ctrl = new AbortController()
-    let timer: number | undefined
-    const delayMs = Math.max(180, Math.min(500, Math.round(1000 / Math.max(1, stream.fps || 2))))
-    const loop = async () => {
-      if (!document.hidden) {
-        try {
-          const snap = await getStreamSnapshot(stream.id, ctrl.signal, true)
-          if (!ctrl.signal.aborted) setSnapshot(snap)
-        } catch {
-          // ignore transient poll failures
-        }
-      }
-      if (!ctrl.signal.aborted) {
-        timer = window.setTimeout(() => void loop(), delayMs)
-      }
-    }
-    void loop()
-    return () => {
-      ctrl.abort()
-      if (timer !== undefined) clearTimeout(timer)
-    }
-  }, [stream.id, stream.running, stream.fps])
+  const snapshot = useStreamDetections(stream.id, Boolean(stream.running) && !paused)
 
   const algName = data.algorithms.find((a) => a.id === stream.algorithm_id)?.name ?? stream.algorithm_id
   const pipeName = data.pipelines.find((p) => p.id === stream.pipeline_id)?.name ?? stream.pipeline_id
 
   return (
     <article className="stream-card">
-      <StreamStage stream={stream} snapshot={snapshot} />
+      <StreamStage stream={stream} snapshot={snapshot} paused={paused} />
       <div className="stream-card-body">
         <div className="row-between">
           <div style={{ minWidth: 0 }}>
@@ -637,7 +806,7 @@ function StreamCard({
 
 function ExpandedStreamModal({ stream, close }: { stream: Stream; close: () => void }) {
   const { notice } = useConsole()
-  const [snapshot, setSnapshot] = useState<StreamSnapshot>()
+  const snapshot = useStreamDetections(stream.id, Boolean(stream.running))
   const [overlayOpts, setOverlayOpts] = useState<OverlayOptions>(DEFAULT_OVERLAY_OPTIONS)
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null)
 
@@ -655,34 +824,6 @@ function ExpandedStreamModal({ stream, close }: { stream: Stream; close: () => v
       notice(e instanceof Error ? e.message : String(e), 'error')
     }
   }
-
-  useEffect(() => {
-    if (!stream.running) {
-      setSnapshot(undefined)
-      return
-    }
-    const ctrl = new AbortController()
-    let timer: number | undefined
-    const delayMs = Math.max(100, Math.min(350, Math.round(1000 / Math.max(1, stream.fps || 2))))
-    const loop = async () => {
-      if (!document.hidden) {
-        try {
-          const snap = await getStreamSnapshot(stream.id, ctrl.signal, true)
-          if (!ctrl.signal.aborted) setSnapshot(snap)
-        } catch {
-          // ignore transient poll failures
-        }
-      }
-      if (!ctrl.signal.aborted) {
-        timer = window.setTimeout(() => void loop(), delayMs)
-      }
-    }
-    void loop()
-    return () => {
-      ctrl.abort()
-      if (timer !== undefined) clearTimeout(timer)
-    }
-  }, [stream.id, stream.running, stream.fps])
 
   const enriched = useMemo(() => {
     const fw = snapshot?.frame_width || 1280
@@ -854,6 +995,7 @@ export function Streams() {
               <StreamCard
                 key={s.id}
                 stream={s}
+                paused={expandedId === s.id}
                 onEdit={(target) => openEditor(target)}
                 onExpand={(id) => setExpandedId(id)}
               />

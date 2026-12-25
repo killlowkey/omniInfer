@@ -442,11 +442,17 @@ def decode(image: str) -> np.ndarray:
     return frame
 
 
-def encode(frame: np.ndarray, quality: int = 86) -> str:
-    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+def encode_jpeg_bytes(frame: np.ndarray, quality: int = 80) -> bytes:
+    ok, buf = cv2.imencode(
+        ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)]
+    )
     if not ok:
         raise ValueError("JPEG encoding failed")
-    return base64.b64encode(buf).decode()
+    return buf.tobytes()
+
+
+def encode(frame: np.ndarray, quality: int = 86) -> str:
+    return base64.b64encode(encode_jpeg_bytes(frame, quality)).decode()
 
 
 def extract_frame(data: Data, *, required: bool = True) -> np.ndarray | None:
@@ -889,6 +895,14 @@ class OnnxEngine(InferenceEngine):
         providers = _select_ort_providers(spec.device or "auto", available)
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if providers and providers[0] == "CPUExecutionProvider":
+            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            opts.inter_op_num_threads = 1
+            raw_threads = os.getenv("OMNI_ORT_INTRA_THREADS", "").strip()
+            if raw_threads.isdigit() and int(raw_threads) > 0:
+                opts.intra_op_num_threads = int(raw_threads)
+            else:
+                opts.intra_op_num_threads = max(1, min(2, (os.cpu_count() or 2) // 2))
         self.session: Any = ort.InferenceSession(
             str(model_path), sess_options=opts, providers=providers
         )
