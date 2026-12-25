@@ -19,12 +19,82 @@ fn check_kind(kind: &str) -> anyhow::Result<()> {
     ensure!(CONFIG.contains(&kind), "unknown resource");
     Ok(())
 }
-fn redact(kind: &str, mut v: Value) -> Value {
+pub(crate) fn validate_business_context(v: &mut Value) -> anyhow::Result<()> {
+    if let Some(tid) = v["tenant_id"].as_str() {
+        let trimmed = tid.trim().to_owned();
+        if trimmed.is_empty() {
+            v["tenant_id"] = Value::Null;
+        } else {
+            validate_slug(&trimmed)?;
+            v["tenant_id"] = json!(trimmed);
+        }
+    } else if !v["tenant_id"].is_null() {
+        anyhow::bail!("tenant_id must be a string");
+    }
+
+    if let Some(eid) = v["external_id"].as_str() {
+        let trimmed = eid.trim().to_owned();
+        if trimmed.is_empty() {
+            v["external_id"] = Value::Null;
+        } else {
+            ensure!(trimmed.len() <= 128, "external_id exceeds 128 characters");
+            v["external_id"] = json!(trimmed);
+        }
+    } else if !v["external_id"].is_null() {
+        anyhow::bail!("external_id must be a string");
+    }
+
+    if !v["metadata"].is_null() {
+        ensure!(v["metadata"].is_object(), "metadata must be a JSON object");
+        ensure!(
+            v["metadata"].to_string().len() <= 16_384,
+            "metadata exceeds 16 KB limit"
+        );
+    }
+    Ok(())
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("auth")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("cookie")
+}
+
+pub(crate) fn redact(kind: &str, mut v: Value) -> Value {
     if let Some(obj) = v.as_object_mut() {
         obj.remove("digest");
-        obj.remove("secret");
+        let has_secondary = obj
+            .remove("secondary_digest")
+            .and_then(|x| x.as_str().map(|s| !s.is_empty()))
+            .unwrap_or(false)
+            && obj
+                .get("secondary_expires_at")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > now();
+        if kind == "apps" {
+            obj.insert("has_secondary_key".into(), json!(has_secondary));
+        }
+        let has_secret = obj
+            .remove("secret")
+            .and_then(|x| x.as_str().map(|s| !s.is_empty()))
+            .unwrap_or(false);
+        if kind == "webhooks" {
+            obj.insert("has_secret".into(), json!(has_secret));
+            if let Some(headers) = obj.get_mut("headers").and_then(Value::as_object_mut) {
+                for (k, val) in headers.iter_mut() {
+                    if is_sensitive_header_name(k) && val.as_str().is_some_and(|s| !s.is_empty()) {
+                        *val = json!("***");
+                    }
+                }
+            }
+        }
         if kind == "deliveries" {
             obj.remove("payload");
+            obj.remove("target_override");
         }
     }
     v
@@ -169,19 +239,40 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
     field(v, "name")?;
     match kind {
         "apps" => {
+            validate_business_context(v)?;
             let scopes = v["scopes"].as_array().context("scopes")?;
             ensure!(
                 !scopes.is_empty()
-                    && scopes.iter().all(|s| matches!(
-                        s.as_str(),
-                        Some("chat" | "embed" | "kb" | "run" | "infer" | "jobs")
-                    )),
+                    && scopes
+                        .iter()
+                        .all(|s| s.as_str().is_some_and(auth::is_valid_scope)),
                 "invalid scope"
             );
             ensure!(
                 (1..=10000).contains(&v["qps"].as_u64().unwrap_or(0)),
                 "invalid qps"
             );
+            if v["disabled"].is_null() {
+                v["disabled"] = json!(false);
+            } else {
+                ensure!(v["disabled"].is_boolean(), "disabled must be a boolean");
+            }
+            for list_field in [
+                "allowed_models",
+                "allowed_algorithms",
+                "allowed_kbs",
+                "allowed_pipelines",
+            ] {
+                if !v[list_field].is_null() {
+                    let arr = v[list_field]
+                        .as_array()
+                        .with_context(|| format!("{list_field} must be a list"))?;
+                    ensure!(
+                        arr.iter().all(|item| item.is_string()),
+                        "{list_field} entries must be strings"
+                    );
+                }
+            }
             if let Some(hook) = v["callback_id"].as_str() {
                 if hook.trim().is_empty() {
                     v["callback_id"] = Value::Null;
@@ -191,6 +282,7 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
             }
         }
         "webhooks" => {
+            validate_business_context(v)?;
             validate_url(field(v, "url")?)?;
             ensure!(
                 matches!(
@@ -200,6 +292,44 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
                 "unknown webhook format"
             );
             ensure!(v["events"].is_array(), "events must be a list");
+            if v["enabled"].is_null() {
+                v["enabled"] = json!(true);
+            } else {
+                ensure!(v["enabled"].is_boolean(), "enabled must be a boolean");
+            }
+            if !v["timeout_sec"].is_null() {
+                let t = v["timeout_sec"].as_u64().context("invalid timeout_sec")?;
+                ensure!((3..=60).contains(&t), "timeout_sec must be 3..60");
+            }
+            if !v["max_attempts"].is_null() {
+                let m = v["max_attempts"].as_u64().context("invalid max_attempts")?;
+                ensure!((1..=12).contains(&m), "max_attempts must be 1..12");
+            }
+            if !v["headers"].is_null() {
+                let map = v["headers"]
+                    .as_object()
+                    .context("headers must be a JSON object")?;
+                ensure!(map.len() <= 32, "too many custom headers (max 32)");
+                for (k, val) in map {
+                    ensure!(
+                        !k.trim().is_empty() && !omni_webhook::is_reserved_header(k),
+                        "reserved or empty webhook header '{k}'"
+                    );
+                    ensure!(val.is_string(), "header '{k}' value must be a string");
+                }
+            }
+            if !v["filters"].is_null() {
+                let f = v["filters"]
+                    .as_object()
+                    .context("filters must be a JSON object")?;
+                if let Some(ms) = f.get("min_score").filter(|x| !x.is_null()) {
+                    let s = ms.as_f64().context("invalid filters.min_score")?;
+                    ensure!(
+                        s.is_finite() && (0.0..=1.0).contains(&s),
+                        "invalid filters.min_score"
+                    );
+                }
+            }
         }
         "pipelines" => {
             Graph::parse(v)?;
@@ -281,6 +411,7 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
             }
         }
         "streams" => {
+            validate_business_context(v)?;
             field(v, "url")?;
             app.db.get("pipelines", field(v, "pipeline_id")?)?;
             let detect_mode = v["detect_mode"]
@@ -396,14 +527,32 @@ pub async fn upsert(
         if kind == "models" && !old["deployed_on"].is_null() {
             v["deployed_on"] = old["deployed_on"].clone();
         }
-        if kind == "webhooks"
-            && (v["secret"].is_null()
-                || (v["secret"].as_str() == Some("") && v["clear_secret"] != true))
-        {
-            v["secret"] = old["secret"].clone();
+        if kind == "webhooks" {
+            if v["secret"].is_null()
+                || (v["secret"].as_str() == Some("") && v["clear_secret"] != true)
+            {
+                v["secret"] = old["secret"].clone();
+            }
+            if let (Some(new_h), Some(old_h)) =
+                (v["headers"].as_object_mut(), old["headers"].as_object())
+            {
+                for (k, val) in new_h.iter_mut() {
+                    if val.as_str() == Some("***")
+                        && let Some(prev) = old_h.get(k)
+                    {
+                        *val = prev.clone();
+                    }
+                }
+            }
         }
         if kind == "apps" {
             v["digest"] = old["digest"].clone();
+            if !old["secondary_digest"].is_null() {
+                v["secondary_digest"] = old["secondary_digest"].clone();
+            }
+            if !old["secondary_expires_at"].is_null() {
+                v["secondary_expires_at"] = old["secondary_expires_at"].clone();
+            }
             if !old["rotated_at"].is_null() {
                 v["rotated_at"] = old["rotated_at"].clone();
             }
@@ -534,6 +683,7 @@ pub async fn reload(State(app): State<App>) -> Api {
 }
 pub async fn test(
     State(app): State<App>,
+    axum::Extension(user): axum::Extension<auth::Principal>,
     Path(key): Path<String>,
     uri: axum::extract::OriginalUri,
     Json(input): Json<Value>,
@@ -546,6 +696,9 @@ pub async fn test(
     } else {
         "algorithms"
     };
+    if kind == "algorithms" {
+        user.enforce_allowlist("allowed_algorithms", &key)?;
+    }
     let spec = app.db.get(kind, &key)?;
     if kind == "models" {
         app.ensure_model_enabled(&spec)?;
@@ -728,15 +881,61 @@ pub async fn push(
         &json!({"id":id(),"event":"webhook.test","created":now(),"data":{"ok":true}}),
     )?))
 }
-pub async fn rotate_app(State(app): State<App>, Path(key): Path<String>) -> Api {
+#[derive(Deserialize, Default)]
+pub struct RotateAppBody {
+    #[serde(default)]
+    pub grace_period_sec: Option<u64>,
+}
+
+pub async fn rotate_app(
+    State(app): State<App>,
+    Path(key): Path<String>,
+    body: Option<Json<RotateAppBody>>,
+) -> Api {
     let mut item = app.db.get("apps", &key)?;
+    let grace = body
+        .and_then(|b| b.0.grace_period_sec)
+        .unwrap_or(86_400)
+        .min(30 * 86_400);
+    let ts = now();
+    if grace > 0 && item["digest"].as_str().is_some_and(|s| !s.is_empty()) {
+        item["secondary_digest"] = item["digest"].clone();
+        item["secondary_expires_at"] = json!(ts + grace);
+    } else if let Some(obj) = item.as_object_mut() {
+        obj.remove("secondary_digest");
+        obj.remove("secondary_expires_at");
+    }
     let api_key = format!("omni-{}", id());
     item["digest"] = json!(auth::hash(&api_key));
-    item["rotated_at"] = json!(now());
+    item["rotated_at"] = json!(ts);
     app.db.put("apps", &item)?;
     app.invalidate_app_cache();
     item["key"] = json!(api_key);
     Ok(Json(redact("apps", item)))
+}
+
+pub async fn app_usage(State(app): State<App>, Path(key): Path<String>) -> Api {
+    let item = app.db.get("apps", &key)?;
+    let _ = app.flush_usage();
+    let rows = app.db.query_app_usage(&key, 90)?;
+    Ok(Json(json!({
+        "app_id": key,
+        "name": item["name"],
+        "tenant_id": item["tenant_id"],
+        "qps": item["qps"],
+        "daily": rows,
+    })))
+}
+
+pub async fn retry_failed_deliveries(
+    State(app): State<App>,
+    body: Option<Json<open_api::RetryFailedBody>>,
+) -> Api {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let retried =
+        app.outbox
+            .retry_failed(req.webhook_id.as_deref(), None, req.limit.unwrap_or(100))?;
+    Ok(Json(json!({"ok": true, "retried": retried})))
 }
 pub async fn ping_node(State(app): State<App>, Path(key): Path<String>) -> Api {
     let node = app.db.get("nodes", &key)?;

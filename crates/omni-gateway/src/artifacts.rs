@@ -2,11 +2,98 @@ use super::*;
 use axum::body::Body;
 use axum::http::header;
 use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub fn sign_evidence_token(signing_key: &str, alert_id: &str, filename: &str, exp: u64) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(signing_key.as_bytes()).expect("any HMAC key length");
+    mac.update(format!("{alert_id}/{filename}:{exp}").as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn verify_evidence_token(
+    signing_key: &str,
+    alert_id: &str,
+    filename: &str,
+    exp: u64,
+    sig: &str,
+) -> bool {
+    if exp < now() {
+        return false;
+    }
+    let expected = sign_evidence_token(signing_key, alert_id, filename, exp);
+    auth::ct_eq(&expected, sig)
+}
+
+impl App {
+    pub fn sign_evidence_url(
+        &self,
+        alert_id: &str,
+        filename: &str,
+        ttl_sec: Option<u64>,
+    ) -> (String, u64) {
+        let ttl = ttl_sec
+            .unwrap_or(self.evidence_url_ttl_sec)
+            .clamp(60, 86_400);
+        let exp = now() + ttl;
+        let sig = sign_evidence_token(&self.evidence_signing_key, alert_id, filename, exp);
+        let rel = format!("/open/v1/evidence/{alert_id}/{filename}?exp={exp}&sig={sig}");
+        let full = match self.public_base_url.as_deref() {
+            Some(base) if !base.is_empty() => format!("{}{rel}", base.trim_end_matches('/')),
+            _ => rel,
+        };
+        (full, exp)
+    }
+
+    pub fn enrich_alert_evidence(&self, alert: &mut Value, ttl_sec: Option<u64>) {
+        let Some(alert_id) = alert["id"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let Some(ev) = alert["evidence"].as_object() else {
+            return;
+        };
+        if ev.is_empty() {
+            return;
+        }
+        let mut signed = serde_json::Map::new();
+        let mut exp_out = 0u64;
+        let sign_path = |raw: &str| -> Option<(String, u64)> {
+            let fname = raw.rsplit('/').next()?;
+            Some(self.sign_evidence_url(&alert_id, fname, ttl_sec))
+        };
+        for key in ["full", "annotated", "strip"] {
+            if let Some(raw) = ev.get(key).and_then(Value::as_str)
+                && let Some((url, exp)) = sign_path(raw)
+            {
+                signed.insert(key.into(), json!(url));
+                exp_out = exp;
+            }
+        }
+        if let Some(crops) = ev.get("crops").and_then(Value::as_array) {
+            let mut crop_urls = Vec::new();
+            for c in crops {
+                if let Some(raw) = c.as_str()
+                    && let Some((url, exp)) = sign_path(raw)
+                {
+                    crop_urls.push(json!(url));
+                    exp_out = exp;
+                }
+            }
+            if !crop_urls.is_empty() {
+                signed.insert("crops".into(), Value::Array(crop_urls));
+            }
+        }
+        if !signed.is_empty() {
+            signed.insert("expires_at".into(), json!(exp_out));
+            alert["evidence_urls"] = Value::Object(signed);
+        }
+    }
+}
 
 pub const MAX_WEIGHT_BYTES: usize = 512 * 1024 * 1024;
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -441,8 +528,13 @@ async fn stream_file_response(
 
 pub async fn serve_evidence(
     State(app): State<App>,
+    axum::Extension(principal): axum::Extension<auth::Principal>,
     Path((alert_id, filename)): Path<(String, String)>,
 ) -> Result<Response, Error> {
+    if !principal.is_admin() && principal.id != auth::SIGNED_EVIDENCE_PRINCIPAL {
+        let alert = app.db.get("alerts", &alert_id)?;
+        principal.enforce_tenant(alert["tenant_id"].as_str())?;
+    }
     let path = app.artifacts.evidence_path(&alert_id, &filename)?;
     let content_type = if filename.ends_with(".png") {
         "image/png"

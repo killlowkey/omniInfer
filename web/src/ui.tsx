@@ -218,6 +218,14 @@ export const SCOPE_META: Record<string, { label: string }> = {
   infer: { label: '算法调用' },
   run: { label: '同步流程' },
   jobs: { label: '异步任务' },
+  'streams:read': { label: '视频流查看' },
+  'streams:write': { label: '视频流管控' },
+  'devices:read': { label: '设备查看' },
+  'devices:write': { label: '设备与云台' },
+  'alerts:read': { label: '告警与证据' },
+  'alerts:write': { label: '告警复核回写' },
+  'webhooks:manage': { label: '回调通道管理' },
+  'events:read': { label: '实时事件流' },
 }
 
 export function eventLabel(name: string) {

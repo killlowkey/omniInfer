@@ -285,6 +285,7 @@ pub async fn upsert(State(app): State<App>, Json(mut v): Json<Value>) -> Api {
     if !v.is_object() {
         return Err(anyhow::anyhow!("object expected").into());
     }
+    admin::validate_business_context(&mut v)?;
     let protocol = field(&v, "protocol")?.to_ascii_lowercase();
     check(
         matches!(protocol.as_str(), "onvif" | "gb28181"),
@@ -745,6 +746,9 @@ pub async fn bind_channels(
             "pipeline_id": pipeline_id,
             "engine": algo["engine"].clone(),
             "region": region,
+            "tenant_id": dev["tenant_id"].clone(),
+            "external_id": dev["external_id"].clone(),
+            "metadata": dev["metadata"].clone(),
             "mode": "realtime",
             "fps": fps,
             "threshold": threshold,

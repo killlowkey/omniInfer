@@ -608,7 +608,7 @@ select {
 
 .rail-quick-row {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -629,25 +629,6 @@ select {
   background: var(--surface-2);
   border-color: var(--sep-strong);
   color: var(--ink-strong);
-}
-
-.rail-key-pill {
-  width: 100%;
-  min-height: 36px;
-  padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid var(--sep);
-  background: var(--surface);
-  color: var(--ink);
-  justify-content: flex-start;
-  font-size: 12.5px;
-  font-weight: 500;
-  gap: 8px;
-}
-
-.rail-key-pill:hover {
-  background: var(--surface-2);
-  border-color: var(--sep-strong);
 }
 
 /* Bailian-signature pill collapse grab handle on right border */
@@ -713,11 +694,6 @@ select {
 
 .rail.collapsed .rail-quick-row {
   grid-template-columns: 1fr;
-}
-
-.rail.collapsed .rail-key-pill {
-  justify-content: center;
-  padding: 0;
 }
 
 .shell-main {
@@ -4713,11 +4689,7 @@ dialog.modal::backdrop {
     padding: 9px 11px;
   }
   .rail.collapsed .rail-quick-row {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-  .rail.collapsed .rail-key-pill {
-    justify-content: flex-start;
-    padding: 0 12px;
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
   }
   .rail-close,
   .mobile-menu-btn {

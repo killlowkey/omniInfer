@@ -1,23 +1,35 @@
 use super::*;
+use axum::Extension;
 use axum::response::sse::{Event, Sse};
 use futures_util::StreamExt;
 use omni_core::{UnifiedChatRequest, UnifiedChatResponse};
+use omni_storage::AppUsageDelta;
 use std::convert::Infallible;
 
-pub async fn models(State(app): State<App>) -> Api {
+pub async fn models(State(app): State<App>, Extension(user): Extension<auth::Principal>) -> Api {
     let list = app
         .db
         .list("models")?
         .into_iter()
         .filter(|m| !app.is_model_disabled(m))
+        .filter(|m| {
+            m["id"]
+                .as_str()
+                .is_some_and(|mid| user.enforce_allowlist("allowed_models", mid).is_ok())
+        })
         .map(|m| {
             json!({"id":m["id"],"object":"model","created":m["created"].as_u64().unwrap_or_default(),"owned_by":"omni"})
         })
         .collect::<Vec<_>>();
     Ok(Json(json!({"object":"list","data":list})))
 }
-pub async fn embed(State(app): State<App>, Json(v): Json<Value>) -> Api {
+pub async fn embed(
+    State(app): State<App>,
+    Extension(user): Extension<auth::Principal>,
+    Json(v): Json<Value>,
+) -> Api {
     let model = field(&v, "model")?;
+    user.enforce_allowlist("allowed_models", model)?;
     let texts: Vec<String> = if let Some(s) = v["input"].as_str() {
         vec![s.to_owned()]
     } else {
@@ -46,11 +58,13 @@ fn chunk(model: &str, mid: &str, delta: Value, stop: Value) -> Event {
 }
 pub async fn chat(
     State(app): State<App>,
+    Extension(user): Extension<auth::Principal>,
     uri: axum::extract::OriginalUri,
     Json(v): Json<Value>,
 ) -> Result<Response, Error> {
-    let anth = uri.path() == "/v1/messages";
+    let anth = uri.path().ends_with("/messages");
     let req = UnifiedChatRequest::parse(&v)?;
+    user.enforce_allowlist("allowed_models", &req.model)?;
     let response = app.chat(json!(req)).await?;
     let mid = format!("{}{}", if anth { "msg_" } else { "chatcmpl-" }, id());
     let model = req.model;
@@ -60,6 +74,17 @@ pub async fn chat(
             .await
             .context("invalid worker response")
             .map_err(Error::upstream)?;
+        if !user.is_admin() {
+            app.record_usage(
+                &user.id,
+                "chat",
+                AppUsageDelta {
+                    input_tokens: output.input_tokens,
+                    output_tokens: output.output_tokens,
+                    ..Default::default()
+                },
+            );
+        }
         return Ok(Json(output.render(&model, &mid, anth)).into_response());
     }
     let stream = async_stream::stream! {

@@ -20,6 +20,12 @@ fn build_alert_search_text(alert: &Value) -> String {
     if let Some(s) = extract_str(alert, "stream_id") {
         parts.push(s.to_owned());
     }
+    if let Some(s) = extract_str(alert, "external_id") {
+        parts.push(format!("外部ID:{s}"));
+    }
+    if let Some(s) = extract_str(alert, "stream_external_id") {
+        parts.push(format!("点位外部ID:{s}"));
+    }
     if let Some(s) = extract_str(alert, "pipeline_id") {
         parts.push(format!("流程:{s}"));
     }
@@ -163,12 +169,44 @@ impl App {
             evidence.insert("crops".into(), Value::Array(crop_urls));
         }
 
-        let stream_name = stream_id
+        let stream_row = stream_id
             .as_deref()
-            .and_then(|sid| self.db.get("streams", sid).ok())
+            .and_then(|sid| self.db.get("streams", sid).ok());
+        let stream_name = stream_row
+            .as_ref()
             .and_then(|s| s["name"].as_str().map(str::to_owned))
             .or_else(|| extract_str(input, "stream_name").map(str::to_owned))
             .or_else(|| stream_id.clone());
+        let tenant_id = extract_str(input, "tenant_id")
+            .or_else(|| extract_str(raw_result, "tenant_id"))
+            .or_else(|| {
+                stream_row
+                    .as_ref()
+                    .and_then(|s| extract_str(s, "tenant_id"))
+            })
+            .map(str::to_owned);
+        let external_id = extract_str(input, "external_id")
+            .or_else(|| extract_str(raw_result, "external_id"))
+            .map(str::to_owned);
+        let stream_external_id = extract_str(input, "stream_external_id")
+            .or_else(|| {
+                stream_row
+                    .as_ref()
+                    .and_then(|s| extract_str(s, "external_id"))
+            })
+            .map(str::to_owned);
+        let region = extract_str(input, "region")
+            .or_else(|| stream_row.as_ref().and_then(|s| extract_str(s, "region")))
+            .map(str::to_owned);
+        let metadata = if input["metadata"].is_object() {
+            input["metadata"].clone()
+        } else if let Some(sr) = stream_row.as_ref()
+            && sr["metadata"].is_object()
+        {
+            sr["metadata"].clone()
+        } else {
+            Value::Null
+        };
 
         let detections = raw_result["detections"]
             .as_array()
@@ -245,12 +283,17 @@ impl App {
         };
 
         let created = now();
-        let alert = json!({
+        let mut alert = json!({
             "id": alert_id,
             "run_id": run_id,
             "pipeline_id": pipeline_id,
             "stream_id": stream_id,
             "stream_name": stream_name,
+            "tenant_id": tenant_id,
+            "external_id": external_id,
+            "stream_external_id": stream_external_id,
+            "region": region,
+            "metadata": metadata,
             "created": created,
             "triage_result": triage_result,
             "status": initial_status,
@@ -270,6 +313,7 @@ impl App {
         });
 
         self.db.put("alerts", &alert)?;
+        self.enrich_alert_evidence(&mut alert, None);
 
         // Update funnel counters
         self.db.count("alerts_screened")?;
@@ -317,12 +361,17 @@ impl App {
             "created": created,
             "data": {
                 "alert_id": alert_id,
+                "tenant_id": tenant_id,
+                "external_id": external_id,
+                "stream_external_id": stream_external_id,
+                "region": region,
                 "triage_result": triage_result,
                 "status": initial_status,
                 "risk_level": risk_level,
                 "stream_id": stream_id,
                 "stream_name": stream_name,
                 "pipeline_id": pipeline_id,
+                "evidence_urls": alert["evidence_urls"].clone(),
             }
         }));
 
@@ -348,6 +397,14 @@ pub async fn list_alerts(State(app): State<App>, Query(q): Query<HashMap<String,
         .get("risk_level")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
+    let tenant_id = q
+        .get("tenant_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let external_id = q
+        .get("external_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
     let keyword = q
         .get("q")
         .map(|s| s.trim().to_ascii_lowercase())
@@ -363,7 +420,7 @@ pub async fn list_alerts(State(app): State<App>, Query(q): Query<HashMap<String,
         .unwrap_or(24)
         .clamp(1, 200);
 
-    let all = app.db.list_limit("alerts", 2000)?;
+    let all = app.db.list_limit("alerts", 5000)?;
     let filtered: Vec<Value> = all
         .into_iter()
         .filter(|a| {
@@ -392,6 +449,17 @@ pub async fn list_alerts(State(app): State<App>, Query(q): Query<HashMap<String,
             {
                 return false;
             }
+            if let Some(tid) = tenant_id
+                && a["tenant_id"].as_str() != Some(tid)
+            {
+                return false;
+            }
+            if let Some(eid) = external_id
+                && a["external_id"].as_str() != Some(eid)
+                && a["stream_external_id"].as_str() != Some(eid)
+            {
+                return false;
+            }
             if let Some(ref kw) = keyword {
                 let hay = build_alert_search_text(a).to_ascii_lowercase();
                 if !hay.contains(kw) {
@@ -404,7 +472,10 @@ pub async fn list_alerts(State(app): State<App>, Query(q): Query<HashMap<String,
 
     let total = filtered.len();
     let offset = (page - 1).saturating_mul(page_size);
-    let items: Vec<Value> = filtered.into_iter().skip(offset).take(page_size).collect();
+    let mut items: Vec<Value> = filtered.into_iter().skip(offset).take(page_size).collect();
+    for item in &mut items {
+        app.enrich_alert_evidence(item, None);
+    }
 
     Ok(Json(json!({
         "items": items,
@@ -415,12 +486,27 @@ pub async fn list_alerts(State(app): State<App>, Query(q): Query<HashMap<String,
 }
 
 pub async fn get_alert(State(app): State<App>, Path(alert_id): Path<String>) -> Api {
-    Ok(Json(app.db.get("alerts", &alert_id)?))
+    let mut alert = app.db.get("alerts", &alert_id)?;
+    app.enrich_alert_evidence(&mut alert, None);
+    Ok(Json(alert))
 }
 
 pub async fn alert_stats(State(app): State<App>) -> Api {
-    let alerts = app.db.list_limit("alerts", 2000)?;
-    let metrics = app.db.metrics()?;
+    alert_stats_for_tenant(&app, None)
+}
+
+pub(crate) fn alert_stats_for_tenant(app: &App, tenant_id: Option<&str>) -> Api {
+    let alerts: Vec<Value> = app
+        .db
+        .list_limit("alerts", 5000)?
+        .into_iter()
+        .filter(|a| tenant_id.is_none_or(|t| a["tenant_id"].as_str() == Some(t)))
+        .collect();
+    let metrics = if tenant_id.is_none() {
+        app.db.metrics()?
+    } else {
+        json!({})
+    };
 
     let mut screened = 0u64;
     let mut vlm_reviewed = 0u64;
@@ -572,10 +658,18 @@ pub async fn triage_alert(
     let _ = app.index_alert_record(&alert);
     let _ = app.emit(
         "alert.triaged",
-        json!({"alert_id": alert_id, "verdict": verdict}),
+        json!({
+            "alert_id": alert_id,
+            "verdict": verdict,
+            "tenant_id": alert["tenant_id"].clone(),
+            "external_id": alert["external_id"].clone(),
+            "stream_id": alert["stream_id"].clone(),
+            "stream_external_id": alert["stream_external_id"].clone(),
+        }),
         None,
     );
 
+    app.enrich_alert_evidence(&mut alert, None);
     Ok(Json(alert))
 }
 
@@ -639,6 +733,10 @@ pub struct SearchAlertsBody {
     pub triage_result: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub external_id: Option<String>,
 }
 
 pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlertsBody>) -> Api {
@@ -684,6 +782,20 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
         {
             continue;
         }
+        if let Some(ref tid) = body.tenant_id
+            && !tid.is_empty()
+            && alert["tenant_id"].as_str() != Some(tid.as_str())
+        {
+            continue;
+        }
+        if let Some(ref eid) = body.external_id
+            && !eid.is_empty()
+            && alert["external_id"].as_str() != Some(eid.as_str())
+            && alert["stream_external_id"].as_str() != Some(eid.as_str())
+        {
+            continue;
+        }
+        app.enrich_alert_evidence(&mut alert, None);
         alert["search_score"] = hit["score"].clone();
         alert["matched_snippet"] = hit["content"].clone();
         results.push(alert);

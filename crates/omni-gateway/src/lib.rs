@@ -1,5 +1,6 @@
 mod admin;
 mod alerts;
+mod app_requests;
 mod artifacts;
 mod auth;
 mod cluster;
@@ -7,8 +8,10 @@ mod devices;
 mod dispatch;
 mod flows;
 mod flywheel;
+mod idempotency;
 pub mod logging;
 mod logs_api;
+mod open_api;
 mod protocol;
 mod reconciler;
 mod spec;
@@ -19,14 +22,14 @@ use anyhow::{Context, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderName, HeaderValue, StatusCode},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
 use omni_core::{field, id, now};
 use omni_scheduler::ShardedStreamRegistry;
-use omni_storage::{MetadataStore, Sqlite};
+use omni_storage::{AppUsageDelta, MetadataStore, Sqlite};
 use omni_webhook::Outbox;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,6 +42,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, broadcast};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::Instrument;
 
 type Api = Result<Json<Value>, Error>;
@@ -183,14 +187,19 @@ async fn request_trace(req: Request, next: Next) -> Response {
 #[derive(Clone)]
 pub struct App {
     db: Sqlite,
-    admin: String,
     worker: String,
+    session_ttl_sec: u64,
+    public_base_url: Option<String>,
+    evidence_signing_key: String,
+    evidence_url_ttl_sec: u64,
     client: reqwest::Client,
     stream_client: reqwest::Client,
     outbox: Outbox,
     bg_started: Arc<AtomicBool>,
     events: broadcast::Sender<Value>,
     buckets: Arc<Mutex<HashMap<String, auth::Bucket>>>,
+    login_buckets: Arc<Mutex<HashMap<String, auth::Bucket>>>,
+    usage_buffer: Arc<Mutex<HashMap<(String, String), AppUsageDelta>>>,
     app_cache: AppCache,
     stream_lock: Arc<tokio::sync::Mutex<()>>,
     bg_semaphore: Arc<Semaphore>,
@@ -204,20 +213,66 @@ pub struct App {
     started_at: u64,
 }
 impl App {
-    pub fn new(path: &str, admin: String, worker: String) -> anyhow::Result<Self> {
-        Self::new_with_logs(path, admin, worker, logging::LogHub::default())
+    pub fn new(path: &str, admin_password: String, worker: String) -> anyhow::Result<Self> {
+        Self::new_with_logs(
+            path,
+            "admin".into(),
+            admin_password,
+            worker,
+            logging::LogHub::default(),
+        )
     }
     pub fn new_with_logs(
         path: &str,
-        admin: String,
+        admin_user: String,
+        admin_password: String,
         worker: String,
         logs: logging::LogHub,
     ) -> anyhow::Result<Self> {
+        let admin_user = admin_user.trim().to_owned();
         ensure!(
-            !admin.trim().is_empty() && !worker.trim().is_empty() && admin != worker,
-            "distinct credentials required"
+            !admin_user.is_empty()
+                && !admin_password.trim().is_empty()
+                && !worker.trim().is_empty(),
+            "admin_user, admin_password and worker token are required"
         );
         let db = Sqlite::open(path)?;
+        let salt = id();
+        let pw_hash = auth::hash_password(&admin_password, &salt);
+        let _ = db.ensure_admin_user(&admin_user, &salt, &pw_hash, now())?;
+
+        let evidence_signing_key = std::env::var("OMNI_EVIDENCE_SIGNING_KEY")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                if let Ok(row) = db.get("meta", "evidence_signing_key")
+                    && let Some(k) = row["key"].as_str().filter(|s| !s.is_empty())
+                {
+                    return k.to_owned();
+                }
+                let generated = format!("evk_{}{}", id(), id());
+                let _ = db.put(
+                    "meta",
+                    &json!({"id": "evidence_signing_key", "key": generated, "created": now()}),
+                );
+                generated
+            });
+        let public_base_url = std::env::var("OMNI_PUBLIC_BASE_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_owned())
+            .filter(|v| !v.is_empty());
+        let evidence_url_ttl_sec = std::env::var("OMNI_EVIDENCE_URL_TTL_SEC")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(3600)
+            .clamp(60, 86_400);
+        let session_ttl_sec = std::env::var("OMNI_SESSION_TTL_SEC")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(86_400)
+            .clamp(300, 30 * 86_400);
+
         let artifacts = artifacts::ArtifactStore::new(path)?;
         let vlm_concurrency = std::env::var("OMNI_VLM_CONCURRENCY")
             .ok()
@@ -228,8 +283,11 @@ impl App {
             outbox: Outbox::new(db.clone()),
             bg_started: Arc::new(AtomicBool::new(false)),
             db,
-            admin,
             worker,
+            session_ttl_sec,
+            public_base_url,
+            evidence_signing_key,
+            evidence_url_ttl_sec,
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(4))
@@ -242,6 +300,8 @@ impl App {
                 .build()?,
             events: broadcast::channel(256).0,
             buckets: Default::default(),
+            login_buckets: Default::default(),
+            usage_buffer: Default::default(),
             app_cache: Arc::new(RwLock::new((0, None))),
             stream_lock: Default::default(),
             bg_semaphore: Arc::new(Semaphore::new(32)),
@@ -414,6 +474,7 @@ impl App {
         &self.logs
     }
     pub fn flush_counters(&self) -> anyhow::Result<()> {
+        let _ = self.flush_usage();
         self.db.flush_counters()
     }
     pub(crate) fn invalidate_app_cache(&self) {
@@ -589,6 +650,26 @@ impl App {
             .layer(DefaultBodyLimit::max(artifacts::MAX_WEIGHT_BYTES))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::guard));
         let protected = Router::new()
+            .route("/api/v1/auth/me", get(auth::me))
+            .route("/api/v1/auth/password", post(auth::change_password))
+            .route("/api/v1/chat/completions", post(protocol::chat))
+            .route("/api/v1/messages", post(protocol::chat))
+            .route("/api/v1/embeddings", post(protocol::embed))
+            .route("/api/v1/jobs", post(flows::job))
+            .route("/api/v1/app-requests", get(app_requests::list_requests))
+            .route(
+                "/api/v1/app-requests/{id}/approve",
+                post(app_requests::approve_request),
+            )
+            .route(
+                "/api/v1/app-requests/{id}/reject",
+                post(app_requests::reject_request),
+            )
+            .route("/api/v1/apps/{id}/usage", get(admin::app_usage))
+            .route(
+                "/api/v1/deliveries/retry-failed",
+                post(admin::retry_failed_deliveries),
+            )
             .route("/api/v1/bootstrap", get(cluster::bootstrap))
             .route(
                 "/api/v1/evidence/{alert_id}/{filename}",
@@ -712,24 +793,159 @@ impl App {
                 "/internal/artifacts/plugins/{name}",
                 get(artifacts::download_plugin),
             )
+            .route("/open/v1/usage", get(open_api::my_usage))
             .route("/open/v1/kb/{id}/search", post(flows::search))
             .route("/open/v1/algorithms/{id}/infer", post(admin::test))
             .route("/open/v1/pipelines/{id}/run", post(flows::run))
-            .route("/open/v1/jobs", post(flows::job))
+            .route("/open/v1/jobs", get(open_api::list_jobs).post(flows::job))
             .route("/open/v1/jobs/{id}", get(flows::status))
+            .route(
+                "/open/v1/streams",
+                get(open_api::list_streams).post(open_api::upsert_stream),
+            )
+            .route("/open/v1/streams/page", get(open_api::streams_page))
+            .route(
+                "/open/v1/streams/multiplex",
+                post(open_api::stream_multiplex),
+            )
+            .route(
+                "/open/v1/streams/{id}",
+                get(open_api::get_stream)
+                    .put(open_api::update_stream)
+                    .delete(open_api::delete_stream),
+            )
+            .route("/open/v1/streams/{id}/start", post(open_api::stream_action))
+            .route("/open/v1/streams/{id}/stop", post(open_api::stream_action))
+            .route(
+                "/open/v1/streams/{id}/snapshot",
+                get(open_api::stream_snapshot),
+            )
+            .route("/open/v1/streams/{id}/mjpeg", get(open_api::stream_mjpeg))
+            .route("/open/v1/streams/{id}/events", get(open_api::stream_events))
+            .route(
+                "/open/v1/devices",
+                get(open_api::list_devices).post(open_api::upsert_device),
+            )
+            .route(
+                "/open/v1/devices/{id}",
+                get(open_api::get_device).delete(open_api::delete_device),
+            )
+            .route("/open/v1/devices/{id}/sync", post(open_api::sync_device))
+            .route("/open/v1/devices/{id}/ptz", post(open_api::ptz_device))
+            .route(
+                "/open/v1/devices/{id}/channels/bind",
+                post(open_api::bind_device_channels),
+            )
+            .route("/open/v1/alerts", get(open_api::list_alerts))
+            .route("/open/v1/alerts/stats", get(open_api::alert_stats))
+            .route("/open/v1/alerts/search", post(open_api::search_alerts))
+            .route("/open/v1/alerts/batch-triage", post(open_api::batch_triage))
+            .route("/open/v1/alerts/{id}", get(open_api::get_alert))
+            .route("/open/v1/alerts/{id}/triage", post(open_api::triage_alert))
+            .route(
+                "/open/v1/alerts/{id}/evidence-urls",
+                post(open_api::sign_alert_evidence),
+            )
+            .route(
+                "/open/v1/evidence/{alert_id}/{filename}",
+                get(artifacts::serve_evidence),
+            )
+            .route(
+                "/open/v1/webhooks",
+                get(open_api::list_webhooks).post(open_api::upsert_webhook),
+            )
+            .route("/open/v1/webhooks/{id}", delete(open_api::delete_webhook))
+            .route("/open/v1/webhooks/{id}/test", post(open_api::test_webhook))
+            .route("/open/v1/deliveries", get(open_api::list_deliveries))
+            .route(
+                "/open/v1/deliveries/{id}/retry",
+                post(open_api::retry_delivery),
+            )
+            .route(
+                "/open/v1/deliveries/retry-failed",
+                post(open_api::retry_failed_deliveries),
+            )
+            .route("/open/v1/events/stream", get(open_api::events_stream))
             .route("/v1/models", get(protocol::models))
             .route("/v1/embeddings", post(protocol::embed))
             .route("/v1/chat/completions", post(protocol::chat))
             .route("/v1/messages", post(protocol::chat))
             .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::guard));
+        let cors = build_cors_layer();
         weights
             .merge(protected)
+            .route("/api/v1/auth/login", post(auth::login))
+            .route("/api/v1/auth/logout", post(auth::logout))
+            .route("/open/v1/apps/apply", post(app_requests::apply_app))
+            .route("/open/v1/apps/claim", post(app_requests::claim_app))
             .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
             .route("/metrics", get(cluster::prometheus_metrics))
             .route("/openapi.json", get(spec::openapi))
             .fallback_service(tower_http::services::ServeDir::new(web))
+            .layer(cors)
             .layer(middleware::from_fn(request_trace))
             .with_state(self)
     }
+}
+
+fn build_cors_layer() -> CorsLayer {
+    let methods = [
+        Method::GET,
+        Method::POST,
+        Method::PUT,
+        Method::DELETE,
+        Method::OPTIONS,
+    ];
+    let allow_headers = [
+        header::AUTHORIZATION,
+        header::CONTENT_TYPE,
+        HeaderName::from_static("x-api-key"),
+        HeaderName::from_static("idempotency-key"),
+        HeaderName::from_static("x-request-id"),
+        HeaderName::from_static("anthropic-version"),
+    ];
+    let expose_headers = [
+        HeaderName::from_static("x-request-id"),
+        HeaderName::from_static("x-ratelimit-limit"),
+        HeaderName::from_static("x-ratelimit-remaining"),
+        HeaderName::from_static("x-ratelimit-reset"),
+        header::RETRY_AFTER,
+        HeaderName::from_static("idempotency-replayed"),
+    ];
+    let raw = std::env::var("OMNI_CORS_ORIGINS").unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(methods)
+            .allow_headers(allow_headers)
+            .expose_headers(expose_headers);
+    }
+    let origins: Vec<HeaderValue> = if !trimmed.is_empty() {
+        trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| HeaderValue::from_str(s).ok())
+            .collect()
+    } else {
+        [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ]
+        .into_iter()
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect()
+    };
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_credentials(true)
+        .allow_methods(methods)
+        .allow_headers(allow_headers)
+        .expose_headers(expose_headers)
 }

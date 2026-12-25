@@ -31,17 +31,18 @@ async fn main() -> anyhow::Result<()> {
 
     let bind = config("OMNI_BIND", "127.0.0.1:8080");
     let address: std::net::SocketAddr = bind.parse()?;
-    let admin = config("OMNI_ADMIN_KEY", "local-admin").trim().to_owned();
+    let admin_user = config("OMNI_ADMIN_USER", "admin").trim().to_owned();
+    let admin_password = config("OMNI_ADMIN_PASSWORD", "admin123").trim().to_owned();
     let worker = config("OMNI_WORKER_TOKEN", "local-worker")
         .trim()
         .to_owned();
     ensure!(
-        address.ip().is_loopback() || (admin.len() >= 24 && worker.len() >= 24),
-        "set non-default OMNI_ADMIN_KEY and OMNI_WORKER_TOKEN (24+ characters)"
+        address.ip().is_loopback() || (admin_password.len() >= 12 && worker.len() >= 24),
+        "set non-default OMNI_ADMIN_PASSWORD (12+ chars) and OMNI_WORKER_TOKEN (24+ chars) on non-loopback bind"
     );
     let db_path = config("OMNI_DB", "omni.sqlite");
     let web_dir = config("OMNI_WEB", "web/dist");
-    let app = App::new_with_logs(&db_path, admin, worker, logs.clone())?;
+    let app = App::new_with_logs(&db_path, admin_user, admin_password, worker, logs.clone())?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!(
         %address,

@@ -171,7 +171,8 @@ def services(env: dict[str, str], with_vite: bool = False):
 
 def _wait_ready(
     server_url: str,
-    admin_key: str,
+    admin_user: str,
+    admin_password: str,
     processes: list[subprocess.Popen[bytes]],
     timeout: float = 30.0,
 ) -> tuple[bool, bool]:
@@ -179,6 +180,7 @@ def _wait_ready(
     deadline = time.monotonic() + timeout
     server_ok = False
     worker_ok = False
+    session_cookie = ""
     while time.monotonic() < deadline:
         if any(p.poll() is not None for p in processes):
             break
@@ -189,11 +191,25 @@ def _wait_ready(
                         server_ok = True
             except (URLError, OSError):
                 pass
-        if server_ok and not worker_ok:
+        if server_ok and not session_cookie:
+            try:
+                login_req = Request(
+                    f"{probe_url}/api/v1/auth/login",
+                    data=json.dumps({"username": admin_user, "password": admin_password}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(login_req, timeout=2) as r:
+                    sc = r.headers.get("Set-Cookie") or ""
+                    if "omni_session=" in sc:
+                        session_cookie = sc.split(";", 1)[0]
+            except (URLError, OSError, ValueError):
+                pass
+        if server_ok and session_cookie and not worker_ok:
             try:
                 req = Request(
                     f"{probe_url}/api/v1/nodes",
-                    headers={"Authorization": f"Bearer {admin_key}"},
+                    headers={"Cookie": session_cookie},
                 )
                 with urlopen(req, timeout=2) as r:
                     nodes = json.load(r)
@@ -209,7 +225,8 @@ def _wait_ready(
 def _print_banner(
     server_url: str,
     worker_url: str,
-    admin_key: str,
+    admin_user: str,
+    admin_password: str,
     log_dir: str,
     with_vite: bool,
     worker_ok: bool,
@@ -226,7 +243,7 @@ def _print_banner(
         flush=True,
     )
     print(f"  OpenAPI 文档      : {server_url}/openapi.json", flush=True)
-    print(f"  本地管理密钥      : {admin_key}", flush=True)
+    print(f"  管理员登录账号    : {admin_user} / {admin_password}", flush=True)
     if log_dir:
         print(f"  系统日志目录      : {log_dir}", flush=True)
     print(f"{line}", flush=True)
@@ -268,16 +285,18 @@ def cmd_run(with_vite: bool = False) -> None:
         ).rstrip("/")
     worker_url = env.get("OMNI_WORKER_URL", default_worker_url).rstrip("/")
     env.setdefault("OMNI_WORKER_URL", worker_url)
-    admin_key = env.get("OMNI_ADMIN_KEY", "local-admin")
+    admin_user = env.get("OMNI_ADMIN_USER", "admin")
+    admin_password = env.get("OMNI_ADMIN_PASSWORD", "admin123")
 
     try:
         with services(env, with_vite=with_vite) as processes:
-            server_ok, worker_ok = _wait_ready(server_url, admin_key, processes)
+            server_ok, worker_ok = _wait_ready(server_url, admin_user, admin_password, processes)
             if server_ok:
                 _print_banner(
                     server_url,
                     worker_url,
-                    admin_key,
+                    admin_user,
+                    admin_password,
                     env.get("OMNI_LOG_DIR", ""),
                     with_vite,
                     worker_ok,

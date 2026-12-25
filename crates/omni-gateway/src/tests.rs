@@ -7,7 +7,38 @@ async fn serve(router: Router) -> String {
     url
 }
 fn new_app() -> App {
-    App::new(":memory:", "admin".into(), "worker".into()).unwrap()
+    App::new(":memory:", "admin123".into(), "worker".into()).unwrap()
+}
+
+fn admin_cookie(app: &App) -> String {
+    let raw = format!("omnisess_test_{}", id());
+    let ts = now();
+    app.db
+        .create_session(&auth::hash(&raw), "admin", ts, ts + 3600)
+        .unwrap();
+    format!("{}={raw}", auth::SESSION_COOKIE_NAME)
+}
+
+fn test_app_key(app: &App, scopes: &[&str], tenant_id: Option<&str>) -> String {
+    let key = format!("omni-test-{}", id());
+    let app_id = format!("app-{}", &id()[..8]);
+    app.db
+        .put(
+            "apps",
+            &json!({
+                "id": app_id,
+                "name": "test-app",
+                "digest": auth::hash(&key),
+                "qps": 1000,
+                "scopes": scopes,
+                "tenant_id": tenant_id,
+                "disabled": false,
+                "created": now(),
+            }),
+        )
+        .unwrap();
+    app.invalidate_app_cache();
+    key
 }
 
 #[tokio::test]
@@ -27,13 +58,14 @@ async fn both_protocols_stream_vision() {
     let app = new_app();
     app.db.put("nodes",&json!({"id":"fake","seen":now(),"url":worker,"devices":[{"name":"cpu","kind":"cpu","free_mb":0}]})).unwrap();
     let base = serve(app.clone().router("web/dist")).await;
+    let chat_key = test_app_key(&app, &["chat"], None);
     for api in ["messages", "chat/completions"] {
         let image = if api == "messages" {
             json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"QQ=="}})
         } else {
             json!({"type":"image_url","image_url":{"url":"data:image/jpeg;base64,QQ=="}})
         };
-        let r=reqwest::Client::new().post(format!("{base}/v1/{api}")).header("x-api-key","admin").json(&json!({"model":"demo","stream":true,"max_tokens":80,"messages":[{"role":"user","content":[image]}]})).send().await.unwrap();
+        let r=reqwest::Client::new().post(format!("{base}/v1/{api}")).header("x-api-key",&chat_key).json(&json!({"model":"demo","stream":true,"max_tokens":80,"messages":[{"role":"user","content":[image]}]})).send().await.unwrap();
         assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream");
         let body = r.text().await.unwrap();
         assert!(body.contains('烟') && body.contains('火'));
@@ -97,7 +129,7 @@ async fn app_edit_rotate_and_kb_documents() {
     let client = reqwest::Client::new();
     let created: Value = client
         .post(format!("{base}/api/v1/apps"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"name":"demo-app","scopes":["chat"],"qps":10}))
         .send()
         .await
@@ -112,7 +144,7 @@ async fn app_edit_rotate_and_kb_documents() {
     // Updating existing app preserves original key
     let updated: Value = client
         .post(format!("{base}/api/v1/apps"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"id":app_id,"name":"demo-app-v2","scopes":["chat","run"],"qps":50}))
         .send()
         .await
@@ -129,11 +161,11 @@ async fn app_edit_rotate_and_kb_documents() {
         .unwrap();
     assert!(models_res.status().is_success());
 
-    // Rotating invalidates old key and issues a new one
+    // Rotating with grace_period_sec=0 immediately invalidates old key and issues a new one
     let rotated: Value = client
         .post(format!("{base}/api/v1/apps/{app_id}/rotate"))
-        .bearer_auth("admin")
-        .json(&json!({}))
+        .header(header::COOKIE, admin_cookie(&app))
+        .json(&json!({"grace_period_sec": 0}))
         .send()
         .await
         .unwrap()
@@ -166,7 +198,7 @@ async fn app_edit_rotate_and_kb_documents() {
     // Knowledge base document listing and single document deletion
     let doc: Value = client
         .post(format!("{base}/api/v1/knowledge-bases/sop/documents"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"title":"测试规范","content":"消防栓每季度巡检一次并做好签字记录。"}))
         .send()
         .await
@@ -177,7 +209,7 @@ async fn app_edit_rotate_and_kb_documents() {
     let doc_id = doc["id"].as_str().unwrap();
     let docs: Vec<Value> = client
         .get(format!("{base}/api/v1/knowledge-bases/sop/documents"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -189,14 +221,14 @@ async fn app_edit_rotate_and_kb_documents() {
         .delete(format!(
             "{base}/api/v1/knowledge-bases/sop/documents/{doc_id}"
         ))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap();
     assert!(del.status().is_success());
     let docs_after: Vec<Value> = client
         .get(format!("{base}/api/v1/knowledge-bases/sop/documents"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -281,7 +313,7 @@ async fn weights_proxy_and_vlm_json_extraction() {
     assert_eq!(
         client
             .post(format!("{base}/api/v1/weights?name=evil.exe"))
-            .bearer_auth("admin")
+            .header(header::COOKIE, admin_cookie(&app))
             .body(vec![1u8, 2, 3])
             .send()
             .await
@@ -293,7 +325,7 @@ async fn weights_proxy_and_vlm_json_extraction() {
     // Upload, list, delete
     let up: Value = client
         .post(format!("{base}/api/v1/weights?name=custom.onnx"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .body(vec![42u8; 16])
         .send()
         .await
@@ -306,7 +338,7 @@ async fn weights_proxy_and_vlm_json_extraction() {
 
     let list: Value = client
         .get(format!("{base}/api/v1/weights"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -318,7 +350,7 @@ async fn weights_proxy_and_vlm_json_extraction() {
     assert!(
         client
             .delete(format!("{base}/api/v1/weights/custom.onnx"))
-            .bearer_auth("admin")
+            .header(header::COOKIE, admin_cookie(&app))
             .send()
             .await
             .unwrap()
@@ -357,7 +389,7 @@ async fn cluster_100k_streams_engines_and_metrics() {
     // 1. Engine catalog covers domestic + global engines
     let eng: Value = client
         .get(format!("{base}/api/v1/engines"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -373,7 +405,7 @@ async fn cluster_100k_streams_engines_and_metrics() {
     // 2. Live 100,000 concurrent stream benchmark across 16 heterogeneous cluster nodes
     let bench: Value = client
         .post(format!("{base}/api/v1/cluster/benchmark"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"streams": 100_000, "nodes": 16, "fps": 1.0, "keep": true}))
         .send()
         .await
@@ -390,7 +422,7 @@ async fn cluster_100k_streams_engines_and_metrics() {
         .get(format!(
             "{base}/api/v1/streams/page?page=1&page_size=20&status=running"
         ))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -403,7 +435,7 @@ async fn cluster_100k_streams_engines_and_metrics() {
     // 4. Cluster overview & Prometheus metrics
     let ov: Value = client
         .get(format!("{base}/api/v1/cluster/overview"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -481,7 +513,7 @@ async fn zombie_stream_stop_url_guard_annotated_strip_and_roi_crop_guard() {
     // 1. Stopping zombie stream with missing node succeeds and clears state
     let stopped: Value = client
         .post(format!("{base}/api/v1/streams/cam-plaza/stop"))
-        .header("authorization", "bearer admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({}))
         .send()
         .await
@@ -495,7 +527,7 @@ async fn zombie_stream_stop_url_guard_annotated_strip_and_roi_crop_guard() {
     // 2. Deleting a non-existent resource returns 404
     let del_missing = client
         .delete(format!("{base}/api/v1/apps/nonexistent-id"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap();
@@ -510,7 +542,7 @@ async fn zombie_stream_stop_url_guard_annotated_strip_and_roi_crop_guard() {
     ] {
         let resp = client
             .post(format!("{base}/api/v1/webhooks"))
-            .bearer_auth("admin")
+            .header(header::COOKIE, admin_cookie(&app))
             .json(&json!({"name":"bad","url":bad_url,"format":"json","events":["*"]}))
             .send()
             .await
@@ -617,7 +649,7 @@ async fn stream_snapshot_forwards_raw_query() {
 
     let default_snap: Value = client
         .get(format!("{base}/api/v1/streams/cam_raw/snapshot"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -629,7 +661,7 @@ async fn stream_snapshot_forwards_raw_query() {
 
     let raw_snap: Value = client
         .get(format!("{base}/api/v1/streams/cam_raw/snapshot?raw=1"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -689,7 +721,7 @@ async fn stream_mjpeg_and_events_proxy() {
 
     let mjpeg_resp = client
         .get(format!("{base}/api/v1/streams/cam_live/mjpeg?quality=78"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap();
@@ -708,7 +740,7 @@ async fn stream_mjpeg_and_events_proxy() {
 
     let sse_resp = client
         .get(format!("{base}/api/v1/streams/cam_live/events"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap();
@@ -857,7 +889,7 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
     // 1. Discover ONVIF
     let disc: Value = client
         .post(format!("{base}/api/v1/devices/onvif/discover"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"timeout": 1.0}))
         .send()
         .await
@@ -870,7 +902,7 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
     // 2. Create ONVIF device -> password redacted, preserved on edit
     let created: Value = client
         .post(format!("{base}/api/v1/devices"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "id": "onvif-east",
             "name": "东门球机",
@@ -891,7 +923,7 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
     // Edit without password keeps original password
     let edited: Value = client
         .post(format!("{base}/api/v1/devices"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "id": "onvif-east",
             "name": "东门球机-主",
@@ -910,7 +942,7 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
     // 3. Sync ONVIF channels + PTZ + bind analysis stream with auto_start
     let synced: Value = client
         .post(format!("{base}/api/v1/devices/onvif-east/sync"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({}))
         .send()
         .await
@@ -923,7 +955,7 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
 
     let ptz: Value = client
         .post(format!("{base}/api/v1/devices/onvif-east/ptz"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"action": "up", "profile_token": "Profile_1"}))
         .send()
         .await
@@ -935,7 +967,7 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
 
     let bound: Value = client
         .post(format!("{base}/api/v1/devices/onvif-east/channels/bind"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "channels": ["Profile_1"],
             "algorithm_id": "detector",
@@ -962,14 +994,14 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
     // Cannot delete device while bound stream is running
     let del_busy = client
         .delete(format!("{base}/api/v1/devices/onvif-east"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap();
     assert_eq!(del_busy.status(), StatusCode::BAD_REQUEST);
     client
         .post(format!("{base}/api/v1/streams/{stream_id}/stop"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({}))
         .send()
         .await
@@ -978,7 +1010,7 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
     // 4. Configure GB/T 28181 SIP server & verify heartbeat sync + /internal/device-event auth
     let gb_put: Value = client
         .put(format!("{base}/api/v1/gb28181/config"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "enabled": true,
             "sip_id": "34020000002000000001",
@@ -1015,7 +1047,7 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
     // /internal/device-event requires worker token (rejects admin token)
     let bad_ev = client
         .post(format!("{base}/internal/device-event"))
-        .bearer_auth("admin")
+        .bearer_auth("wrong-worker-token")
         .json(&json!({"event": "device.registered"}))
         .send()
         .await
@@ -1052,7 +1084,7 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
 
     let devices: Vec<Value> = client
         .get(format!("{base}/api/v1/devices"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -1067,7 +1099,7 @@ async fn onvif_and_gb28181_device_lifecycle_and_binding() {
 
     let gb_bind: Value = client
         .post(format!("{base}/api/v1/devices/{gb_id}/channels/bind"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "channels": ["34020000001320000001"],
             "algorithm_id": "detector",
@@ -1135,11 +1167,12 @@ async fn bugfix_regressions_fallback_device_edit_prune_and_scheduler() {
         .unwrap();
     let base = serve(app.clone().router("web/dist")).await;
     let client = reqwest::Client::new();
+    let chat_key = test_app_key(&app, &["chat"], None);
 
     // 1. Primary model 502 must not blacklist sole healthy worker; fallback_id succeeds
     let res = client
         .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth("admin")
+        .bearer_auth(&chat_key)
         .json(&json!({"model":"primary","messages":[{"role":"user","content":"hi"}]}))
         .send()
         .await
@@ -1151,7 +1184,7 @@ async fn bugfix_regressions_fallback_device_edit_prune_and_scheduler() {
     // 2. Unknown model returns 404 Not Found (not 502)
     let missing = client
         .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth("admin")
+        .bearer_auth(&chat_key)
         .json(&json!({"model":"does-not-exist","messages":[{"role":"user","content":"hi"}]}))
         .send()
         .await
@@ -1175,7 +1208,7 @@ async fn bugfix_regressions_fallback_device_edit_prune_and_scheduler() {
         .unwrap();
     let edited: Value = client
         .post(format!("{base}/api/v1/devices"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "id": "gb-cam1",
             "name": "GB Cam Updated",
@@ -1285,7 +1318,7 @@ async fn reconciler_artifacts_bootstrap_and_gb28181_ingress_affinity() {
 
     client
         .post(format!("{base}/api/v1/streams"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "id": "real-cam-1",
             "name": "Real Cam",
@@ -1301,7 +1334,7 @@ async fn reconciler_artifacts_bootstrap_and_gb28181_ingress_affinity() {
     assert!(
         client
             .post(format!("{base}/api/v1/streams/real-cam-1/start"))
-            .bearer_auth("admin")
+            .header(header::COOKIE, admin_cookie(&app))
             .json(&json!({}))
             .send()
             .await
@@ -1332,7 +1365,7 @@ async fn reconciler_artifacts_bootstrap_and_gb28181_ingress_affinity() {
     let payload = b"ONNX-BINARY-PAYLOAD-1234567890".to_vec();
     let up: Value = client
         .post(format!("{base}/api/v1/weights?name=pull_test.onnx"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .body(payload.clone())
         .send()
         .await
@@ -1375,7 +1408,7 @@ async fn reconciler_artifacts_bootstrap_and_gb28181_ingress_affinity() {
     // 3. Single-request /api/v1/bootstrap returns counts, metrics, and artifact_version
     let boot: Value = client
         .get(format!("{base}/api/v1/bootstrap"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -1511,11 +1544,12 @@ async fn logging_correlation_aggregation_level_and_diagnostics() {
 
     let base = serve(app.clone().router("web/dist")).await;
     let client = reqwest::Client::new();
+    let chat_key = test_app_key(&app, &["chat"], None);
 
     // 1. Incoming X-Request-Id echoed back and propagated to worker
     let chat_resp = client
         .post(format!("{base}/v1/chat/completions"))
-        .header("x-api-key", "admin")
+        .header("x-api-key", &chat_key)
         .header("x-request-id", "req-custom-42")
         .json(&json!({"model":"demo","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}))
         .send()
@@ -1554,7 +1588,7 @@ async fn logging_correlation_aggregation_level_and_diagnostics() {
         .get(format!(
             "{base}/api/v1/logs?source=all&request_id=req-trace-1"
         ))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -1569,7 +1603,7 @@ async fn logging_correlation_aggregation_level_and_diagnostics() {
     // 4. Dynamic log level change applies to server & worker, and rejects invalid directives
     let set_resp: Value = client
         .put(format!("{base}/api/v1/logs/level"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"directive": "debug,tower_http=info", "apply_workers": true}))
         .send()
         .await
@@ -1582,7 +1616,7 @@ async fn logging_correlation_aggregation_level_and_diagnostics() {
 
     let bad_level = client
         .put(format!("{base}/api/v1/logs/level"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"directive": "   "}))
         .send()
         .await
@@ -1592,7 +1626,7 @@ async fn logging_correlation_aggregation_level_and_diagnostics() {
     // 5. Diagnostics endpoint aggregates cluster state and recent warnings/errors
     let diag: Value = client
         .get(format!("{base}/api/v1/diagnostics"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -1613,7 +1647,7 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
     // 1. Default seed includes 172.16.19.79 Ollama VLM/LLM and disables dashscope engine
     let models: Value = client
         .get(format!("{base}/api/v1/models"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -1629,7 +1663,7 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
 
     let eng: Value = client
         .get(format!("{base}/api/v1/engines"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -1647,7 +1681,7 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
     // 2. Active Alibaba Cloud / DashScope models cannot be registered while dashscope is disabled
     let bad_aliyun = client
         .post(format!("{base}/api/v1/models"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "id": "aliyun-vlm",
             "name": "Aliyun VLM",
@@ -1665,7 +1699,7 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
     // 3. Disabling a model hides it from /v1/models and rejects chat/embeddings
     let dis_resp = client
         .post(format!("{base}/api/v1/models/demo/status"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"disabled": true}))
         .send()
         .await
@@ -1673,9 +1707,10 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
     assert!(dis_resp.status().is_success());
     assert_eq!(dis_resp.json::<Value>().await.unwrap()["disabled"], true);
 
+    let chat_key = test_app_key(&app, &["chat"], None);
     let v1_models: Value = client
         .get(format!("{base}/v1/models"))
-        .bearer_auth("admin")
+        .bearer_auth(&chat_key)
         .send()
         .await
         .unwrap()
@@ -1692,7 +1727,7 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
 
     let chat_disabled = client
         .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth("admin")
+        .bearer_auth(&chat_key)
         .json(&json!({"model": "demo", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
@@ -1703,7 +1738,7 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
     assert!(
         client
             .post(format!("{base}/api/v1/models/demo/status"))
-            .bearer_auth("admin")
+            .header(header::COOKIE, admin_cookie(&app))
             .json(&json!({"disabled": false}))
             .send()
             .await
@@ -1715,7 +1750,7 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
     // 4. Disabling an engine cascades to its models
     let dis_eng: Value = client
         .post(format!("{base}/api/v1/engines/ollama/status"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"disabled": true}))
         .send()
         .await
@@ -1734,7 +1769,7 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
     assert!(
         client
             .post(format!("{base}/api/v1/engines/ollama/status"))
-            .bearer_auth("admin")
+            .header(header::COOKIE, admin_cookie(&app))
             .json(&json!({"disabled": false}))
             .send()
             .await
@@ -1745,7 +1780,7 @@ async fn model_and_engine_disable_and_ollama_vlm_default() {
     assert!(
         client
             .post(format!("{base}/api/v1/models/ollama-qwen3-vl/status"))
-            .bearer_auth("admin")
+            .header(header::COOKIE, admin_cookie(&app))
             .json(&json!({"disabled": false}))
             .send()
             .await
@@ -1961,7 +1996,7 @@ async fn stream_trigger_deduplicates_in_flight_and_multiplex_proxies() {
     // 2. Single /api/v1/streams/multiplex request serves both streams in one response
     let mux_resp = client
         .post(format!("{base}/api/v1/streams/multiplex"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "streams": [
                 {"id": "cam_a", "max_width": 640, "max_fps": 12.0, "quality": 68},
@@ -2102,7 +2137,7 @@ async fn alerts_evidence_semantic_search_flywheel_negative_memory_and_zero_shot(
     // Fetch saved evidence image with auth
     let ev_resp = client
         .get(format!("{base}{full_url}"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap();
@@ -2110,7 +2145,7 @@ async fn alerts_evidence_semantic_search_flywheel_negative_memory_and_zero_shot(
     assert_eq!(ev_resp.bytes().await.unwrap().as_ref(), &[1u8, 2, 3, 4]);
     let strip_resp = client
         .get(format!("{base}{strip_url}"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap();
@@ -2119,7 +2154,7 @@ async fn alerts_evidence_semantic_search_flywheel_negative_memory_and_zero_shot(
     // 2. Human triage marks alert_1 as false_positive with custom negative memory rule
     let triaged: Value = client
         .post(format!("{base}/api/v1/alerts/{alert_id_1}/triage"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "verdict": "false_positive",
             "note": "东门右下角广告牌人形图案不是真实人员",
@@ -2160,7 +2195,7 @@ async fn alerts_evidence_semantic_search_flywheel_negative_memory_and_zero_shot(
     // 4. Semantic search ("以文搜告警") finds the helmet alert
     let search_res: Value = client
         .post(format!("{base}/api/v1/alerts/search"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({"query": "未戴安全帽"}))
         .send()
         .await
@@ -2174,7 +2209,7 @@ async fn alerts_evidence_semantic_search_flywheel_negative_memory_and_zero_shot(
     // 5. Funnel stats reflect 2 screened, 2 reviewed, 1 filtered (50% reduction)
     let stats: Value = client
         .get(format!("{base}/api/v1/alerts/stats"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .send()
         .await
         .unwrap()
@@ -2190,7 +2225,7 @@ async fn alerts_evidence_semantic_search_flywheel_negative_memory_and_zero_shot(
     for fmt in ["yolo", "coco", "vlm_jsonl"] {
         let zip_resp = client
             .get(format!("{base}/api/v1/flywheel/export?format={fmt}"))
-            .bearer_auth("admin")
+            .header(header::COOKIE, admin_cookie(&app))
             .send()
             .await
             .unwrap();
@@ -2205,7 +2240,7 @@ async fn alerts_evidence_semantic_search_flywheel_negative_memory_and_zero_shot(
     // 7. Create a zero_shot stream without algorithm_id
     let zs_resp = client
         .post(format!("{base}/api/v1/streams"))
-        .bearer_auth("admin")
+        .header(header::COOKIE, admin_cookie(&app))
         .json(&json!({
             "id": "zs_cam",
             "name": "消防通道零样本巡检",
@@ -2224,4 +2259,387 @@ async fn alerts_evidence_semantic_search_flywheel_negative_memory_and_zero_shot(
     let zs_body: Value = zs_resp.json().await.unwrap();
     assert_eq!(zs_body["detect_mode"], "zero_shot");
     assert_eq!(zs_body["engine"], "zero_shot");
+}
+
+#[tokio::test]
+async fn dual_track_auth_isolation_and_login_flow() {
+    let app = new_app();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Admin login issues HttpOnly session cookie
+    let login_resp = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&json!({"username": "admin", "password": "admin123"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let set_cookie = login_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(set_cookie.contains("omni_session="));
+    assert!(set_cookie.contains("HttpOnly"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+
+    // 2. Session cookie works on /api/v1/auth/me and /api/v1/models
+    let me: Value = client
+        .get(format!("{base}/api/v1/auth/me"))
+        .header(header::COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["username"], "admin");
+
+    // 3. Session cookie MUST NOT work on /open/v1/* or /v1/* (no unified API key!)
+    let open_with_cookie = client
+        .get(format!("{base}/v1/models"))
+        .header(header::COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_with_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Admin password MUST NOT work as Bearer token on /v1/models or /api/v1/models
+    let global_attempt = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth("admin123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(global_attempt.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. App key MUST NOT work on /api/v1/* admin endpoints
+    let app_k = test_app_key(&app, &["chat", "streams:read"], Some("tenant-a"));
+    let admin_with_app_key = client
+        .get(format!("{base}/api/v1/apps"))
+        .bearer_auth(&app_k)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_with_app_key.status(), StatusCode::UNAUTHORIZED);
+
+    // 6. Logout invalidates the session immediately
+    let logout_resp = client
+        .post(format!("{base}/api/v1/auth/logout"))
+        .header(header::COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), StatusCode::OK);
+    let me_after = client
+        .get(format!("{base}/api/v1/auth/me"))
+        .header(header::COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_after.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn app_self_service_apply_approve_claim_and_open_apis() {
+    let app = new_app();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    // 1. Business team submits self-service key application (no auth needed)
+    let applied: Value = client
+        .post(format!("{base}/open/v1/apps/apply"))
+        .json(&json!({
+            "name": "安防中台",
+            "applicant": "李四",
+            "tenant_id": "park-a",
+            "scopes": ["streams:read", "streams:write", "alerts:read", "alerts:write", "webhooks:manage", "jobs"],
+            "qps": 50,
+            "reason": "对接园区摄像头与告警"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let req_id = applied["request_id"].as_str().unwrap().to_owned();
+    let claim_secret = applied["claim_secret"].as_str().unwrap().to_owned();
+    assert_eq!(applied["status"], "pending");
+
+    // 2. Claiming before approval returns pending without key
+    let pre_claim: Value = client
+        .post(format!("{base}/open/v1/apps/claim"))
+        .json(&json!({"request_id": req_id, "claim_secret": claim_secret}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pre_claim["status"], "pending");
+    assert!(pre_claim.get("key").is_none());
+
+    // 3. Admin approves the request
+    let approved: Value = client
+        .post(format!("{base}/api/v1/app-requests/{req_id}/approve"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let app_id = approved["app"]["id"].as_str().unwrap().to_owned();
+
+    // 4. Applicant claims the key ONCE
+    let claimed: Value = client
+        .post(format!("{base}/open/v1/apps/claim"))
+        .json(&json!({"request_id": req_id, "claim_secret": claim_secret}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(claimed["status"], "approved");
+    let app_key = claimed["key"].as_str().unwrap().to_owned();
+    assert!(app_key.starts_with("omni-"));
+
+    // 5. Second claim MUST NOT reveal plaintext key again
+    let second_claim: Value = client
+        .post(format!("{base}/open/v1/apps/claim"))
+        .json(&json!({"request_id": req_id, "claim_secret": claim_secret}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second_claim["status"], "claimed");
+    assert!(second_claim.get("key").is_none());
+
+    // 6. Use the dedicated app key on /open/v1/streams with Idempotency-Key & metadata
+    let create_stream_body = json!({
+        "id": "cam-park-a-1",
+        "name": "北门入口",
+        "url": "sample://cctv_pedestrians.mp4",
+        "algorithm_id": "yolo-industrial",
+        "pipeline_id": "security",
+        "external_id": "BIZ-CAM-88",
+        "metadata": {"building": "B2"}
+    });
+    let s1 = client
+        .post(format!("{base}/open/v1/streams"))
+        .bearer_auth(&app_key)
+        .header("Idempotency-Key", "idem-stream-1")
+        .json(&create_stream_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s1.status(), StatusCode::OK);
+    assert!(s1.headers().get("x-ratelimit-limit").is_some());
+    assert!(s1.headers().get("x-ratelimit-remaining").is_some());
+    let s1_json: Value = s1.json().await.unwrap();
+    assert_eq!(s1_json["tenant_id"], "park-a");
+    assert_eq!(s1_json["external_id"], "BIZ-CAM-88");
+
+    // 7. Replaying same Idempotency-Key + same body returns Idempotency-Replayed: true
+    let s2 = client
+        .post(format!("{base}/open/v1/streams"))
+        .bearer_auth(&app_key)
+        .header("Idempotency-Key", "idem-stream-1")
+        .json(&create_stream_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s2.status(), StatusCode::OK);
+    assert_eq!(s2.headers().get("idempotency-replayed").unwrap(), "true");
+
+    // 8. Same Idempotency-Key with DIFFERENT body returns 409 Conflict
+    let mut diff_body = create_stream_body.clone();
+    diff_body["name"] = json!("南门入口");
+    let s3 = client
+        .post(format!("{base}/open/v1/streams"))
+        .bearer_auth(&app_key)
+        .header("Idempotency-Key", "idem-stream-1")
+        .json(&diff_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s3.status(), StatusCode::CONFLICT);
+
+    // 9. Another tenant's app key MUST be isolated from park-a's stream
+    let tenant_b_key = test_app_key(&app, &["streams:read", "alerts:read"], Some("park-b"));
+    let cross_get = client
+        .get(format!("{base}/open/v1/streams/cam-park-a-1"))
+        .bearer_auth(&tenant_b_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_get.status(), StatusCode::FORBIDDEN);
+
+    // 10. Dual-key smooth rotation keeps old key valid during grace period
+    let rotated: Value = client
+        .post(format!("{base}/api/v1/apps/{app_id}/rotate"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"grace_period_sec": 3600}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rotated["has_secondary_key"], true);
+    let new_key = rotated["key"].as_str().unwrap().to_owned();
+    assert_eq!(
+        client
+            .get(format!("{base}/open/v1/streams/cam-park-a-1"))
+            .bearer_auth(&app_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/open/v1/streams/cam-park-a-1"))
+            .bearer_auth(&new_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 11. Per-app usage endpoint returns recorded calls
+    let usage: Value = client
+        .get(format!("{base}/open/v1/usage"))
+        .bearer_auth(&new_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(usage["app_id"], app_id);
+    assert!(!usage["daily"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn signed_evidence_urls_cors_and_complete_openapi() {
+    let app = new_app();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // Save an evidence image and alert for tenant-x
+    let alert_id = "al_sig_test";
+    let ev_rel = app
+        .artifacts
+        .save_evidence_bytes(alert_id, "annotated.jpg", &[9, 8, 7, 6])
+        .unwrap();
+    app.db
+        .put(
+            "alerts",
+            &json!({
+                "id": alert_id,
+                "run_id": "r1",
+                "pipeline_id": "security",
+                "tenant_id": "tenant-x",
+                "external_id": "EXT-999",
+                "status": "pending",
+                "triage_result": "confirmed",
+                "risk_level": "high",
+                "created": now(),
+                "evidence": {"annotated": ev_rel},
+            }),
+        )
+        .unwrap();
+
+    // Request alert via open API -> automatically enriched with signed evidence_urls
+    let key_x = test_app_key(&app, &["alerts:read"], Some("tenant-x"));
+    let alert: Value = client
+        .get(format!("{base}/open/v1/alerts/{alert_id}"))
+        .bearer_auth(&key_x)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let signed_url = alert["evidence_urls"]["annotated"].as_str().unwrap();
+    assert!(signed_url.contains("exp=") && signed_url.contains("sig="));
+
+    // Fetch signed URL WITHOUT any Authorization header or Cookie -> 200 OK!
+    let dl = client
+        .get(format!("{base}{signed_url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), &[9u8, 8, 7, 6]);
+
+    // Tampered signature -> 401 Unauthorized
+    let tampered = format!("{signed_url}0");
+    let bad_dl = client
+        .get(format!("{base}{tampered}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_dl.status(), StatusCode::UNAUTHORIZED);
+
+    // CORS preflight on /open/v1/alerts succeeds for localhost origin
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/open/v1/alerts"))
+        .header("Origin", "http://localhost:5173")
+        .header("Access-Control-Request-Method", "GET")
+        .header(
+            "Access-Control-Request-Headers",
+            "authorization,idempotency-key",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(preflight.status().is_success());
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "http://localhost:5173"
+    );
+
+    // OpenAPI 3.1 includes all major open business endpoints
+    let spec: Value = client
+        .get(format!("{base}/openapi.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let paths = spec["paths"].as_object().unwrap();
+    for required in [
+        "/open/v1/apps/apply",
+        "/open/v1/apps/claim",
+        "/open/v1/streams",
+        "/open/v1/devices",
+        "/open/v1/alerts",
+        "/open/v1/alerts/{id}/triage",
+        "/open/v1/evidence/{alert_id}/{filename}",
+        "/open/v1/webhooks",
+        "/open/v1/deliveries/retry-failed",
+        "/open/v1/usage",
+    ] {
+        assert!(
+            paths.contains_key(required),
+            "missing OpenAPI path {required}"
+        );
+    }
 }

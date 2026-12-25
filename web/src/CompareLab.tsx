@@ -130,7 +130,7 @@ export function CompareLab() {
         try {
           const resp = await request<{
             choices?: { message?: { content?: string } }[]
-          }>('/v1/chat/completions', {
+          }>('/api/v1/chat/completions', {
             model: mid,
             max_tokens: 512,
             temperature: 0.1,

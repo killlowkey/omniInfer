@@ -168,6 +168,10 @@ pub struct StreamEntry {
     pub created: u64,
     #[serde(default)]
     pub persisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
 }
 
 fn default_engine() -> String {
@@ -211,6 +215,8 @@ pub struct StreamFilter {
     pub node_id: Option<String>,
     pub region: Option<String>,
     pub engine: Option<String>,
+    pub tenant_id: Option<String>,
+    pub external_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -529,11 +535,25 @@ impl ShardedStreamRegistry {
                     {
                         continue;
                     }
+                    if let Some(tid) = filter.tenant_id.as_deref().filter(|s| !s.is_empty())
+                        && e.tenant_id.as_deref() != Some(tid)
+                    {
+                        continue;
+                    }
+                    if let Some(eid) = filter.external_id.as_deref().filter(|s| !s.is_empty())
+                        && e.external_id.as_deref() != Some(eid)
+                    {
+                        continue;
+                    }
                     if let Some(ref ql) = q
                         && !e.id.to_lowercase().contains(ql)
                         && !e.name.to_lowercase().contains(ql)
                         && !e.url.to_lowercase().contains(ql)
                         && !e.region.to_lowercase().contains(ql)
+                        && !e
+                            .external_id
+                            .as_deref()
+                            .is_some_and(|x| x.to_lowercase().contains(ql))
                     {
                         continue;
                     }
@@ -591,6 +611,16 @@ impl ShardedStreamRegistry {
             node_id: v["node_id"].as_str().map(str::to_owned),
             created: v["created"].as_u64().unwrap_or_default(),
             persisted: true,
+            tenant_id: v["tenant_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            external_id: v["external_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         })
     }
 }
@@ -681,6 +711,8 @@ mod tests {
                     node_id: assigned,
                     created: 1_700_000_000,
                     persisted: false,
+                    tenant_id: None,
+                    external_id: None,
                 }
             })
             .collect();
@@ -750,6 +782,8 @@ mod tests {
             node_id: Some("real-worker".into()),
             created: 100,
             persisted: true,
+            tenant_id: None,
+            external_id: None,
         });
         // Non-persisted batch upsert must NOT overwrite persisted stream
         let added = reg.batch_upsert_non_persisted(vec![
@@ -769,6 +803,8 @@ mod tests {
                 node_id: None,
                 created: 200,
                 persisted: false,
+                tenant_id: None,
+                external_id: None,
             },
             StreamEntry {
                 id: "sim-1".into(),
@@ -786,6 +822,8 @@ mod tests {
                 node_id: Some("n1".into()),
                 created: 200,
                 persisted: false,
+                tenant_id: None,
+                external_id: None,
             },
         ]);
         assert_eq!(added, 1);

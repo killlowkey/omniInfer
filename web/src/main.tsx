@@ -12,9 +12,10 @@ import {
   Cpu,
   Database,
   FileCode2,
-  KeyRound,
   LayoutDashboard,
   LoaderCircle,
+  Lock,
+  LogOut,
   Menu,
   Monitor,
   Moon,
@@ -25,26 +26,35 @@ import {
   ShieldAlert,
   Sparkles,
   Sun,
+  UserCheck,
   Workflow,
   X,
 } from 'lucide-react'
 import {
   ApiError,
+  applyAppKey,
+  changeAdminPassword,
+  claimAppKey,
   eventStream,
+  getAuthMe,
   getBootstrap,
   isLocalHost,
   load,
   loadSlice,
-  setToken,
-  token,
+  loginAdmin,
+  logoutAdmin,
+  type AuthUser,
   type Data,
   type Log,
 } from './api'
 import {
+  Badge,
   Console,
+  CopyButton,
   Form,
   isWorkerOnline,
   Modal,
+  SCOPE_META,
   Spotlight,
   str,
   type SpotlightAction,
@@ -162,9 +172,285 @@ class ErrorBoundary extends Component<
   }
 }
 
+function AuthPortal({
+  onLoggedIn,
+  notice,
+}: {
+  onLoggedIn: (user: AuthUser) => void
+  notice: (msg: string, tone?: Toast['tone']) => void
+}) {
+  const [mode, setMode] = useState<'login' | 'apply' | 'claim'>('login')
+  const [receipt, setReceipt] = useState<{ request_id: string; claim_secret: string }>()
+  const [claimResult, setClaimResult] = useState<{
+    status: string
+    key?: string
+    app_id?: string
+    reject_reason?: string
+    message?: string
+  }>()
+
+  return (
+    <div className="auth-screen">
+      <div className="auth-card" style={{ maxWidth: mode === 'apply' ? 560 : 420, width: '100%' }}>
+        <div className="auth-hero">
+          <img src="/mark.svg" alt="OmniInfer" />
+          <h1>OmniInfer</h1>
+          <small>多模态与视觉智能推理平台</small>
+        </div>
+
+        <div className="tabs" role="tablist" style={{ marginBottom: 14 }}>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={mode === 'login'}
+            onClick={() => setMode('login')}
+          >
+            管理员登录
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={mode === 'apply'}
+            onClick={() => setMode('apply')}
+          >
+            申请应用 Key
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={mode === 'claim'}
+            onClick={() => setMode('claim')}
+          >
+            领取 Key
+          </button>
+        </div>
+
+        {mode === 'login' && (
+          <Form
+            label="登录控制台"
+            submit={async (f) => {
+              const username = str(f, 'username')
+              const password = str(f, 'password')
+              if (!username || !password) throw Error('请输入用户名和密码')
+              const res = await loginAdmin(username, password)
+              onLoggedIn({ username: res.username, role: res.role })
+              notice(`欢迎回来，${res.username}`, 'success')
+            }}
+          >
+            <label>
+              <span>管理员账号</span>
+              <input
+                name="username"
+                required
+                autoFocus
+                defaultValue="admin"
+                placeholder="admin"
+              />
+            </label>
+            <label>
+              <span>密码</span>
+              <input
+                type="password"
+                name="password"
+                required
+                defaultValue={isLocalHost ? 'admin123' : ''}
+                placeholder={isLocalHost ? '本地默认 admin123' : '输入管理员密码'}
+              />
+            </label>
+          </Form>
+        )}
+
+        {mode === 'apply' && (
+          <div className="stack-sm">
+            {receipt ? (
+              <div className="stack-sm">
+                <div className="row" style={{ gap: 6 }}>
+                  <Badge tone="success">已提交审批</Badge>
+                  <small>请妥善保存以下凭证，审批通过后可一次性领取应用密钥</small>
+                </div>
+                <div className="surface surface-tight stack-sm">
+                  <div className="row-between">
+                    <small>申请单号 (request_id)</small>
+                    <CopyButton text={receipt.request_id} />
+                  </div>
+                  <pre className="code-block" style={{ margin: 0 }}>{receipt.request_id}</pre>
+                  <div className="row-between">
+                    <small>领取回执码 (claim_secret)</small>
+                    <CopyButton text={receipt.claim_secret} />
+                  </div>
+                  <pre className="code-block" style={{ margin: 0 }}>{receipt.claim_secret}</pre>
+                </div>
+                <div className="row" style={{ gap: 8 }}>
+                  <button
+                    type="button"
+                    className="primary btn-sm"
+                    onClick={() => setMode('claim')}
+                  >
+                    前往查询 / 领取
+                  </button>
+                  <button type="button" className="btn-sm" onClick={() => setReceipt(undefined)}>
+                    继续申请其他应用
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <Form
+                label="提交独立 Key 申请"
+                submit={async (f) => {
+                  const scopes = f.getAll('scope').map(String)
+                  if (!scopes.length) throw Error('至少选择一项接口权限')
+                  const res = await applyAppKey({
+                    name: str(f, 'name'),
+                    applicant: str(f, 'applicant'),
+                    contact: str(f, 'contact') || undefined,
+                    tenant_id: str(f, 'tenant_id') || undefined,
+                    scopes,
+                    qps: Number(f.get('qps')) || 20,
+                    reason: str(f, 'reason') || undefined,
+                  })
+                  setReceipt({ request_id: res.request_id, claim_secret: res.claim_secret })
+                  notice('申请已提交，等待管理员审批', 'success')
+                }}
+              >
+                <div className="pair">
+                  <label>
+                    <span>业务应用名称</span>
+                    <input name="name" required placeholder="例如：园区安防中台" />
+                  </label>
+                  <label>
+                    <span>所属租户 / 业务线</span>
+                    <input name="tenant_id" placeholder="例如：park-north（可选）" />
+                  </label>
+                </div>
+                <div className="pair">
+                  <label>
+                    <span>申请人</span>
+                    <input name="applicant" required placeholder="姓名或团队" />
+                  </label>
+                  <label>
+                    <span>联系方式</span>
+                    <input name="contact" placeholder="邮箱 / 飞书 / 手机" />
+                  </label>
+                </div>
+                <div className="pair">
+                  <label>
+                    <span>预期 QPS</span>
+                    <input name="qps" type="number" min="1" max="10000" defaultValue={30} required />
+                  </label>
+                  <label>
+                    <span>接入用途</span>
+                    <input name="reason" placeholder="简述对接场景" />
+                  </label>
+                </div>
+                <div>
+                  <span className="field-label" style={{ marginBottom: 6 }}>
+                    申请权限范围
+                  </span>
+                  <div className="scope-grid">
+                    {Object.entries(SCOPE_META).map(([s, meta]) => (
+                      <label className="scope-card" key={s}>
+                        <input
+                          name="scope"
+                          type="checkbox"
+                          value={s}
+                          defaultChecked={
+                            s === 'streams:read' || s === 'alerts:read' || s === 'alerts:write'
+                          }
+                        />
+                        <div>
+                          <strong style={{ display: 'block', fontSize: 12 }}>{meta.label}</strong>
+                          <small className="mono" style={{ fontSize: 10.5 }}>
+                            {s}
+                          </small>
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </Form>
+            )}
+          </div>
+        )}
+
+        {mode === 'claim' && (
+          <div className="stack-sm">
+            <Form
+              label="查询 / 领取应用 Key"
+              submit={async (f) => {
+                const res = await claimAppKey(str(f, 'request_id'), str(f, 'claim_secret'))
+                setClaimResult(res)
+              }}
+            >
+              <label>
+                <span>申请单号 (request_id)</span>
+                <input
+                  name="request_id"
+                  required
+                  defaultValue={receipt?.request_id ?? ''}
+                  placeholder="req_..."
+                />
+              </label>
+              <label>
+                <span>领取回执码 (claim_secret)</span>
+                <input
+                  name="claim_secret"
+                  type="password"
+                  required
+                  defaultValue={receipt?.claim_secret ?? ''}
+                  placeholder="claim_..."
+                />
+              </label>
+            </Form>
+            {claimResult && (
+              <div className="surface surface-tight stack-sm">
+                <div className="row" style={{ gap: 6 }}>
+                  <Badge
+                    tone={
+                      claimResult.status === 'approved'
+                        ? 'success'
+                        : claimResult.status === 'rejected'
+                          ? 'danger'
+                          : 'warning'
+                    }
+                  >
+                    {claimResult.status === 'approved'
+                      ? '已签发（仅展示一次）'
+                      : claimResult.status === 'pending'
+                        ? '待管理员审批'
+                        : claimResult.status === 'rejected'
+                          ? '已驳回'
+                          : '已领取'}
+                  </Badge>
+                  {claimResult.app_id && <span className="mono-pill">{claimResult.app_id}</span>}
+                </div>
+                {claimResult.key && (
+                  <>
+                    <div className="row-between">
+                      <small>专属应用 API Key</small>
+                      <CopyButton text={claimResult.key} />
+                    </div>
+                    <pre className="code-block" style={{ margin: 0 }}>{claimResult.key}</pre>
+                  </>
+                )}
+                {claimResult.reject_reason && <small>驳回原因：{claimResult.reject_reason}</small>}
+                {claimResult.message && <small>{claimResult.message}</small>}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function App() {
   const [route, setRoute] = useState(location.hash.slice(1))
   const page: PageId = PAGE_IDS.find((id) => id === route.split('/')[0]) ?? 'overview'
+  const [authChecked, setAuthChecked] = useState(false)
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null)
   const [data, setData] = useState<Data>()
   const [error, setError] = useState('')
   const [errorReqId, setErrorReqId] = useState<string>()
@@ -173,7 +459,7 @@ function App() {
   const [version, setVersion] = useState(0)
   const [pending, setPending] = useState(false)
   const [live, setLive] = useState<'connected' | 'connecting' | 'reconnecting'>('connecting')
-  const [authModal, setAuthModal] = useState(false)
+  const [passwordModal, setPasswordModal] = useState(false)
   const [spotlightOpen, setSpotlightOpen] = useState(false)
   const [menu, setMenu] = useState(false)
   const [railCollapsed, setRailCollapsed] = useState<boolean>(readRailCollapsed)
@@ -213,6 +499,24 @@ function App() {
   }, [theme])
 
   useEffect(() => {
+    const ctrl = new AbortController()
+    getAuthMe(ctrl.signal)
+      .then((u) => {
+        if (!ctrl.signal.aborted) {
+          setAuthUser(u)
+          setAuthChecked(true)
+        }
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) {
+          setAuthUser(null)
+          setAuthChecked(true)
+        }
+      })
+    return () => ctrl.abort()
+  }, [])
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
       const typing = target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
@@ -237,7 +541,20 @@ function App() {
   }, [])
   const openSpotlight = useCallback(() => setSpotlightOpen(true), [])
 
-  const active = !!data
+  const handleLogout = useCallback(async () => {
+    try {
+      await logoutAdmin()
+    } catch {
+      // ignore
+    }
+    setAuthUser(null)
+    setData(undefined)
+    setError('')
+    setAuthError(false)
+    notice('已退出登录', 'info')
+  }, [notice])
+
+  const active = !!data && !!authUser
 
   useEffect(() => {
     const go = () => {
@@ -256,7 +573,7 @@ function App() {
   }, [toast])
 
   useEffect(() => {
-    if (!token) return
+    if (!authUser) return
     const ctrl = new AbortController()
     let interval: number | undefined
     const stopPolling = () => {
@@ -267,12 +584,13 @@ function App() {
     }
     const handleErr = (e: unknown) => {
       if (ctrl.signal.aborted) return
-      const isAuth =
-        (e instanceof ApiError && e.status === 401) ||
-        (e instanceof Error && e.message.includes('认证失败'))
+      const isAuth = e instanceof ApiError && e.status === 401
       if (isAuth) {
         setAuthError(true)
+        setAuthUser(null)
+        setData(undefined)
         stopPolling()
+        return
       }
       setError(e instanceof Error ? e.message : String(e))
       setErrorReqId(e instanceof ApiError ? e.requestId : undefined)
@@ -325,7 +643,7 @@ function App() {
       ctrl.abort()
       stopPolling()
     }
-  }, [version])
+  }, [authUser, version])
 
   useEffect(() => {
     if (!active || authError) return
@@ -377,6 +695,8 @@ function App() {
         if (ctrl.signal.aborted) return
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           setAuthError(true)
+          setAuthUser(null)
+          setData(undefined)
           setLive('reconnecting')
           return
         }
@@ -474,38 +794,62 @@ function App() {
         </div>
 
         <div className="topbar-right">
-          <button
-            type="button"
-            className="spotlight-trigger"
-            onClick={() => setSpotlightOpen(true)}
-            aria-label="快捷搜索"
-          >
-            <Search style={{ width: 14, height: 14 }} />
-            <span className="hide-sm">搜索模型、流程或页面</span>
-            <span className="kbd hide-sm">⌘K</span>
-          </button>
+          {authUser && (
+            <>
+              <button
+                type="button"
+                className="spotlight-trigger"
+                onClick={() => setSpotlightOpen(true)}
+                aria-label="快捷搜索"
+              >
+                <Search style={{ width: 14, height: 14 }} />
+                <span className="hide-sm">搜索模型、流程或页面</span>
+                <span className="kbd hide-sm">⌘K</span>
+              </button>
 
-          <a
-            href="#nodes"
-            className={`topbar-status-pill hide-sm ${error ? 'is-bad' : live === 'connected' ? 'is-ok' : 'is-warn'}`}
-            title="查看算力集群状态"
-          >
-            <span className={`dot ${error ? 'bad' : live === 'connected' ? 'pulse' : 'warn'}`} />
-            <span>
-              {error ? '连接异常' : live === 'connected' ? `${onlineWorkers} 节点在线` : '连接中'}
-            </span>
-          </a>
+              <a
+                href="#nodes"
+                className={`topbar-status-pill hide-sm ${error ? 'is-bad' : live === 'connected' ? 'is-ok' : 'is-warn'}`}
+                title="查看算力集群状态"
+              >
+                <span className={`dot ${error ? 'bad' : live === 'connected' ? 'pulse' : 'warn'}`} />
+                <span>
+                  {error ? '连接异常' : live === 'connected' ? `${onlineWorkers} 节点在线` : '连接中'}
+                </span>
+              </a>
 
-          <button
-            type="button"
-            className="topbar-circle-btn"
-            disabled={pending || !token}
-            onClick={refresh}
-            title="刷新数据"
-            aria-label="刷新数据"
-          >
-            <RefreshCw className={pending ? 'animate-spin' : ''} />
-          </button>
+              <button
+                type="button"
+                className="topbar-circle-btn"
+                disabled={pending}
+                onClick={refresh}
+                title="刷新数据"
+                aria-label="刷新数据"
+              >
+                <RefreshCw className={pending ? 'animate-spin' : ''} />
+              </button>
+
+              <button
+                type="button"
+                className="topbar-circle-btn"
+                onClick={() => setPasswordModal(true)}
+                title={`当前管理员：${authUser.username}（点击修改密码）`}
+                aria-label="修改密码"
+              >
+                <UserCheck />
+              </button>
+
+              <button
+                type="button"
+                className="topbar-circle-btn"
+                onClick={() => void handleLogout()}
+                title="退出登录"
+                aria-label="退出登录"
+              >
+                <LogOut />
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -590,17 +934,18 @@ function App() {
             >
               <ScrollText />
             </a>
+            {authUser && (
+              <button
+                type="button"
+                className="rail-dock-icon"
+                onClick={() => setPasswordModal(true)}
+                title="修改管理员密码"
+                aria-label="修改管理员密码"
+              >
+                <Lock />
+              </button>
+            )}
           </div>
-
-          <button
-            type="button"
-            className="rail-key-pill"
-            onClick={() => setAuthModal(true)}
-            title="管理密钥 / API-KEY"
-          >
-            <KeyRound />
-            <span className="rail-link-text">API-KEY</span>
-          </button>
         </div>
 
         <button
@@ -615,38 +960,21 @@ function App() {
       </aside>
 
       <div className="shell-main">
-        {!token ? (
-          <div className="auth-screen">
-            <div className="auth-card">
-              <div className="auth-hero">
-                <img src="/mark.svg" alt="OmniInfer" />
-                <h1>OmniInfer</h1>
-                <small>多模态与视觉智能推理控制台</small>
-              </div>
-              <Form
-                label="进入控制台"
-                submit={async (f) => {
-                  const key = str(f, 'token')
-                  if (!key) throw Error('请输入管理密钥')
-                  setToken(key)
-                  setData(undefined)
-                  refresh()
-                }}
-              >
-                <label>
-                  <span>管理密钥</span>
-                  <input
-                    type="password"
-                    name="token"
-                    required
-                    autoFocus
-                    defaultValue={isLocalHost ? 'local-admin' : ''}
-                    placeholder={isLocalHost ? 'local-admin' : 'OMNI_ADMIN_KEY'}
-                  />
-                </label>
-              </Form>
-            </div>
+        {!authChecked ? (
+          <div className="surface row" style={{ justifyContent: 'center', padding: 64 }}>
+            <LoaderCircle className="animate-spin" />
+            <span>正在校验登录状态…</span>
           </div>
+        ) : !authUser ? (
+          <AuthPortal
+            onLoggedIn={(u) => {
+              setAuthUser(u)
+              setError('')
+              setAuthError(false)
+              refresh()
+            }}
+            notice={notice}
+          />
         ) : (
           <div className={`page-wrap ${page === 'pipelines' ? 'page-wide' : ''}`}>
             {error && (
@@ -660,9 +988,6 @@ function App() {
                 )}
                 <button type="button" className="btn-sm" onClick={refresh}>
                   重试
-                </button>
-                <button type="button" className="btn-sm" onClick={() => setAuthModal(true)}>
-                  更换密钥
                 </button>
               </div>
             )}
@@ -724,38 +1049,44 @@ function App() {
         )}
       </div>
 
-      {authModal && (
-        <Modal title="管理密钥" subtitle="配置网关访问凭证 OMNI_ADMIN_KEY" size="sm" close={() => setAuthModal(false)}>
+      {passwordModal && (
+        <Modal
+          title="修改管理员密码"
+          subtitle={`账号：${authUser?.username ?? 'admin'}`}
+          size="sm"
+          close={() => setPasswordModal(false)}
+        >
           <Form
-            label="保存"
-            cancel={() => setAuthModal(false)}
+            label="保存新密码"
+            cancel={() => setPasswordModal(false)}
             submit={async (f) => {
-              const key = str(f, 'token')
-              if (!key) throw Error('请输入管理密钥')
-              setToken(key)
-              setData(undefined)
-              setError('')
-              setAuthError(false)
-              refresh()
-              setAuthModal(false)
-              notice('已更新管理密钥', 'success')
+              const oldPw = str(f, 'old_password')
+              const newPw = str(f, 'new_password')
+              const confirm = str(f, 'confirm_password')
+              if (newPw.length < 8) throw Error('新密码至少 8 位')
+              if (newPw !== confirm) throw Error('两次输入的新密码不一致')
+              await changeAdminPassword(oldPw, newPw)
+              setPasswordModal(false)
+              notice('密码已更新，其他终端会话已自动失效', 'success')
             }}
           >
             <label>
-              <span>OMNI_ADMIN_KEY</span>
-              <input
-                type="password"
-                name="token"
-                required
-                defaultValue={token}
-                placeholder={isLocalHost ? 'local-admin' : '输入管理密钥'}
-              />
+              <span>当前密码</span>
+              <input type="password" name="old_password" required />
+            </label>
+            <label>
+              <span>新密码（至少 8 位）</span>
+              <input type="password" name="new_password" required minLength={8} />
+            </label>
+            <label>
+              <span>确认新密码</span>
+              <input type="password" name="confirm_password" required minLength={8} />
             </label>
           </Form>
         </Modal>
       )}
 
-      {spotlightOpen && (
+      {spotlightOpen && authUser && (
         <Spotlight actions={spotlightActions} close={() => setSpotlightOpen(false)} />
       )}
 

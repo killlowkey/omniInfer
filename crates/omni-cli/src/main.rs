@@ -50,6 +50,31 @@ fn print_log_entries(result: &Value) {
     }
 }
 
+async fn login_cookie(client: &reqwest::Client, server: &str) -> anyhow::Result<String> {
+    let username = std::env::var("OMNI_ADMIN_USER").unwrap_or_else(|_| "admin".into());
+    let password = std::env::var("OMNI_ADMIN_PASSWORD").unwrap_or_else(|_| "admin123".into());
+    let resp = client
+        .post(format!("{server}/api/v1/auth/login"))
+        .json(&json!({"username": username, "password": password}))
+        .send()
+        .await?;
+    ensure!(
+        resp.status().is_success(),
+        "admin login failed ({}): check OMNI_ADMIN_USER / OMNI_ADMIN_PASSWORD",
+        resp.status()
+    );
+    let cookie = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .find(|pair| pair.starts_with("omni_session="))
+        .context("server did not issue session cookie")?
+        .to_owned();
+    Ok(cookie)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -62,7 +87,8 @@ async fn main() -> anyhow::Result<()> {
         .timeout(Duration::from_secs(60))
         .build()?;
     let mut format_logs_text = false;
-    let req = match args.first().map(String::as_str) {
+    let cmd = args.first().map(String::as_str);
+    let mut req = match cmd {
         Some("health") => client.get(format!("{server}/health")),
         Some("list") => client.get(format!(
             "{server}/api/v1/{}",
@@ -119,10 +145,15 @@ async fn main() -> anyhow::Result<()> {
         Some("diagnostics") => client.get(format!("{server}/api/v1/diagnostics")),
         _ => anyhow::bail!("{}", usage()),
     };
-    let r = req
-        .bearer_auth(std::env::var("OMNI_ADMIN_KEY").unwrap_or_else(|_| "local-admin".into()))
-        .send()
-        .await?;
+    if cmd == Some("run") {
+        let app_key = std::env::var("OMNI_APP_KEY")
+            .context("set OMNI_APP_KEY (per-application key) to call /open/v1/pipelines/*/run")?;
+        req = req.bearer_auth(app_key);
+    } else if cmd != Some("health") {
+        let cookie = login_cookie(&client, &server).await?;
+        req = req.header(reqwest::header::COOKIE, cookie);
+    }
+    let r = req.send().await?;
     let status = r.status();
     let raw = r.text().await?;
     match serde_json::from_str::<Value>(&raw) {

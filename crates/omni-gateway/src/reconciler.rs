@@ -8,22 +8,35 @@ pub struct ReconcileReport {
     pub stopped_stale: usize,
 }
 
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 100)
+        .unwrap_or(default)
+}
+
 pub fn start_background_tasks(app: App) {
-    // 1. Periodic atomic metrics flusher (every 5s)
-    let flush_db = app.db.clone();
+    // 1. Periodic atomic metrics & per-app usage flusher (every 5s)
+    let flush_app = app.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            let db = flush_db.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || db.flush_counters()).await {
-                tracing::warn!(error = %e, "metrics counter flush join error");
+            let a = flush_app.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                let _ = a.db.flush_counters();
+                let _ = a.flush_usage();
+            })
+            .await
+            {
+                tracing::warn!(error = %e, "metrics/usage flusher join error");
             }
         }
     });
 
-    // 2. Periodic background janitor for bounded audit collections & evidence TTL (every 60s)
+    // 2. Periodic background janitor for configurable audit collections, sessions, idempotency & evidence TTL (every 60s)
     let janitor_db = app.db.clone();
     let janitor_artifacts = app.artifacts.clone();
     tokio::spawn(async move {
@@ -36,6 +49,11 @@ pub fn start_background_tasks(app: App) {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(2048)
             .saturating_mul(1024 * 1024);
+        let max_alerts = env_usize("OMNI_RETENTION_ALERTS_MAX", 50_000);
+        let max_deliveries = env_usize("OMNI_RETENTION_DELIVERIES_MAX", 20_000);
+        let max_jobs = env_usize("OMNI_RETENTION_JOBS_MAX", 10_000);
+        let max_events = env_usize("OMNI_RETENTION_EVENTS_MAX", 10_000);
+        let max_runs = env_usize("OMNI_RETENTION_RUNS_MAX", 10_000);
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -43,10 +61,17 @@ pub fn start_background_tasks(app: App) {
             let db = janitor_db.clone();
             let artifacts = janitor_artifacts.clone();
             match tokio::task::spawn_blocking(move || {
-                let pruned = db.prune_all(500)?;
-                let alerts_pruned = db.prune("alerts", 2000)?;
+                let ts = now();
+                let mut removed = 0usize;
+                removed += db.prune("events", max_events)?;
+                removed += db.prune("runs", max_runs)?;
+                removed += db.prune("jobs", max_jobs)?;
+                removed += db.prune_deliveries(max_deliveries, ts.saturating_sub(86_400))?;
+                removed += db.prune("alerts", max_alerts)?;
+                removed += db.prune_sessions(ts)?;
+                removed += db.prune_idempotency_keys(ts)?;
                 let ev_pruned = artifacts.prune_evidence(retention_days, max_bytes);
-                Ok::<_, anyhow::Error>((pruned + alerts_pruned, ev_pruned))
+                Ok::<_, anyhow::Error>((removed, ev_pruned))
             })
             .await
             {

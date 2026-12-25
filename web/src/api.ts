@@ -565,26 +565,98 @@ export type Hook = Entity & {
   format: 'json' | 'dingtalk' | 'feishu' | 'wecom'
   events: string[]
   secret?: string
+  has_secret?: boolean
+  enabled?: boolean
+  tenant_id?: string | null
+  timeout_sec?: number
+  max_attempts?: number
+  headers?: Record<string, string>
+  filters?: {
+    stream_ids?: string[]
+    regions?: string[]
+    risk_levels?: string[]
+    pipeline_ids?: string[]
+    min_score?: number
+  }
   created?: number
 }
 
 export type AppKey = Entity & {
   qps: number
   scopes: string[]
+  tenant_id?: string | null
+  disabled?: boolean
+  has_secondary_key?: boolean
+  secondary_expires_at?: number
+  allowed_models?: string[]
+  allowed_algorithms?: string[]
+  allowed_kbs?: string[]
+  allowed_pipelines?: string[]
   callback_id?: string
+  applicant?: string
   key?: string
   created?: number
   rotated_at?: number
 }
 
+export type AppKeyRequest = {
+  id: string
+  name: string
+  applicant: string
+  contact?: string
+  tenant_id?: string | null
+  scopes: string[]
+  qps: number
+  reason?: string
+  status: 'pending' | 'approved' | 'rejected'
+  app_id?: string
+  approved_scopes?: string[]
+  approved_qps?: number
+  key_unclaimed?: boolean
+  claimed_at?: number
+  reviewed_by?: string
+  reviewed_at?: number
+  reject_reason?: string
+  created: number
+}
+
+export type AppUsageRow = {
+  day: string
+  scope: string
+  requests: number
+  errors_4xx: number
+  errors_5xx: number
+  rate_limited: number
+  input_tokens: number
+  output_tokens: number
+}
+
+export type AppUsageResponse = {
+  app_id: string
+  name?: string
+  tenant_id?: string | null
+  qps?: number
+  daily: AppUsageRow[]
+}
+
 export type Delivery = {
   id: string
   webhook_id: string
+  tenant_id?: string | null
   event: string
   status: 'pending' | 'delivered' | 'failed'
   attempts: number
+  max_attempts?: number
+  http_status?: number | null
+  latency_ms?: number
+  response_snippet?: string | null
   created: number
   error?: string
+}
+
+export type AuthUser = {
+  username: string
+  role: string
 }
 
 export type Metrics = Partial<
@@ -611,13 +683,6 @@ export type Data = { [K in keyof Resources]: Resources[K][] } & {
 }
 
 export const isLocalHost = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
-export let token = sessionStorage.getItem('omni-key') ?? (isLocalHost ? 'local-admin' : '')
-
-export function setToken(key: string) {
-  if (key) sessionStorage.setItem('omni-key', key)
-  else sessionStorage.removeItem('omni-key')
-  token = key
-}
 
 export class ApiError extends Error {
   status: number
@@ -639,9 +704,9 @@ export async function request<T>(
   const response = await fetch(path.startsWith('/') ? path : '/api/v1/' + path, {
     signal,
     method,
+    credentials: 'same-origin',
     body: body === undefined ? undefined : JSON.stringify(body),
     headers: {
-      Authorization: 'Bearer ' + token,
       'Content-Type': 'application/json',
     },
   })
@@ -660,11 +725,94 @@ export async function request<T>(
     }
     throw new ApiError(
       response.status,
-      response.status === 401 ? '认证失败，请检查管理密钥' : error || response.statusText,
+      response.status === 401 ? '登录状态已失效，请重新登录' : error || response.statusText,
       reqId,
     )
   }
   return JSON.parse(text)
+}
+
+export function getAuthMe(signal?: AbortSignal) {
+  return request<AuthUser>('/api/v1/auth/me', undefined, signal)
+}
+
+export function loginAdmin(username: string, password: string) {
+  return request<AuthUser & { expires_at: number }>('/api/v1/auth/login', { username, password })
+}
+
+export function logoutAdmin() {
+  return request<{ ok: boolean }>('/api/v1/auth/logout', {})
+}
+
+export function changeAdminPassword(old_password: string, new_password: string) {
+  return request<{ ok: boolean }>('/api/v1/auth/password', { old_password, new_password })
+}
+
+export function applyAppKey(payload: {
+  name: string
+  applicant: string
+  contact?: string
+  tenant_id?: string
+  scopes: string[]
+  qps?: number
+  reason?: string
+}) {
+  return request<{
+    request_id: string
+    claim_secret: string
+    status: string
+    message: string
+  }>('/open/v1/apps/apply', payload)
+}
+
+export function claimAppKey(request_id: string, claim_secret: string) {
+  return request<{
+    request_id: string
+    status: 'pending' | 'approved' | 'rejected' | 'claimed'
+    app_id?: string
+    name?: string
+    tenant_id?: string
+    scopes?: string[]
+    qps?: number
+    key?: string
+    claimed?: boolean
+    reject_reason?: string
+    message?: string
+  }>('/open/v1/apps/claim', { request_id, claim_secret })
+}
+
+export function listAppRequests(signal?: AbortSignal) {
+  return request<AppKeyRequest[]>('app-requests', undefined, signal)
+}
+
+export function approveAppRequest(
+  id: string,
+  overrides?: {
+    scopes?: string[]
+    qps?: number
+    tenant_id?: string
+    note?: string
+  },
+) {
+  return request<{ request: AppKeyRequest; app: AppKey }>(
+    `app-requests/${encodeURIComponent(id)}/approve`,
+    overrides ?? {},
+  )
+}
+
+export function rejectAppRequest(id: string, reason?: string) {
+  return request<AppKeyRequest>(`app-requests/${encodeURIComponent(id)}/reject`, { reason })
+}
+
+export function getAppUsage(id: string) {
+  return request<AppUsageResponse>(`apps/${encodeURIComponent(id)}/usage`)
+}
+
+export function retryFailedDeliveries(webhook_id?: string, limit = 100) {
+  return request<{ ok: boolean; retried: number }>('deliveries/retry-failed', {
+    ...(webhook_id ? { webhook_id } : {}),
+    limit,
+  })
 }
 
 export function save<K extends keyof Resources>(
@@ -929,8 +1077,8 @@ export function deleteKbDocument(kbId: string, docId: string) {
   )
 }
 
-export function rotateAppKey(id: string) {
-  return request<AppKey>(`apps/${id}/rotate`, {})
+export function rotateAppKey(id: string, grace_period_sec = 86400) {
+  return request<AppKey>(`apps/${id}/rotate`, { grace_period_sec })
 }
 
 export function pingNode(id: string) {
@@ -945,8 +1093,8 @@ export async function listWeights(signal?: AbortSignal): Promise<WeightFile[]> {
 export async function uploadWeight(file: File): Promise<WeightFile> {
   const res = await fetch('/api/v1/weights?name=' + encodeURIComponent(file.name), {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
-      Authorization: 'Bearer ' + token,
       'Content-Type': 'application/octet-stream',
     },
     body: file,
@@ -959,7 +1107,7 @@ export async function uploadWeight(file: File): Promise<WeightFile> {
     } catch {
       error = text.slice(0, 240)
     }
-    throw Error(res.status === 401 ? '认证失败，请检查管理密钥' : error || res.statusText)
+    throw Error(res.status === 401 ? '登录状态已失效，请重新登录' : error || res.statusText)
   }
   return JSON.parse(text) as WeightFile
 }
@@ -974,7 +1122,7 @@ export function deleteWeight(name: string) {
 }
 
 export function submitJob(pipeline_id: string, input: Record<string, unknown>) {
-  return request<JobRecord>('/open/v1/jobs', { pipeline_id, input })
+  return request<JobRecord>('/api/v1/jobs', { pipeline_id, input })
 }
 
 export type ChatTurn = {
@@ -1004,12 +1152,12 @@ export async function streamChat({
   signal: AbortSignal
   onDelta: (chunk: string) => void
 }) {
-  const path = protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions'
+  const path = protocol === 'anthropic' ? '/api/v1/messages' : '/api/v1/chat/completions'
   const res = await fetch(path, {
     method: 'POST',
+    credentials: 'same-origin',
     signal,
     headers: {
-      Authorization: 'Bearer ' + token,
       'Content-Type': 'application/json',
       ...(protocol === 'anthropic' ? { 'anthropic-version': '2023-06-01' } : {}),
     },
@@ -1195,7 +1343,7 @@ export async function streamSystemLogs(
   if (params.q) qs.set('q', params.q)
   const suffix = qs.toString() ? `?${qs.toString()}` : ''
   const res = await fetch(`/api/v1/logs/stream${suffix}`, {
-    headers: { Authorization: 'Bearer ' + token },
+    credentials: 'same-origin',
     signal,
   })
   if (!res.ok || !res.body) {
@@ -1227,7 +1375,7 @@ export async function eventStream(
   opened: () => void,
 ) {
   const res = await fetch('/api/v1/events/stream', {
-    headers: { Authorization: 'Bearer ' + token },
+    credentials: 'same-origin',
     signal,
   })
   if (!res.ok || !res.body) throw new ApiError(res.status, res.statusText || 'SSE connection failed')
@@ -1257,7 +1405,7 @@ export async function streamEvents(
   receive: (snap: StreamSnapshot) => void,
 ) {
   const res = await fetch(`/api/v1/streams/${encodeURIComponent(id)}/events`, {
-    headers: { Authorization: 'Bearer ' + token },
+    credentials: 'same-origin',
     signal,
   })
   if (!res.ok || !res.body) {
@@ -1316,7 +1464,7 @@ export async function streamMjpeg(
   const qs = sp.toString()
   const url = `/api/v1/streams/${encodeURIComponent(id)}/mjpeg${qs ? `?${qs}` : ''}`
   const res = await fetch(url, {
-    headers: { Authorization: 'Bearer ' + token },
+    credentials: 'same-origin',
     signal,
   })
   if (!res.ok || !res.body) {
@@ -1416,8 +1564,8 @@ export async function streamMultiplex(
 ) {
   const res = await fetch('/api/v1/streams/multiplex', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
-      Authorization: 'Bearer ' + token,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ streams }),
@@ -1632,7 +1780,7 @@ export async function fetchEvidenceUrl(path: string, signal?: AbortSignal): Prom
   const cached = evidenceCache.get(path)
   if (cached) return cached
   const res = await fetch(path, {
-    headers: { Authorization: 'Bearer ' + token },
+    credentials: 'same-origin',
     signal,
   })
   if (!res.ok) throw new ApiError(res.status, 'Failed to load evidence image')
@@ -1767,7 +1915,7 @@ export async function downloadFlywheelExport(
   const sp = new URLSearchParams({ format })
   if (verdict) sp.set('verdict', verdict)
   const res = await fetch(`/api/v1/flywheel/export?${sp.toString()}`, {
-    headers: { Authorization: 'Bearer ' + token },
+    credentials: 'same-origin',
   })
   if (!res.ok) throw new ApiError(res.status, '导出失败')
   const blob = await res.blob()

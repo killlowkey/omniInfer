@@ -58,6 +58,7 @@ pub async fn bootstrap(State(app): State<App>) -> Api {
         "runs": app.db.count_kind("runs")?,
         "jobs": app.db.count_kind("jobs")?,
         "alerts": app.db.count_kind("alerts")?,
+        "app_requests_pending": app.db.count_by_json_eq("app_requests", "status", "pending").unwrap_or(0),
         "feedback_samples": app.db.count_kind("feedback_samples")?,
         "negative_memories": app.db.count_kind("negative_memories")?,
     });
@@ -661,6 +662,8 @@ pub async fn benchmark(State(app): State<App>, Json(body): Json<Value>) -> Api {
             node_id: assigned,
             created: ts,
             persisted: false,
+            tenant_id: None,
+            external_id: None,
         });
     }
     let route_ms = t_route.elapsed().as_secs_f64() * 1000.0;
@@ -723,6 +726,8 @@ pub struct StreamPageQuery {
     pub node_id: Option<String>,
     pub region: Option<String>,
     pub engine: Option<String>,
+    pub tenant_id: Option<String>,
+    pub external_id: Option<String>,
 }
 
 /// Paginated high-speed query over real + simulated cluster streams.
@@ -733,6 +738,8 @@ pub async fn streams_page(State(app): State<App>, Query(q): Query<StreamPageQuer
         node_id: q.node_id,
         region: q.region,
         engine: q.engine,
+        tenant_id: q.tenant_id,
+        external_id: q.external_id,
     };
     let page_num = q.page.unwrap_or(1).clamp(1, 100_000);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
@@ -839,6 +846,8 @@ pub async fn streams_batch_create(State(app): State<App>, Json(body): Json<Value
                 node_id,
                 created: ts,
                 persisted: false,
+                tenant_id: item["tenant_id"].as_str().map(str::to_owned),
+                external_id: item["external_id"].as_str().map(str::to_owned),
             });
         }
     } else if let Some(count) = body["count"].as_u64() {
@@ -878,6 +887,8 @@ pub async fn streams_batch_create(State(app): State<App>, Json(body): Json<Value
                 node_id,
                 created: ts,
                 persisted: false,
+                tenant_id: None,
+                external_id: None,
             });
         }
     } else {
@@ -1031,6 +1042,47 @@ pub async fn prometheus_metrics(State(app): State<App>) -> Response {
     out.push_str(&format!(
         "omni_vlm_queue_dropped_total {vlm_queue_dropped}\n"
     ));
+
+    let deliv_pending = app
+        .db
+        .count_by_json_eq("deliveries", "status", "pending")
+        .unwrap_or(0);
+    let deliv_failed = app
+        .db
+        .count_by_json_eq("deliveries", "status", "failed")
+        .unwrap_or(0);
+    out.push_str("# HELP omni_webhook_deliveries_pending Pending webhook deliveries in outbox\n");
+    out.push_str("# TYPE omni_webhook_deliveries_pending gauge\n");
+    out.push_str(&format!(
+        "omni_webhook_deliveries_pending {deliv_pending}\n"
+    ));
+    out.push_str("# HELP omni_webhook_deliveries_failed Permanently failed webhook deliveries\n");
+    out.push_str("# TYPE omni_webhook_deliveries_failed gauge\n");
+    out.push_str(&format!("omni_webhook_deliveries_failed {deliv_failed}\n"));
+
+    let _ = app.flush_usage();
+    if let Ok(app_totals) = app.db.query_all_app_usage_totals()
+        && !app_totals.is_empty()
+    {
+        out.push_str("# HELP omni_app_requests_total Total Open API requests per application\n");
+        out.push_str("# TYPE omni_app_requests_total counter\n");
+        for (aid, reqs, _) in &app_totals {
+            let safe = aid.replace('"', "");
+            out.push_str(&format!(
+                "omni_app_requests_total{{app_id=\"{safe}\"}} {reqs}\n"
+            ));
+        }
+        out.push_str(
+            "# HELP omni_app_rate_limited_total Total rate-limited requests per application\n",
+        );
+        out.push_str("# TYPE omni_app_rate_limited_total counter\n");
+        for (aid, _, limited) in &app_totals {
+            let safe = aid.replace('"', "");
+            out.push_str(&format!(
+                "omni_app_rate_limited_total{{app_id=\"{safe}\"}} {limited}\n"
+            ));
+        }
+    }
 
     (
         [(

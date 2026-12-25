@@ -708,7 +708,7 @@ function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () =>
           if (type === 'cv') {
             setResult(await request(kind + '/' + model + '/test', { image }))
           } else if (type === 'embedding') {
-            setResult(await request('/v1/embeddings', { model, input: text }))
+            setResult(await request('/api/v1/embeddings', { model, input: text }))
           } else {
             const content = image
               ? [
@@ -717,7 +717,7 @@ function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () =>
                 ]
               : text
             setResult(
-              await request('/v1/chat/completions', {
+              await request('/api/v1/chat/completions', {
                 model,
                 messages: [{ role: 'user', content }],
                 stream: false,

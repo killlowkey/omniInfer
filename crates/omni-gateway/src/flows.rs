@@ -411,7 +411,34 @@ impl App {
                 {
                     result["alert_id"] = alert["id"].clone();
                     result["evidence"] = alert["evidence"].clone();
+                    if !alert["evidence_urls"].is_null() {
+                        result["evidence_urls"] = alert["evidence_urls"].clone();
+                    }
                     result["triage_result"] = alert["triage_result"].clone();
+                    result["risk_level"] = alert["risk_level"].clone();
+                    for k in [
+                        "tenant_id",
+                        "external_id",
+                        "stream_external_id",
+                        "region",
+                        "metadata",
+                    ] {
+                        if !alert[k].is_null() {
+                            result[k] = alert[k].clone();
+                        }
+                    }
+                } else {
+                    for k in [
+                        "tenant_id",
+                        "external_id",
+                        "stream_external_id",
+                        "region",
+                        "metadata",
+                    ] {
+                        if !input_snapshot[k].is_null() && result[k].is_null() {
+                            result[k] = input_snapshot[k].clone();
+                        }
+                    }
                 }
 
                 let obj = result.as_object_mut().context("object")?;
@@ -742,18 +769,22 @@ pub async fn chunks(State(app): State<App>, Path(kb): Path<String>) -> Api {
 }
 pub async fn search(
     State(app): State<App>,
+    Extension(user): Extension<Principal>,
     Path(kb): Path<String>,
     uri: axum::extract::OriginalUri,
     Json(v): Json<Value>,
 ) -> Api {
+    user.enforce_allowlist("allowed_kbs", &kb)?;
     let q = field(&v, "query")?;
     let citations = app
         .search(&kb, q, v["top_k"].as_u64().unwrap_or(5) as usize)
         .await?;
     if uri.path().ends_with("/ask") {
+        let model = v["model"].as_str().unwrap_or("demo");
+        user.enforce_allowlist("allowed_models", model)?;
         let answer = app
             .answer(
-                v["model"].as_str().unwrap_or("demo"),
+                model,
                 "结合以下资料回答，并标注出处。",
                 &json!({"query":q,"citations":citations}),
                 false,
@@ -763,62 +794,160 @@ pub async fn search(
     }
     Ok(Json(json!(citations)))
 }
-pub async fn run(State(app): State<App>, Path(pid): Path<String>, Json(input): Json<Value>) -> Api {
-    Ok(Json(app.run(&pid, input, None).await?))
+pub async fn run(
+    State(app): State<App>,
+    Extension(user): Extension<Principal>,
+    Path(pid): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(mut input): Json<Value>,
+) -> Result<Response, Error> {
+    user.enforce_allowlist("allowed_pipelines", &pid)?;
+    if let Some(obj) = input.as_object_mut()
+        && let Some(ref tid) = user.tenant_id
+    {
+        obj.insert("tenant_id".into(), json!(tid));
+    }
+    let body_clone = input.clone();
+    let route_key = format!("POST:/open/v1/pipelines/{pid}/run");
+    let app_c = app.clone();
+    idempotency::run_idempotent(
+        &app_c,
+        &user,
+        &route_key,
+        &headers,
+        &body_clone,
+        || async move { Ok(Json(app.run(&pid, input, None).await?)) },
+    )
+    .await
 }
 pub async fn job(
     State(app): State<App>,
     Extension(user): Extension<Principal>,
+    headers: axum::http::HeaderMap,
     Json(v): Json<Value>,
-) -> Api {
-    let pid = field(&v, "pipeline_id")?.to_owned();
-    app.db.get("pipelines", &pid)?;
-    let permit = app.bg_semaphore.clone().try_acquire_owned().map_err(|_| {
-        tracing::warn!(pipeline_id = %pid, owner = %user.id, "background job rejected: concurrency limit reached");
-        Error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many concurrent background pipeline jobs".into(),
-        )
-    })?;
-    let job_id = id();
-    let mut job =
-        json!({"id":job_id,"owner":user.id,"status":"pending","created":now(),"pipeline_id":pid});
-    app.db.put("jobs", &job)?;
-    let response = job.clone();
-    let rid = logging::current_request_id().unwrap_or_else(logging::new_request_id);
-    let span =
-        tracing::info_span!("bg_job", request_id = %rid, job_id = %job_id, pipeline_id = %pid);
-    tokio::spawn(
-        logging::CURRENT_REQUEST_ID
-            .scope(rid, async move {
-                let _permit = permit;
-                let event_name = match app
-                    .run(&pid, v.get("input").cloned().unwrap_or(json!({})), None)
-                    .await
-                {
-                    Ok(result) => {
-                        job["status"] = json!("completed");
-                        job["result"] = strip_heavy_images(&result);
-                        "job.completed"
+) -> Result<Response, Error> {
+    let body_clone = v.clone();
+    let app_c = app.clone();
+    let user_c = user.clone();
+    idempotency::run_idempotent(&app_c, &user_c, "POST:/open/v1/jobs", &headers, &body_clone, || async move {
+        let pid = field(&v, "pipeline_id")?.to_owned();
+        user.enforce_allowlist("allowed_pipelines", &pid)?;
+        app.db.get("pipelines", &pid)?;
+
+        let ephemeral_target = if let Some(cb_url) = v["callback_url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            admin::validate_url(cb_url)?;
+            if let Some(hmap) = v["callback_headers"].as_object() {
+                for (k, val) in hmap {
+                    if k.trim().is_empty()
+                        || omni_webhook::is_reserved_header(k)
+                        || !val.is_string()
+                    {
+                        return Err(Error(
+                            StatusCode::BAD_REQUEST,
+                            format!("invalid callback_headers entry '{k}'"),
+                        ));
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "background pipeline job failed");
-                        job["status"] = json!("failed");
-                        job["error"] = json!(format!("{e:#}"));
-                        "job.failed"
-                    }
-                };
-                if let Err(e) = app
-                    .db
-                    .put("jobs", &job)
-                    .and_then(|_| app.emit(event_name, job, user.app["callback_id"].as_str()))
-                {
-                    tracing::warn!(error = %e, "job audit write failed");
                 }
-            })
-            .instrument(span),
-    );
-    Ok(Json(response))
+            }
+            Some(json!({
+                "url": cb_url,
+                "format": "json",
+                "secret": v["callback_secret"].as_str().unwrap_or(""),
+                "headers": v["callback_headers"].clone(),
+                "tenant_id": user.tenant_id.clone(),
+                "timeout_sec": 10,
+                "max_attempts": 8,
+            }))
+        } else {
+            None
+        };
+
+        let mut ctx = json!({
+            "tenant_id": user.tenant_id.clone().or_else(|| v["tenant_id"].as_str().map(str::to_owned)),
+            "external_id": v["external_id"].clone(),
+            "metadata": v["metadata"].clone(),
+        });
+        admin::validate_business_context(&mut ctx)?;
+
+        let permit = app.bg_semaphore.clone().try_acquire_owned().map_err(|_| {
+            tracing::warn!(pipeline_id = %pid, owner = %user.id, "background job rejected: concurrency limit reached");
+            Error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many concurrent background pipeline jobs".into(),
+            )
+        })?;
+        let job_id = id();
+        let mut job = json!({
+            "id": job_id,
+            "owner": user.id,
+            "tenant_id": ctx["tenant_id"],
+            "external_id": ctx["external_id"],
+            "metadata": ctx["metadata"],
+            "status": "pending",
+            "created": now(),
+            "pipeline_id": pid,
+        });
+        app.db.put("jobs", &job)?;
+        let response = job.clone();
+
+        let mut run_input = v.get("input").cloned().unwrap_or_else(|| json!({}));
+        if let Some(obj) = run_input.as_object_mut() {
+            for k in ["tenant_id", "external_id", "metadata"] {
+                if !ctx[k].is_null() && obj.get(k).is_none_or(Value::is_null) {
+                    obj.insert(k.to_owned(), ctx[k].clone());
+                }
+            }
+        }
+
+        let rid = logging::current_request_id().unwrap_or_else(logging::new_request_id);
+        let span =
+            tracing::info_span!("bg_job", request_id = %rid, job_id = %job_id, pipeline_id = %pid);
+        tokio::spawn(
+            logging::CURRENT_REQUEST_ID
+                .scope(rid, async move {
+                    let _permit = permit;
+                    let event_name = match app.run(&pid, run_input, None).await {
+                        Ok(result) => {
+                            job["status"] = json!("completed");
+                            job["result"] = strip_heavy_images(&result);
+                            "job.completed"
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "background pipeline job failed");
+                            job["status"] = json!("failed");
+                            job["error"] = json!(format!("{e:#}"));
+                            "job.failed"
+                        }
+                    };
+                    if let Err(e) = app.db.put("jobs", &job) {
+                        tracing::warn!(error = %e, "job audit write failed");
+                        return;
+                    }
+                    if let Some(target) = ephemeral_target {
+                        let ev = json!({
+                            "id": id(),
+                            "event": event_name,
+                            "created": now(),
+                            "data": strip_heavy_images(&job),
+                        });
+                        if let Err(e) = app.outbox.enqueue_ephemeral(target, &ev) {
+                            tracing::warn!(error = %e, "ephemeral job callback enqueue failed");
+                        }
+                    } else if let Err(e) =
+                        app.emit(event_name, job, user.app["callback_id"].as_str())
+                    {
+                        tracing::warn!(error = %e, "job event emit failed");
+                    }
+                })
+                .instrument(span),
+        );
+        Ok(Json(response))
+    })
+    .await
 }
 pub async fn status(
     State(app): State<App>,
@@ -826,7 +955,7 @@ pub async fn status(
     Path(id): Path<String>,
 ) -> Api {
     let j = app.db.get("jobs", &id)?;
-    if user.id != "@admin" && j["owner"] != user.id {
+    if !user.is_admin() && j["owner"] != user.id {
         return Err(Error(StatusCode::FORBIDDEN, "forbidden".into()));
     }
     Ok(Json(j))
@@ -881,6 +1010,21 @@ pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
             obj.entry("algorithm_id".to_owned())
                 .or_insert_with(|| json!(a));
         }
+        if let Some(tid) = stream["tenant_id"].as_str().filter(|s| !s.is_empty()) {
+            obj.entry("tenant_id".to_owned())
+                .or_insert_with(|| json!(tid));
+        }
+        if let Some(eid) = stream["external_id"].as_str().filter(|s| !s.is_empty()) {
+            obj.entry("stream_external_id".to_owned())
+                .or_insert_with(|| json!(eid));
+        }
+        if let Some(reg) = stream["region"].as_str().filter(|s| !s.is_empty()) {
+            obj.entry("region".to_owned()).or_insert_with(|| json!(reg));
+        }
+        if stream["metadata"].is_object() {
+            obj.entry("metadata".to_owned())
+                .or_insert_with(|| stream["metadata"].clone());
+        }
     }
     app.db.count("algorithm")?;
     app.emit(
@@ -888,6 +1032,10 @@ pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
         json!({
             "stream_id": sid,
             "pipeline_id": pid,
+            "tenant_id": stream["tenant_id"].clone(),
+            "stream_external_id": stream["external_id"].clone(),
+            "region": stream["region"].clone(),
+            "metadata": stream["metadata"].clone(),
             "score": trigger_input["score"],
             "detections": trigger_input["detections"]
         }),
