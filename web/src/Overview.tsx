@@ -18,6 +18,7 @@ import {
   Play,
   RefreshCcw,
   ScanLine,
+  Server,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -786,11 +787,31 @@ export default function Overview() {
           {
             key: 'nodes',
             label: '算力集群',
-            value: `${onlineNodes}/${Math.max(1, totalNodes)}`,
-            unit: '节点在线',
-            sub: `容量 ${totalCapacity.toLocaleString()} 路 · 平均负载 ${Math.round(avgLoadPct)}%`,
-            icon: <RadialGauge pct={avgLoadPct} tone={loadTone} />,
-            tone: loadTone === 'danger' ? 'danger' : loadTone === 'warn' ? 'warning' : 'success',
+            value:
+              totalNodes === 0
+                ? '暂无节点'
+                : `${onlineNodes}/${totalNodes}`,
+            unit: totalNodes === 0 ? undefined : '节点在线',
+            sub:
+              totalNodes === 0
+                ? '请启动或接入计算节点'
+                : onlineNodes === 0
+                  ? `离线 ${totalNodes} 台 · 暂无可用负载样本`
+                  : `容量 ${totalCapacity.toLocaleString()} 路 · 平均负载 ${Math.round(avgLoadPct)}%`,
+            icon:
+              onlineNodes > 0 ? (
+                <RadialGauge pct={avgLoadPct} tone={loadTone} />
+              ) : (
+                <Server size={14} />
+              ),
+            tone:
+              onlineNodes === 0
+                ? 'warning'
+                : loadTone === 'danger'
+                  ? 'danger'
+                  : loadTone === 'warn'
+                    ? 'warning'
+                    : 'success',
             href: '#nodes',
           },
           {

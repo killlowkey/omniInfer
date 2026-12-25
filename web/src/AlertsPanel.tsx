@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -239,7 +240,10 @@ export default function AlertsPanel() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(12)
   const [loading, setLoading] = useState(true)
+  const [listError, setListError] = useState('')
   const [stats, setStats] = useState<AlertStats>()
+  const [statsLoading, setStatsLoading] = useState(true)
+  const [statsError, setStatsError] = useState('')
 
   const [statusFilter, setStatusFilter] = useState<string>('')
   const [triageFilter, setTriageFilter] = useState<string>('')
@@ -277,6 +281,7 @@ export default function AlertsPanel() {
 
   const listTopRef = useRef<HTMLDivElement>(null)
   const reqSeqRef = useRef(0)
+  const statsSeqRef = useRef(0)
   const deepLinkHandledRef = useRef(false)
 
   const openDetail = useCallback((alert: AlertRecord) => {
@@ -306,11 +311,29 @@ export default function AlertsPanel() {
     }
   }, [])
 
+  const refreshStatsOnly = useCallback(async () => {
+    const seq = ++statsSeqRef.current
+    setStatsLoading(true)
+    try {
+      const nextStats = await getAlertStats()
+      if (seq !== statsSeqRef.current) return
+      setStats(nextStats)
+      setStatsError('')
+    } catch (e) {
+      if (seq !== statsSeqRef.current) return
+      setStatsError(e instanceof Error ? e.message : '加载告警统计失败')
+    } finally {
+      if (seq === statsSeqRef.current) setStatsLoading(false)
+    }
+  }, [])
+
   const loadStandard = useCallback(async () => {
     const seq = ++reqSeqRef.current
+    const sSeq = ++statsSeqRef.current
     setLoading(true)
+    setStatsLoading(true)
     try {
-      const [listRes, statsRes] = await Promise.all([
+      const [listOutcome, statsOutcome] = await Promise.allSettled([
         listAlerts({
           status: statusFilter || undefined,
           triage_result: triageFilter || undefined,
@@ -320,15 +343,31 @@ export default function AlertsPanel() {
         }),
         getAlertStats(),
       ])
-      if (seq !== reqSeqRef.current) return
-      setItems(listRes.items)
-      setTotal(listRes.total)
-      setStats(statsRes)
-    } catch (e) {
-      if (seq !== reqSeqRef.current) return
-      notice(e instanceof Error ? e.message : '加载告警失败', 'error')
+      if (seq === reqSeqRef.current) {
+        if (listOutcome.status === 'fulfilled') {
+          setItems(listOutcome.value.items)
+          setTotal(listOutcome.value.total)
+          setListError('')
+        } else {
+          const msg =
+            listOutcome.reason instanceof Error ? listOutcome.reason.message : '加载告警列表失败'
+          setListError(msg)
+          notice(msg, 'error')
+        }
+      }
+      if (sSeq === statsSeqRef.current) {
+        if (statsOutcome.status === 'fulfilled') {
+          setStats(statsOutcome.value)
+          setStatsError('')
+        } else {
+          const msg =
+            statsOutcome.reason instanceof Error ? statsOutcome.reason.message : '加载告警统计失败'
+          setStatsError(msg)
+        }
+      }
     } finally {
       if (seq === reqSeqRef.current) setLoading(false)
+      if (sSeq === statsSeqRef.current) setStatsLoading(false)
     }
   }, [statusFilter, triageFilter, streamFilter, page, pageSize, notice])
 
@@ -341,10 +380,12 @@ export default function AlertsPanel() {
         return
       }
       const seq = ++reqSeqRef.current
+      const sSeq = ++statsSeqRef.current
       setSearching(true)
       setLoading(true)
+      setStatsLoading(true)
       try {
-        const [res, statsRes] = await Promise.all([
+        const [listOutcome, statsOutcome] = await Promise.allSettled([
           searchAlertsSemantic({
             query: q,
             top_k: 48,
@@ -354,19 +395,37 @@ export default function AlertsPanel() {
           }),
           getAlertStats(),
         ])
-        if (seq !== reqSeqRef.current) return
-        setItems(res.items)
-        setTotal(res.total)
-        setSemanticMode(res.search_mode ?? null)
-        setStats(statsRes)
-      } catch (err) {
-        if (seq !== reqSeqRef.current) return
-        notice(err instanceof Error ? err.message : '语义检索失败', 'error')
+        if (seq === reqSeqRef.current) {
+          if (listOutcome.status === 'fulfilled') {
+            setItems(listOutcome.value.items)
+            setTotal(listOutcome.value.total)
+            setSemanticMode(listOutcome.value.search_mode ?? null)
+            setListError('')
+          } else {
+            const msg =
+              listOutcome.reason instanceof Error ? listOutcome.reason.message : '语义检索失败'
+            setListError(msg)
+            notice(msg, 'error')
+          }
+        }
+        if (sSeq === statsSeqRef.current) {
+          if (statsOutcome.status === 'fulfilled') {
+            setStats(statsOutcome.value)
+            setStatsError('')
+          } else {
+            const msg =
+              statsOutcome.reason instanceof Error
+                ? statsOutcome.reason.message
+                : '加载告警统计失败'
+            setStatsError(msg)
+          }
+        }
       } finally {
         if (seq === reqSeqRef.current) {
           setSearching(false)
           setLoading(false)
         }
+        if (sSeq === statsSeqRef.current) setStatsLoading(false)
       }
     },
     [streamFilter, triageFilter, statusFilter, notice],
@@ -538,8 +597,16 @@ export default function AlertsPanel() {
           setSelected((cur) => (cur?.id === mergedUpdated.id ? mergedUpdated : cur))
         }
 
-        const nextStats = await getAlertStats()
-        setStats(nextStats)
+        try {
+          const sSeq = ++statsSeqRef.current
+          const nextStats = await getAlertStats()
+          if (sSeq === statsSeqRef.current) {
+            setStats(nextStats)
+            setStatsError('')
+          }
+        } catch (statsErr) {
+          setStatsError(statsErr instanceof Error ? statsErr.message : '告警统计刷新失败')
+        }
 
         const baseMsg =
           verdict === 'false_positive'
@@ -822,12 +889,38 @@ export default function AlertsPanel() {
   const selectedDetections = selected?.small_model.detections ?? []
   const visibleDetections = showAllDets ? selectedDetections : selectedDetections.slice(0, 5)
 
+  const hasFreshStats = Boolean(stats) && !statsError
+  const headerStatus =
+    statsLoading && !stats ? (
+      <StatusDot tone="neutral" label="统计加载中…" />
+    ) : statsError && !stats ? (
+      <StatusDot tone="danger" label="统计加载失败" title={statsError} />
+    ) : statsError && stats ? (
+      <StatusDot
+        tone="warning"
+        label={`统计可能过期（上次 ${stats.pending} 待处置）`}
+        title={statsError}
+      />
+    ) : hasFreshStats && stats ? (
+      stats.pending > 0 ? (
+        <StatusDot tone="warning" pulse label={`${stats.pending} 条待处置`} />
+      ) : (
+        <StatusDot tone="success" label="全部已处置" />
+      )
+    ) : (
+      <StatusDot tone="neutral" label="统计待同步" />
+    )
+
   const kpiItems = [
     {
       key: 'all',
       label: '小模型初筛总量',
-      value: (stats?.screened ?? 0).toLocaleString(),
-      sub: `高置信直出 ${stats?.direct_confirmed ?? 0} · 规则过滤 ${stats?.rule_filtered ?? 0}`,
+      value: stats ? stats.screened.toLocaleString() : '—',
+      sub: stats
+        ? `高置信直出 ${stats.direct_confirmed} · 规则过滤 ${stats.rule_filtered}${statsError ? '（可能过期）' : ''}`
+        : statsError
+          ? '统计加载失败'
+          : '加载中…',
       active: !statusFilter && !triageFilter,
       title: '点击查看全部告警',
       onClick: () => {
@@ -839,8 +932,12 @@ export default function AlertsPanel() {
     {
       key: 'vlm_confirmed',
       label: 'VLM 大模型复核',
-      value: (stats?.vlm_reviewed ?? 0).toLocaleString(),
-      sub: `均耗 ${stats?.avg_vlm_latency_ms ?? 0} ms · ${(stats?.vlm_tokens_total ?? 0).toLocaleString()} tokens`,
+      value: stats ? stats.vlm_reviewed.toLocaleString() : '—',
+      sub: stats
+        ? `均耗 ${stats.avg_vlm_latency_ms} ms · ${stats.vlm_tokens_total.toLocaleString()} tokens`
+        : statsError
+          ? '统计加载失败'
+          : '加载中…',
       active: triageFilter === 'confirmed' && !statusFilter,
       title: '点击筛选 VLM 确认真警',
       onClick: () => {
@@ -852,10 +949,14 @@ export default function AlertsPanel() {
     {
       key: 'vlm_filtered',
       label: 'VLM 拦截误报',
-      value: stats?.vlm_filtered ?? 0,
-      unit: `${stats?.false_positive_reduction_rate ?? 0}% 降误报`,
-      tone: 'success' as const,
-      sub: `困难样本 ${stats?.feedback_samples ?? 0} · 防误报规则 ${stats?.negative_memories ?? 0}`,
+      value: stats ? stats.vlm_filtered : '—',
+      unit: stats ? `${stats.false_positive_reduction_rate}% 降误报` : undefined,
+      tone: (stats ? 'success' : 'neutral') as 'success' | 'neutral',
+      sub: stats
+        ? `困难样本 ${stats.feedback_samples} · 防误报规则 ${stats.negative_memories}`
+        : statsError
+          ? '统计加载失败'
+          : '加载中…',
       active: triageFilter === 'filtered' && !statusFilter,
       title: '点击筛选 VLM 过滤拦截记录',
       onClick: () => {
@@ -867,9 +968,13 @@ export default function AlertsPanel() {
     {
       key: 'pending',
       label: '待人工处置',
-      value: String(stats?.pending ?? 0),
-      tone: ((stats?.pending ?? 0) > 0 ? 'warning' : 'neutral') as 'warning' | 'neutral',
-      sub: `人工确认 ${stats?.human_confirmed ?? 0} · 人工误报 ${stats?.human_false_positive ?? 0}`,
+      value: stats ? String(stats.pending) : '—',
+      tone: (stats && stats.pending > 0 ? 'warning' : 'neutral') as 'warning' | 'neutral',
+      sub: stats
+        ? `人工确认 ${stats.human_confirmed} · 人工误报 ${stats.human_false_positive}`
+        : statsError
+          ? '统计加载失败'
+          : '加载中…',
       active: statusFilter === 'pending' && !triageFilter,
       title: '点击筛选待人工处置告警',
       onClick: () => {
@@ -885,13 +990,7 @@ export default function AlertsPanel() {
       <PageHeader
         title="告警复核"
         description="支持自然语言以文搜告警、证据框联动核查与一键反哺数据飞轮"
-        status={
-          <StatusDot
-            tone={(stats?.pending ?? 0) > 0 ? 'warning' : 'success'}
-            pulse={(stats?.pending ?? 0) > 0}
-            label={(stats?.pending ?? 0) > 0 ? `${stats?.pending} 条待处置` : '全部已处置'}
-          />
-        }
+        status={headerStatus}
         secondaryActions={
           <>
             <button
@@ -905,7 +1004,7 @@ export default function AlertsPanel() {
             </button>
             <button type="button" className="btn-sm" onClick={() => navigate('#flywheel')}>
               <Layers size={14} />
-              数据飞轮 ({stats?.feedback_samples ?? 0})
+              数据飞轮{stats ? ` (${stats.feedback_samples})` : ''}
             </button>
           </>
         }
@@ -934,8 +1033,42 @@ export default function AlertsPanel() {
       {/* Flat Hairline-Divided Interactive Metric Strip */}
       <MetricStrip items={kpiItems} ariaLabel="告警统计与快捷筛选" />
 
+      {statsError && (
+        <div className="inline-alert" role="alert">
+          <AlertCircle size={15} />
+          <span className="grow">
+            告警统计获取失败（{statsError}），告警列表仍可正常查看与处置。
+          </span>
+          <button
+            type="button"
+            className="btn-sm"
+            disabled={statsLoading}
+            onClick={() => void refreshStatsOnly()}
+          >
+            <RefreshCw size={13} className={statsLoading ? 'animate-spin' : undefined} />
+            重试统计
+          </button>
+        </div>
+      )}
+
+      {listError && (
+        <div className="inline-alert" role="alert">
+          <AlertCircle size={15} />
+          <span className="grow">告警列表加载失败：{listError}</span>
+          <button
+            type="button"
+            className="btn-sm"
+            disabled={loading}
+            onClick={handleRefresh}
+          >
+            <RefreshCw size={13} className={loading ? 'animate-spin' : undefined} />
+            重试列表
+          </button>
+        </div>
+      )}
+
       {/* Single-Row Calm Filter Bar */}
-      <div ref={listTopRef} className="stack-sm">
+      <div ref={listTopRef} className="stack-sm scroll-anchor">
         <FilterBar
           left={
             <form

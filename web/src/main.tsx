@@ -353,6 +353,7 @@ function App() {
   const [spotlightOpen, setSpotlightOpen] = useState(false)
   const [menu, setMenu] = useState(false)
   const [railCollapsed, setRailCollapsed] = useState<boolean>(readRailCollapsed)
+  const [railTip, setRailTip] = useState<{ text: string; top: number; left: number } | null>(null)
   const [theme, setThemeState] = useState<ThemePref>(readThemePref)
   const [pendingAlertsCount, setPendingAlertsCount] = useState(0)
   const [pendingAppReqCount, setPendingAppReqCount] = useState(0)
@@ -417,12 +418,28 @@ function App() {
   }, [])
 
   const toggleRailCollapsed = useCallback(() => {
+    setRailTip(null)
     setRailCollapsed((prev) => {
       const next = !prev
       localStorage.setItem('omni-rail-collapsed', next ? '1' : '0')
       return next
     })
   }, [])
+
+  const showRailTip = useCallback(
+    (el: HTMLElement, text: string) => {
+      if (!railCollapsed || menu) return
+      const rect = el.getBoundingClientRect()
+      setRailTip({ text, top: rect.top + rect.height / 2, left: rect.right + 10 })
+    },
+    [railCollapsed, menu],
+  )
+
+  const hideRailTip = useCallback(() => setRailTip(null), [])
+
+  useEffect(() => {
+    if (!railCollapsed || menu) setRailTip(null)
+  }, [railCollapsed, menu, page])
 
   const cycleTheme = useCallback(() => {
     const order: ThemePref[] = ['light', 'dark', 'system']
@@ -934,7 +951,10 @@ function App() {
       )}
 
       {authUser && (
-        <aside className={`rail ${menu ? 'open' : ''} ${railCollapsed ? 'collapsed' : ''}`} aria-label="主导航">
+        <aside
+          className={`rail ${menu ? 'open' : ''} ${railCollapsed && !menu ? 'collapsed' : ''}`}
+          aria-label="主导航"
+        >
           <div className="rail-mobile-head">
             <div className="topbar-brand">
               <img src="/mark.svg" alt="OmniInfer" />
@@ -950,7 +970,7 @@ function App() {
             </button>
           </div>
 
-          <div className="rail-scroll">
+          <div className="rail-scroll" onScroll={hideRailTip}>
             {NAV_GROUPS.map((group) => (
               <div className="rail-group" key={group.label}>
                 <div className="rail-group-title">{group.label}</div>
@@ -966,10 +986,14 @@ function App() {
                       href={'#' + id}
                       className="rail-link"
                       aria-current={page === id ? 'page' : undefined}
-                      data-tooltip={railCollapsed ? tooltipText : undefined}
-                      title={railCollapsed ? tooltipText : undefined}
+                      aria-label={railCollapsed && !menu ? tooltipText : undefined}
+                      onMouseEnter={(e) => showRailTip(e.currentTarget, tooltipText)}
+                      onMouseLeave={hideRailTip}
+                      onFocus={(e) => showRailTip(e.currentTarget, tooltipText)}
+                      onBlur={hideRailTip}
                       onClick={(e) => {
                         e.preventDefault()
+                        hideRailTip()
                         setMenu(false)
                         navigate('#' + id)
                       }}
@@ -992,8 +1016,12 @@ function App() {
               target="_blank"
               rel="noreferrer"
               className="rail-footer-link"
-              data-tooltip={railCollapsed ? 'OpenAPI 规范' : undefined}
-              title="查看 OpenAPI 3.1 接口规范"
+              aria-label={railCollapsed && !menu ? 'OpenAPI 规范' : undefined}
+              title={!railCollapsed || menu ? '查看 OpenAPI 3.1 接口规范' : undefined}
+              onMouseEnter={(e) => showRailTip(e.currentTarget, 'OpenAPI 规范')}
+              onMouseLeave={hideRailTip}
+              onFocus={(e) => showRailTip(e.currentTarget, 'OpenAPI 规范')}
+              onBlur={hideRailTip}
             >
               <FileCode2 />
               <span className="rail-link-text">OpenAPI 规范</span>
@@ -1010,6 +1038,16 @@ function App() {
             {railCollapsed ? <ChevronRight /> : <ChevronLeft />}
           </button>
         </aside>
+      )}
+
+      {authUser && railTip && railCollapsed && !menu && (
+        <div
+          className="rail-float-tip"
+          role="tooltip"
+          style={{ top: railTip.top, left: railTip.left }}
+        >
+          {railTip.text}
+        </div>
       )}
 
       <div className={`shell-main ${authUser ? '' : 'shell-main-auth'}`}>

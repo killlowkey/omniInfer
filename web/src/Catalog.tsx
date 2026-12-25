@@ -2318,7 +2318,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
 
   return (
     <div className="stack">
-      <div ref={listTopRef}>
+      <div ref={listTopRef} className="scroll-anchor">
         <PageHeader
           title={isModel ? '模型广场' : '算法与插件'}
           description={

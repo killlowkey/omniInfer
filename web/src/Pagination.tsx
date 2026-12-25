@@ -127,9 +127,12 @@ export function Pagination({
   const endIdx = Math.min(total, safePage * pageSize)
 
   function scrollAfterChange() {
-    if (scrollTargetRef?.current) {
-      scrollTargetRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    const el = scrollTargetRef?.current
+    if (!el) return
+    if (!el.style.scrollMarginTop && getComputedStyle(el).scrollMarginTop === '0px') {
+      el.style.scrollMarginTop = 'calc(var(--topbar, 54px) + 12px)'
     }
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
   function goTo(next: number) {

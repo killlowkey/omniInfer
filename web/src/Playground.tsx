@@ -619,7 +619,7 @@ function VideoInferenceLab({
     <div className="stack">
       <div className="stack-sm">
         <section className="pg-bar">
-          <div className="pg-bar-group" style={{ flex: '1 1 240px' }}>
+          <div className="pg-bar-group" style={{ flex: '1 1 240px', minWidth: 0 }}>
             <Cpu size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
             <select
               value={algoId}
@@ -628,7 +628,7 @@ function VideoInferenceLab({
                 trackerRef.current.reset()
               }}
               aria-label="检测算法"
-              style={{ flex: '1 1 200px', maxWidth: 320 }}
+              style={{ flex: '1 1 180px', minWidth: 0, width: '100%', maxWidth: 'min(100%, 320px)' }}
             >
               {data.algorithms.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -1407,13 +1407,13 @@ function VisionCascadeLab({
     <div className="stack">
       <div className="stack-sm">
         <section className="pg-bar">
-          <div className="pg-bar-group" style={{ flex: '1 1 240px' }}>
+          <div className="pg-bar-group" style={{ flex: '1 1 240px', minWidth: 0 }}>
             <Cpu size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
             <select
               value={algoId}
               onChange={(e) => setAlgoId(e.target.value)}
               aria-label="检测算法"
-              style={{ flex: '1 1 200px', maxWidth: 320 }}
+              style={{ flex: '1 1 180px', minWidth: 0, width: '100%', maxWidth: 'min(100%, 320px)' }}
             >
               {data.algorithms.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -1490,7 +1490,7 @@ function VisionCascadeLab({
                   value={vlmModel}
                   onChange={(e) => setVlmModel(e.target.value)}
                   aria-label="复核模型"
-                  style={{ maxWidth: 240 }}
+                  style={{ minWidth: 0, maxWidth: 'min(100%, 240px)' }}
                 >
                   {enabledVlmCandidates.map((m) => (
                     <option key={m.id} value={m.id}>

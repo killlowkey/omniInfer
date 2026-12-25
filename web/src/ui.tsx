@@ -516,12 +516,19 @@ export function CollapsibleSection({
         aria-expanded={isOpen}
         onClick={toggle}
       >
-        <span className="row" style={{ gap: 7 }}>
+        <span className="collapsible-title">
           {isOpen ? <ChevronDown /> : <ChevronRight />}
           <span>{title}</span>
           {badge}
         </span>
-        {summary && <small style={{ fontSize: 11.5 }}>{summary}</small>}
+        {summary && (
+          <small
+            className="collapsible-summary"
+            title={typeof summary === 'string' ? summary : undefined}
+          >
+            {summary}
+          </small>
+        )}
       </button>
       {isOpen && <div className="collapsible-body">{children}</div>}
     </div>
