@@ -2736,8 +2736,14 @@ async fn self_contained_stream_modes_and_hybrid_compounding() {
                 }
             }),
         )
-        .route("/streams/start", post(|| async { Json(json!({"ok": true})) }))
-        .route("/streams/stop", post(|| async { Json(json!({"ok": true})) }));
+        .route(
+            "/streams/start",
+            post(|| async { Json(json!({"ok": true})) }),
+        )
+        .route(
+            "/streams/stop",
+            post(|| async { Json(json!({"ok": true})) }),
+        );
 
     let worker_url = serve(mock_worker).await;
     app.db
@@ -2792,7 +2798,11 @@ async fn self_contained_stream_modes_and_hybrid_compounding() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::OK, "small_only stream create failed");
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "small_only stream create failed"
+    );
     let small_stream: Value = r.json().await.unwrap();
     assert_eq!(small_stream["analysis_mode"], "small_only");
     assert_eq!(small_stream["pipeline_id"], "");
@@ -2846,7 +2856,11 @@ async fn self_contained_stream_modes_and_hybrid_compounding() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r_hyb.status(), StatusCode::OK, "hybrid stream create failed");
+    assert_eq!(
+        r_hyb.status(),
+        StatusCode::OK,
+        "hybrid stream create failed"
+    );
     let hyb_stream: Value = r_hyb.json().await.unwrap();
 
     // 2a. Low score (<0.35) -> dropped without calling VLM
@@ -2990,7 +3004,11 @@ async fn self_contained_stream_modes_and_hybrid_compounding() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r_lg.status(), StatusCode::OK, "large_only stream create failed");
+    assert_eq!(
+        r_lg.status(),
+        StatusCode::OK,
+        "large_only stream create failed"
+    );
     let lg_stream: Value = r_lg.json().await.unwrap();
     let lg_out = app
         .execute_stream_trigger(
@@ -3002,4 +3020,260 @@ async fn self_contained_stream_modes_and_hybrid_compounding() {
     assert_eq!(lg_out["trigger_route"], "large_only");
     assert_eq!(lg_out["confirmed"], true);
     assert_eq!(lg_out["filtered"], false);
+}
+
+#[tokio::test]
+async fn alert_semantic_search_respects_negation_and_normalized_scores() {
+    let app = new_app();
+    let wearing = json!({
+        "id": "al_wearing",
+        "stream_id": "s_test",
+        "stream_name": "提测前端",
+        "pipeline_id": "security",
+        "created": now(),
+        "triage_result": "confirmed",
+        "status": "confirmed",
+        "risk_level": "high",
+        "small_model": {
+            "score": 0.91,
+            "detections": [{"label": "person", "score": 0.91}]
+        },
+        "vlm_review": {
+            "model": "ollama-qwen3-vl",
+            "confirmed": true,
+            "description": "画面中检测到一名佩戴黄色安全帽和橙色反光背心的工人，位于建筑内部的空旷区域。",
+            "reason": "",
+            "latency_ms": 1200,
+            "input_tokens": 1000,
+            "output_tokens": 50
+        }
+    });
+    let no_helmet = json!({
+        "id": "al_no_helmet",
+        "stream_id": "s_test",
+        "stream_name": "东门通道",
+        "pipeline_id": "security",
+        "created": now(),
+        "triage_result": "confirmed",
+        "status": "pending",
+        "risk_level": "high",
+        "small_model": {
+            "score": 0.88,
+            "detections": [{"label": "no_helmet", "score": 0.88}]
+        },
+        "vlm_review": {
+            "model": "ollama-qwen3-vl",
+            "confirmed": true,
+            "description": "东门通道发现一名未戴安全帽的作业人员。",
+            "reason": "头部清晰可见未佩戴防护帽",
+            "latency_ms": 1100,
+            "input_tokens": 900,
+            "output_tokens": 40
+        }
+    });
+    let scratch = json!({
+        "id": "al_scratch",
+        "stream_id": "s_line",
+        "stream_name": "产线工位1",
+        "pipeline_id": "qc",
+        "created": now(),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "medium",
+        "small_model": {
+            "score": 0.82,
+            "detections": [{"label": "scratch", "score": 0.82}]
+        },
+        "vlm_review": null
+    });
+    for a in [&wearing, &no_helmet, &scratch] {
+        app.db.put("alerts", a).unwrap();
+        app.index_alert_record(a).unwrap();
+    }
+
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    // 1. Searching "未带安全帽" (negated + typo) MUST match al_no_helmet only, NOT al_wearing
+    let res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "未带安全帽"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["total"], 1, "unexpected hits: {res}");
+    assert_eq!(res["items"][0]["id"], "al_no_helmet");
+    let score = res["items"][0]["search_score"].as_f64().unwrap();
+    assert!(
+        score >= 0.80 && score <= 1.0,
+        "expected normalized 0..1 score, got {score}"
+    );
+
+    // 2. Searching "佩戴黄色安全帽" MUST match al_wearing only, NOT al_no_helmet
+    let pos_res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "佩戴黄色安全帽"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pos_res["total"], 1, "unexpected pos hits: {pos_res}");
+    assert_eq!(pos_res["items"][0]["id"], "al_wearing");
+
+    // 3. Searching "未穿反光衣" MUST NOT match worker wearing 橙色反光背心
+    let vest_res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "未穿反光衣"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vest_res["total"], 0, "unexpected vest hits: {vest_res}");
+
+    // 4. Searching Chinese localized detection label "划痕" matches small_only "scratch" alert
+    let qc_res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "划痕"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qc_res["total"], 1, "unexpected scratch hits: {qc_res}");
+    assert_eq!(qc_res["items"][0]["id"], "al_scratch");
+
+    // 5. Pruned alerts are lazily cleaned from ALERTS_KB_ID on search
+    assert!(app.db.delete("alerts", "al_no_helmet").unwrap());
+    let after_del: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "未带安全帽"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_del["total"], 0);
+    let remaining_docs = omni_kb::VectorStore::documents(
+        &omni_kb::SqliteHybridVectorStore(app.db.clone()),
+        alerts::ALERTS_KB_ID,
+    )
+    .unwrap();
+    assert!(
+        !remaining_docs.iter().any(|d| d["id"] == "al_no_helmet"),
+        "stale alert document should be pruned from ALERTS_KB_ID"
+    );
+}
+
+#[tokio::test]
+async fn alert_semantic_search_uses_llm_rerank_and_polarity_guard() {
+    let worker = serve(
+        Router::new().route(
+            "/chat",
+            post(|Json(body): Json<Value>| async move {
+                let prompt = body["messages"][0]["content"].as_str().unwrap_or("");
+                if prompt.contains("有人在走动") {
+                    Json(json!({
+                        "text": "{\"results\":[{\"id\":\"al_moving\",\"match\":true,\"score\":0.91,\"reason\":\"工人存在连续位移\"}]}",
+                        "input_tokens": 80,
+                        "output_tokens": 30
+                    }))
+                } else {
+                    // Simulate a weak LLM falsely matching a helmet-wearing worker for "未带安全帽"
+                    Json(json!({
+                        "text": "{\"results\":[{\"id\":\"al_moving\",\"match\":true,\"score\":0.88,\"reason\":\"误判测试\"}]}",
+                        "input_tokens": 80,
+                        "output_tokens": 30
+                    }))
+                }
+            }),
+        ),
+    )
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_rerank", "url": worker, "seen": now(), "capabilities": ["ollama"]}),
+        )
+        .unwrap();
+
+    let moving = json!({
+        "id": "al_moving",
+        "stream_id": "s_test",
+        "stream_name": "提测前端",
+        "pipeline_id": "security",
+        "created": now(),
+        "triage_result": "confirmed",
+        "status": "confirmed",
+        "risk_level": "high",
+        "small_model": {
+            "score": 0.86,
+            "detections": [{"label": "person", "score": 0.86}]
+        },
+        "vlm_review": {
+            "model": "ollama-qwen3-vl",
+            "confirmed": true,
+            "description": "画面中检测到一名佩戴黄色安全帽和橙色反光背心的工人，工人在T-0s时出现且在T-3s和T-6s时有明显移动。",
+            "reason": "",
+            "latency_ms": 1200,
+            "input_tokens": 1000,
+            "output_tokens": 50
+        }
+    });
+    app.db.put("alerts", &moving).unwrap();
+    app.index_alert_record(&moving).unwrap();
+
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    // 1. Paraphrased semantic query succeeds via LLM rerank
+    let res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "画面里有人在走动"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["search_mode"], "llm_rerank");
+    assert_eq!(res["total"], 1);
+    assert_eq!(res["items"][0]["id"], "al_moving");
+    assert_eq!(res["items"][0]["search_score"], 0.91);
+    assert_eq!(res["items"][0]["search_reason"], "工人存在连续位移");
+
+    // 2. Explicit polarity contradiction guard still rejects "未带安全帽" even if LLM hallucinates
+    let neg_res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "未带安全帽"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(neg_res["search_mode"], "llm_rerank");
+    assert_eq!(
+        neg_res["total"], 0,
+        "polarity guard should reject contradiction: {neg_res}"
+    );
 }

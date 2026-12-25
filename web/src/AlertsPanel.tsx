@@ -245,6 +245,7 @@ export default function AlertsPanel() {
   const [searchInput, setSearchInput] = useState('')
   const [semanticQuery, setSemanticQuery] = useState('')
   const [semanticActive, setSemanticActive] = useState(false)
+  const [semanticMode, setSemanticMode] = useState<'llm_rerank' | 'lexical_hybrid' | null>(null)
   const [searching, setSearching] = useState(false)
 
   // Detail drawer & triage form
@@ -352,6 +353,7 @@ export default function AlertsPanel() {
         if (seq !== reqSeqRef.current) return
         setItems(res.items)
         setTotal(res.total)
+        setSemanticMode(res.search_mode ?? null)
         setStats(statsRes)
       } catch (err) {
         if (seq !== reqSeqRef.current) return
@@ -426,6 +428,7 @@ export default function AlertsPanel() {
     setSearchInput('')
     setSemanticQuery('')
     setSemanticActive(false)
+    setSemanticMode(null)
     setPage(1)
   }
 
@@ -476,10 +479,10 @@ export default function AlertsPanel() {
 
       // Compute next candidate before mutating list
       const curIdx = items.findIndex((it) => it.id === alert.id)
-      const willRemoveFromPending = statusFilter === 'pending'
+      const willRemoveFromList = Boolean(statusFilter) && statusFilter !== verdict
       const nextCandidate =
         curIdx >= 0
-          ? willRemoveFromPending
+          ? willRemoveFromList
             ? items[curIdx + 1] ?? items[curIdx - 1] ?? null
             : items[curIdx + 1] ?? null
           : null
@@ -499,29 +502,36 @@ export default function AlertsPanel() {
           add_to_negative_memory: extra?.add_to_negative_memory ?? true,
         })
 
-        if (willRemoveFromPending) {
-          setItems((prev) => prev.filter((it) => it.id !== updated.id))
+        const mergedUpdated: AlertRecord = {
+          ...updated,
+          ...(typeof alert.search_score === 'number' ? { search_score: alert.search_score } : {}),
+          ...(alert.search_reason ? { search_reason: alert.search_reason } : {}),
+          ...(alert.matched_snippet ? { matched_snippet: alert.matched_snippet } : {}),
+        }
+
+        if (willRemoveFromList) {
+          setItems((prev) => prev.filter((it) => it.id !== mergedUpdated.id))
           setTotal((t) => Math.max(0, t - 1))
           setCheckedIds((prev) => {
-            if (!prev.has(updated.id)) return prev
+            if (!prev.has(mergedUpdated.id)) return prev
             const next = new Set(prev)
-            next.delete(updated.id)
+            next.delete(mergedUpdated.id)
             return next
           })
         } else {
-          setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
+          setItems((prev) => prev.map((it) => (it.id === mergedUpdated.id ? mergedUpdated : it)))
         }
 
         if (extra?.fromDrawer && autoAdvance) {
           if (nextCandidate) {
             openDetail(nextCandidate)
-          } else if (willRemoveFromPending) {
+          } else if (willRemoveFromList) {
             setSelected(null)
           } else {
-            setSelected(updated)
+            setSelected(mergedUpdated)
           }
         } else {
-          setSelected((cur) => (cur?.id === updated.id ? updated : cur))
+          setSelected((cur) => (cur?.id === mergedUpdated.id ? mergedUpdated : cur))
         }
 
         const nextStats = await getAlertStats()
@@ -534,8 +544,8 @@ export default function AlertsPanel() {
               ? '已确认真警，样本已归档至数据飞轮'
               : '已忽略该条告警'
         const tailMsg =
-          extra?.fromDrawer && autoAdvance && !nextCandidate && willRemoveFromPending
-            ? '（本页待处置告警已全部复核完成）'
+          extra?.fromDrawer && autoAdvance && !nextCandidate && willRemoveFromList
+            ? '（本页当前筛选告警已全部复核完成）'
             : ''
         notice(`${baseMsg}${tailMsg}`, 'success')
       } catch (err) {
@@ -979,12 +989,6 @@ export default function AlertsPanel() {
             {searching ? <LoaderCircle size={14} className="animate-spin" /> : <Sparkles size={14} />}
             {searching ? '语义检索中…' : '以文搜告警'}
           </button>
-          {semanticActive && (
-            <button type="button" className="btn-sm" onClick={clearSearch}>
-              <X size={14} />
-              退出检索
-            </button>
-          )}
           <button
             type="button"
             className="ghost btn-sm"
@@ -1140,13 +1144,16 @@ export default function AlertsPanel() {
               gap: 8,
             }}
           >
-            <div className="row" style={{ gap: 8, fontSize: 13 }}>
+            <div className="row" style={{ gap: 8, fontSize: 13, flexWrap: 'wrap' }}>
               <Sparkles size={15} style={{ color: 'var(--accent)' }} />
               <span>
                 以文搜告警「<strong>{semanticQuery}</strong>」共命中{' '}
                 <strong>{total}</strong> 条记录
                 {hasAnyFilter ? '（已叠加当前筛选条件）' : ''}
               </span>
+              {semanticMode === 'llm_rerank' && (
+                <Badge tone="indigo">AI 语义精排</Badge>
+              )}
             </div>
             <button type="button" className="ghost btn-sm" onClick={clearSearch}>
               <X size={13} /> 退出语义检索
@@ -1354,6 +1361,7 @@ export default function AlertsPanel() {
                     )}
                     {typeof a.search_score === 'number' && (
                       <span
+                        title={a.search_reason || undefined}
                         style={{
                           position: 'absolute',
                           bottom: 8,
@@ -1579,6 +1587,7 @@ export default function AlertsPanel() {
                 {typeof selected.search_score === 'number' && (
                   <Badge tone="indigo">
                     语义匹配 {Math.min(100, Math.max(0, Math.round(selected.search_score * 100)))}%
+                    {selected.search_reason ? ` · ${selected.search_reason}` : ''}
                   </Badge>
                 )}
               </div>

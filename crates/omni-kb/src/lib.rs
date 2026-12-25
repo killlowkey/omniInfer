@@ -109,7 +109,7 @@ fn decode_vector_value(val: ValueRef<'_>) -> Result<Vec<f32>> {
     }
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     let mut dot = 0.0f32;
     let mut na = 0.0f32;
     let mut nb = 0.0f32;
@@ -305,15 +305,21 @@ impl VectorStore for SqliteHybridVectorStore {
 
         // Phase 2: pure CPU cosine similarity + RRF fusion completely outside any database lock.
         let mut ranks = BTreeMap::<i64, f64>::new();
+        let mut fts_set = BTreeSet::<i64>::new();
         for (i, id) in fts_ids.into_iter().enumerate() {
+            fts_set.insert(id);
             ranks.insert(id, 1. / (61. + i as f64));
         }
         let mut sims = Vec::with_capacity(raw_vectors.len());
+        let mut cos_map = BTreeMap::<i64, f32>::new();
         for (id, v) in &raw_vectors {
             ensure!(vector.len() == v.len(), "embedding dimensions changed");
-            let sim = cosine(v, vector);
+            let sim = cosine_similarity(v, vector);
             if sim > 0. {
-                sims.push((*id, sim));
+                cos_map.insert(*id, sim);
+                if fts_set.contains(id) || sim >= 0.05 {
+                    sims.push((*id, sim));
+                }
             }
         }
         sims.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -335,6 +341,8 @@ impl VectorStore for SqliteHybridVectorStore {
                 .map(|(id, score)| {
                     let mut hit = stmt.query_row([id], item)?;
                     hit["score"] = json!(score);
+                    hit["cosine"] = json!(cos_map.get(&id).copied().unwrap_or(0.0));
+                    hit["fts_matched"] = json!(fts_set.contains(&id));
                     Ok(hit)
                 })
                 .collect()

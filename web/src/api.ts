@@ -224,6 +224,7 @@ export type AlertRecord = {
     updated_at: number
   } | null
   search_score?: number
+  search_reason?: string
   matched_snippet?: string
 }
 
@@ -1987,7 +1988,13 @@ export function searchAlertsSemantic(body: {
   triage_result?: string
   status?: string
 }) {
-  return request<{ query: string; total: number; items: AlertRecord[] }>('alerts/search', body)
+  return request<{
+    query: string
+    search_mode?: 'llm_rerank' | 'lexical_hybrid'
+    rerank_model?: string | null
+    total: number
+    items: AlertRecord[]
+  }>('alerts/search', body)
 }
 
 export function listFeedbackSamples(params?: {

@@ -1,7 +1,7 @@
 use super::*;
 use axum::extract::Query;
 use omni_kb::{SqliteHybridVectorStore, VectorStore};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const ALERTS_KB_ID: &str = "__alerts__";
 
@@ -12,53 +12,36 @@ fn extract_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn build_alert_search_text(alert: &Value) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(s) = extract_str(alert, "stream_name") {
-        parts.push(format!("点位:{s}"));
+fn localize_detection_label(label: &str) -> Option<&'static str> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "person" | "human" => Some("人体 人员 工人"),
+        "pedestrian" => Some("行人 人员"),
+        "worker" => Some("作业人员 工人"),
+        "helmet_ok" | "helmet" => Some("佩戴安全帽 安全帽"),
+        "no_helmet" => Some("未戴安全帽 未带安全帽 没戴安全帽 无安全帽"),
+        "vest_ok" | "vest" => Some("穿反光衣 反光背心"),
+        "no_vest" => Some("未穿反光衣 未穿反光背心 没穿反光衣"),
+        "car" => Some("汽车 车辆"),
+        "bus" => Some("公交车 车辆"),
+        "truck" => Some("货车 车辆"),
+        "bicycle" => Some("自行车"),
+        "motorcycle" => Some("摩托车"),
+        "fire" | "flame" => Some("明火 火焰 着火"),
+        "smoke" => Some("烟雾 冒烟"),
+        "scratch" => Some("划痕 划痕缺陷"),
+        "surface_anomaly" => Some("表面异常 缺陷"),
+        "defect" => Some("缺陷"),
+        "dog" => Some("犬类"),
+        "cat" => Some("猫"),
+        "backpack" => Some("背包"),
+        "cell phone" => Some("手机"),
+        _ => None,
     }
-    if let Some(s) = extract_str(alert, "stream_id") {
-        parts.push(s.to_owned());
-    }
-    if let Some(s) = extract_str(alert, "external_id") {
-        parts.push(format!("外部ID:{s}"));
-    }
-    if let Some(s) = extract_str(alert, "stream_external_id") {
-        parts.push(format!("点位外部ID:{s}"));
-    }
-    if let Some(s) = extract_str(alert, "pipeline_id") {
-        parts.push(format!("流程:{s}"));
-    }
-    if let Some(s) = extract_str(alert, "analysis_mode") {
-        parts.push(match s {
-            "small_only" => "模式:只小模型 small_only".to_owned(),
-            "hybrid" => "模式:大小模型协同 hybrid".to_owned(),
-            "large_only" => "模式:只大模型 large_only".to_owned(),
-            _ => format!("模式:{s}"),
-        });
-    }
-    if let Some(s) = extract_str(alert, "trigger_route") {
-        parts.push(format!("路由:{s}"));
-    }
-    if let Some(plugins) = alert["active_plugins"].as_array() {
-        let pnames: Vec<&str> = plugins.iter().filter_map(Value::as_str).collect();
-        if !pnames.is_empty() {
-            parts.push(format!("插件:{}", pnames.join(" ")));
-        }
-    }
-    if let Some(s) = extract_str(alert, "triage_result") {
-        parts.push(match s {
-            "confirmed" => "大模型确认 真警 confirmed".to_owned(),
-            "filtered" => "大模型拦截 误报过滤 filtered".to_owned(),
-            "direct_confirmed" => "高置信直出 真警 direct_confirmed".to_owned(),
-            _ => s.to_owned(),
-        });
-    }
-    if let Some(s) = extract_str(alert, "risk_level") {
-        parts.push(format!("风险:{s}"));
-    }
+}
+
+fn collect_detection_labels(alert: &Value) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
     if let Some(dets) = alert["small_model"]["detections"].as_array() {
-        let mut labels: Vec<String> = Vec::new();
         for d in dets {
             if let Some(lbl) = extract_str(d, "label")
                 && !labels.iter().any(|x| x == lbl)
@@ -66,17 +49,36 @@ fn build_alert_search_text(alert: &Value) -> String {
                 labels.push(lbl.to_owned());
             }
         }
-        if !labels.is_empty() {
-            parts.push(format!("目标:{}", labels.join(" ")));
-        }
     }
-    if let Some(s) = extract_str(&alert["vlm_review"], "description") {
+    labels
+}
+
+fn build_alert_scene_text(alert: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = extract_str(alert, "stream_name") {
+        parts.push(format!("点位:{s}"));
+    }
+    let labels = collect_detection_labels(alert);
+    if !labels.is_empty() {
+        let mut label_tokens: Vec<String> = Vec::new();
+        for lbl in &labels {
+            label_tokens.push(lbl.clone());
+            if let Some(zh) = localize_detection_label(lbl) {
+                label_tokens.push(zh.to_owned());
+            }
+        }
+        parts.push(format!("目标:{}", label_tokens.join(" ")));
+    }
+    let vlm_desc = extract_str(&alert["vlm_review"], "description");
+    if let Some(s) = vlm_desc {
         parts.push(s.to_owned());
     }
     if let Some(s) = extract_str(&alert["vlm_review"], "reason") {
         parts.push(s.to_owned());
     }
-    if let Some(s) = extract_str(alert, "answer") {
+    if let Some(s) = extract_str(alert, "answer")
+        && Some(s) != vlm_desc
+    {
         parts.push(s.to_owned());
     }
     if let Some(s) = extract_str(&alert["human_feedback"], "corrected_label") {
@@ -91,17 +93,47 @@ fn build_alert_search_text(alert: &Value) -> String {
     parts.join(" | ")
 }
 
+fn build_alert_search_text(alert: &Value) -> String {
+    let mut parts: Vec<String> = vec![build_alert_scene_text(alert)];
+    if let Some(s) = extract_str(alert, "id") {
+        parts.push(s.to_owned());
+    }
+    if let Some(s) = extract_str(alert, "stream_id") {
+        parts.push(s.to_owned());
+    }
+    if let Some(s) = extract_str(alert, "external_id") {
+        parts.push(format!("外部ID:{s}"));
+    }
+    if let Some(s) = extract_str(alert, "stream_external_id") {
+        parts.push(format!("点位外部ID:{s}"));
+    }
+    if let Some(s) = extract_str(alert, "pipeline_id") {
+        parts.push(format!("流程:{s}"));
+    }
+    if let Some(plugins) = alert["active_plugins"].as_array() {
+        let pnames: Vec<&str> = plugins.iter().filter_map(Value::as_str).collect();
+        if !pnames.is_empty() {
+            parts.push(format!("插件:{}", pnames.join(" ")));
+        }
+    }
+    if let Some(s) = extract_str(alert, "risk_level") {
+        parts.push(format!("风险:{s}"));
+    }
+    parts.join(" | ")
+}
+
 impl App {
     pub fn index_alert_record(&self, alert: &Value) -> anyhow::Result<()> {
         let alert_id = field(alert, "id")?;
         let text = build_alert_search_text(alert);
+        let normalized = normalize_semantic_text(&text);
         let title = extract_str(alert, "stream_name")
             .or_else(|| extract_str(alert, "pipeline_id"))
             .unwrap_or("告警事件");
-        let vec = omni_kb::local_vector(&text);
+        let vec = omni_kb::local_vector(&normalized);
         let store = SqliteHybridVectorStore(self.db.clone());
         let _ = store.delete_document(ALERTS_KB_ID, alert_id);
-        store.add(ALERTS_KB_ID, alert_id, title, &[text], &[vec])?;
+        store.add(ALERTS_KB_ID, alert_id, title, &[normalized], &[vec])?;
         Ok(())
     }
 
@@ -309,11 +341,7 @@ impl App {
             .map(str::to_owned);
         let engine = extract_str(raw_result, "engine")
             .or_else(|| extract_str(input, "engine"))
-            .or_else(|| {
-                stream_row
-                    .as_ref()
-                    .and_then(|s| extract_str(s, "engine"))
-            })
+            .or_else(|| stream_row.as_ref().and_then(|s| extract_str(s, "engine")))
             .map(str::to_owned);
         let active_plugins = raw_result["active_plugins"]
             .as_array()
@@ -622,26 +650,36 @@ pub(crate) fn alert_stats_for_tenant(app: &App, tenant_id: Option<&str>) -> Api 
         *by_risk.entry(risk.to_owned()).or_default() += 1;
     }
 
-    let fp_reduction_rate = if vlm_reviewed > 0 {
-        ((vlm_filtered as f64 / vlm_reviewed as f64) * 1000.0).round() / 10.0
+    let eff_screened = screened.max(metrics["alerts_screened"].as_u64().unwrap_or(0));
+    let eff_vlm_reviewed = vlm_reviewed.max(metrics["alerts_vlm_reviewed"].as_u64().unwrap_or(0));
+    let eff_vlm_filtered = vlm_filtered.max(metrics["alerts_vlm_filtered"].as_u64().unwrap_or(0));
+    let eff_confirmed = confirmed.max(metrics["alerts_confirmed"].as_u64().unwrap_or(0));
+    let eff_direct_confirmed =
+        direct_confirmed.max(metrics["alerts_direct_confirmed"].as_u64().unwrap_or(0));
+    let eff_vlm_tokens = total_vlm_tokens.max(metrics["vlm_tokens_total"].as_u64().unwrap_or(0));
+    let eff_vlm_latency =
+        total_vlm_latency.max(metrics["vlm_latency_ms_total"].as_u64().unwrap_or(0));
+
+    let fp_reduction_rate = if eff_vlm_reviewed > 0 {
+        ((eff_vlm_filtered as f64 / eff_vlm_reviewed as f64) * 1000.0).round() / 10.0
     } else {
         0.0
     };
-    let avg_vlm_latency_ms = total_vlm_latency.checked_div(vlm_reviewed).unwrap_or(0);
+    let avg_vlm_latency_ms = eff_vlm_latency.checked_div(eff_vlm_reviewed).unwrap_or(0);
 
     let sample_count = app.db.count_kind("feedback_samples").unwrap_or(0);
     let memory_count = app.db.count_kind("negative_memories").unwrap_or(0);
 
     Ok(Json(json!({
-        "screened": screened.max(metrics["alerts_screened"].as_u64().unwrap_or(0)),
-        "vlm_reviewed": vlm_reviewed.max(metrics["alerts_vlm_reviewed"].as_u64().unwrap_or(0)),
-        "vlm_filtered": vlm_filtered.max(metrics["alerts_vlm_filtered"].as_u64().unwrap_or(0)),
-        "confirmed": confirmed.max(metrics["alerts_confirmed"].as_u64().unwrap_or(0)),
-        "direct_confirmed": direct_confirmed.max(metrics["alerts_direct_confirmed"].as_u64().unwrap_or(0)),
+        "screened": eff_screened,
+        "vlm_reviewed": eff_vlm_reviewed,
+        "vlm_filtered": eff_vlm_filtered,
+        "confirmed": eff_confirmed,
+        "direct_confirmed": eff_direct_confirmed,
         "rule_filtered": rule_filtered,
         "false_positive_reduction_rate": fp_reduction_rate,
         "avg_vlm_latency_ms": avg_vlm_latency_ms,
-        "vlm_tokens_total": total_vlm_tokens.max(metrics["vlm_tokens_total"].as_u64().unwrap_or(0)),
+        "vlm_tokens_total": eff_vlm_tokens,
         "pending": pending,
         "human_confirmed": human_confirmed,
         "human_false_positive": human_fp,
@@ -791,73 +829,866 @@ pub struct SearchAlertsBody {
     pub external_id: Option<String>,
 }
 
+fn normalize_semantic_text(input: &str) -> String {
+    let mut s = input.trim().to_lowercase();
+    for (from, to) in [
+        ("没有带", "没有戴"),
+        ("未带", "未戴"),
+        ("没带", "没戴"),
+        ("不带", "不戴"),
+        ("安全头盔", "安全帽"),
+        ("工程头盔", "安全帽"),
+        ("头盔", "安全帽"),
+        ("反光背心", "反光衣"),
+        ("反光服", "反光衣"),
+        ("安全背心", "反光衣"),
+        ("着火", "明火"),
+        ("起火", "明火"),
+        ("火苗", "明火"),
+        ("火焰", "明火"),
+        ("冒烟", "烟雾"),
+        ("no_helmet", "未戴安全帽"),
+        ("helmet_ok", "佩戴安全帽"),
+        ("no_vest", "未穿反光衣"),
+        ("vest_ok", "穿反光衣"),
+    ] {
+        if s.contains(from) {
+            s = s.replace(from, to);
+        }
+    }
+    s
+}
+
+fn is_clause_delim(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t'
+            | '\n'
+            | '\r'
+            | '，'
+            | ','
+            | '。'
+            | '.'
+            | '！'
+            | '!'
+            | '？'
+            | '?'
+            | '；'
+            | ';'
+            | '|'
+            | '：'
+            | ':'
+            | '、'
+            | '('
+            | ')'
+            | '（'
+            | '）'
+            | '「'
+            | '」'
+            | '"'
+            | '\''
+    )
+}
+
+fn is_stop_char(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '了'
+            | '在'
+            | '是'
+            | '有'
+            | '和'
+            | '与'
+            | '或'
+            | '及'
+            | '个'
+            | '名'
+            | '一'
+            | '中'
+            | '内'
+            | '处'
+            | '着'
+            | '被'
+            | '把'
+            | '将'
+            | '向'
+            | '到'
+            | '为'
+            | '于'
+    )
+}
+
+fn clean_target_stem(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for verb in [
+        "佩戴着",
+        "穿着",
+        "穿戴着",
+        "戴着",
+        "佩戴",
+        "穿戴",
+        "携带",
+        "使用",
+        "系着",
+        "戴",
+        "穿",
+        "系",
+        "有",
+    ] {
+        if let Some(rest) = s.strip_prefix(verb) {
+            s = rest.trim();
+            break;
+        }
+    }
+    for color in [
+        "黄色的",
+        "红色的",
+        "蓝色的",
+        "白色的",
+        "橙色的",
+        "绿色的",
+        "黑色的",
+        "黄色",
+        "红色",
+        "蓝色",
+        "白色",
+        "橙色",
+        "绿色",
+        "黑色",
+        "黄",
+        "红",
+        "蓝",
+        "白",
+        "橙",
+        "绿",
+        "黑",
+    ] {
+        if let Some(rest) = s.strip_prefix(color)
+            && rest.chars().count() >= 2
+        {
+            s = rest.trim();
+            break;
+        }
+    }
+    let mut stem = String::new();
+    for c in s.chars() {
+        if is_clause_delim(c) || matches!(c, '的' | '和' | '与' | '或' | '及' | '且' | '但' | '而')
+        {
+            break;
+        }
+        stem.push(c);
+    }
+    let mut cleaned = stem.trim().to_owned();
+    for suffix in ["作业人员", "工作人员", "人员", "工人", "员工", "行人", "人"] {
+        if let Some(prefix) = cleaned.strip_suffix(suffix)
+            && prefix.chars().count() >= 2
+        {
+            cleaned = prefix.to_owned();
+            break;
+        }
+    }
+    if cleaned.is_empty() || cleaned.chars().all(is_stop_char) {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn extract_negated_targets(norm_q: &str) -> Vec<String> {
+    const NEG_PREFIXES: &[&str] = &[
+        "没有佩戴",
+        "未佩戴",
+        "没有戴",
+        "没有穿",
+        "未穿着",
+        "未穿戴",
+        "不佩戴",
+        "不穿戴",
+        "未戴",
+        "没戴",
+        "不戴",
+        "未穿",
+        "没穿",
+        "不穿",
+        "缺少",
+        "没有",
+        "未见",
+        "未发现",
+        "without ",
+        "missing ",
+        "no ",
+        "无",
+        "未",
+        "没",
+        "不",
+        "非",
+    ];
+    let mut targets = Vec::new();
+    let mut byte_idx = 0usize;
+    while byte_idx < norm_q.len() {
+        let rest = &norm_q[byte_idx..];
+        let matched = NEG_PREFIXES
+            .iter()
+            .find(|&&pref| rest.starts_with(pref))
+            .copied();
+        if let Some(pref) = matched {
+            let after = &rest[pref.len()..];
+            if let Some(stem) = clean_target_stem(after)
+                && !targets.contains(&stem)
+            {
+                targets.push(stem);
+            }
+            byte_idx += pref.len();
+        } else if let Some(ch) = rest.chars().next() {
+            byte_idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    targets
+}
+
+fn extract_affirmative_wearable_targets(norm_q: &str) -> Vec<String> {
+    const POS_VERBS: &[&str] = &[
+        "佩戴着",
+        "佩戴",
+        "戴着",
+        "穿着",
+        "穿戴着",
+        "穿戴",
+        "戴",
+        "穿",
+    ];
+    let mut targets = Vec::new();
+    let mut byte_idx = 0usize;
+    while byte_idx < norm_q.len() {
+        let rest = &norm_q[byte_idx..];
+        let matched = POS_VERBS
+            .iter()
+            .find(|&&verb| rest.starts_with(verb))
+            .copied();
+        if let Some(verb) = matched {
+            let prev_window: String = norm_q[..byte_idx]
+                .chars()
+                .rev()
+                .take_while(|&c| !is_clause_delim(c))
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let negated_before = prev_window.contains('未')
+                || prev_window.contains('没')
+                || prev_window.contains('无')
+                || prev_window.contains('不')
+                || prev_window.contains('非')
+                || prev_window.contains('缺');
+            if !negated_before {
+                let after = &rest[verb.len()..];
+                if let Some(stem) = clean_target_stem(after)
+                    && stem.chars().count() >= 2
+                    && !targets.contains(&stem)
+                {
+                    targets.push(stem);
+                }
+            }
+            byte_idx += verb.len();
+        } else if let Some(ch) = rest.chars().next() {
+            byte_idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    targets
+}
+
+/// Returns `(has_negated_occurrence, has_affirmative_occurrence)` for `target` inside `norm_text`.
+fn analyze_target_polarity(norm_text: &str, target: &str) -> (bool, bool) {
+    let mut has_neg = false;
+    let mut has_aff = false;
+    let mut search_from = 0usize;
+    while let Some(rel) = norm_text[search_from..].find(target) {
+        let start = search_from + rel;
+        let prev_window: String = norm_text[..start]
+            .chars()
+            .rev()
+            .take_while(|&c| !is_clause_delim(c))
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let is_neg = prev_window.contains('未')
+            || prev_window.contains('没')
+            || prev_window.contains('无')
+            || prev_window.contains('不')
+            || prev_window.contains('非')
+            || prev_window.contains('缺')
+            || prev_window.contains("without")
+            || prev_window.contains("missing")
+            || prev_window.contains("no_")
+            || prev_window.ends_with("no ");
+        if is_neg {
+            has_neg = true;
+        } else {
+            has_aff = true;
+        }
+        search_from = start + target.len();
+    }
+    (has_neg, has_aff)
+}
+
+fn check_polarity_compatibility(norm_q: &str, norm_text: &str) -> bool {
+    for target in extract_negated_targets(norm_q) {
+        let (has_neg, _) = analyze_target_polarity(norm_text, &target);
+        if !has_neg {
+            return false;
+        }
+    }
+    for target in extract_affirmative_wearable_targets(norm_q) {
+        let (_, has_aff) = analyze_target_polarity(norm_text, &target);
+        if !has_aff {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_explicit_polarity_contradiction(norm_q: &str, norm_text: &str) -> bool {
+    for target in extract_negated_targets(norm_q) {
+        let (has_neg, has_aff) = analyze_target_polarity(norm_text, &target);
+        if has_aff && !has_neg {
+            return true;
+        }
+    }
+    for target in extract_affirmative_wearable_targets(norm_q) {
+        let (has_neg, has_aff) = analyze_target_polarity(norm_text, &target);
+        if has_neg && !has_aff {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_search_tokens(norm_s: &str) -> (Vec<String>, Vec<String>) {
+    let mut bigrams_and_words: Vec<String> = Vec::new();
+    let mut unigrams: Vec<String> = Vec::new();
+    let mut ascii_word = String::new();
+    let mut prev_cjk: Option<char> = None;
+
+    for c in norm_s.chars().chain([' ']) {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            ascii_word.push(c);
+            prev_cjk = None;
+            continue;
+        }
+        if !ascii_word.is_empty() {
+            let w = std::mem::take(&mut ascii_word);
+            if w.len() >= 2 && !bigrams_and_words.contains(&w) {
+                bigrams_and_words.push(w.clone());
+            }
+            if !unigrams.contains(&w) {
+                unigrams.push(w);
+            }
+        }
+        if c.is_alphanumeric() && !is_stop_char(c) {
+            if let Some(p) = prev_cjk {
+                let bg = format!("{p}{c}");
+                if !bigrams_and_words.contains(&bg) {
+                    bigrams_and_words.push(bg);
+                }
+            }
+            let ug = c.to_string();
+            if !unigrams.contains(&ug) {
+                unigrams.push(ug);
+            }
+            prev_cjk = Some(c);
+        } else {
+            prev_cjk = None;
+        }
+    }
+    (bigrams_and_words, unigrams)
+}
+
+fn compute_lexical_relevance(query: &str, scene_text: &str, full_text: &str) -> f64 {
+    let norm_q = normalize_semantic_text(query);
+    if norm_q.is_empty() {
+        return 0.0;
+    }
+    let norm_scene = normalize_semantic_text(scene_text);
+    let norm_full = normalize_semantic_text(full_text);
+
+    if !check_polarity_compatibility(&norm_q, &norm_full) {
+        return 0.0;
+    }
+
+    let q_vec = omni_kb::local_vector(&norm_q);
+    let s_vec = omni_kb::local_vector(&norm_scene);
+    let vec_cos = f64::from(omni_kb::cosine_similarity(&q_vec, &s_vec)).clamp(0.0, 1.0);
+
+    if norm_scene.contains(&norm_q) {
+        return (0.86 + 0.12 * vec_cos).clamp(0.86, 0.99);
+    }
+    if norm_full.contains(&norm_q) {
+        return (0.78 + 0.14 * vec_cos).clamp(0.78, 0.94);
+    }
+
+    let (bigrams, unigrams) = extract_search_tokens(&norm_q);
+    if !bigrams.is_empty() {
+        let hit_full = bigrams
+            .iter()
+            .filter(|t| norm_full.contains(t.as_str()))
+            .count();
+        let hit_scene = bigrams
+            .iter()
+            .filter(|t| norm_scene.contains(t.as_str()))
+            .count();
+        let bigram_cov = hit_full as f64 / bigrams.len() as f64;
+        let scene_bigram_cov = hit_scene as f64 / bigrams.len() as f64;
+        let unigram_cov = if unigrams.is_empty() {
+            0.0
+        } else {
+            unigrams
+                .iter()
+                .filter(|t| norm_full.contains(t.as_str()))
+                .count() as f64
+                / unigrams.len() as f64
+        };
+        if bigram_cov < 0.34 && !(unigram_cov >= 0.75 && vec_cos >= 0.28) {
+            return 0.0;
+        }
+        let score =
+            0.50 * bigram_cov + 0.15 * scene_bigram_cov + 0.20 * unigram_cov + 0.15 * vec_cos;
+        if score < 0.38 {
+            return 0.0;
+        }
+        score.clamp(0.0, 0.96)
+    } else if !unigrams.is_empty() {
+        let hit = unigrams
+            .iter()
+            .filter(|t| norm_full.contains(t.as_str()))
+            .count();
+        let unigram_cov = hit as f64 / unigrams.len() as f64;
+        if unigram_cov < 1.0 {
+            return 0.0;
+        }
+        (0.62 + 0.28 * vec_cos).clamp(0.62, 0.90)
+    } else {
+        0.0
+    }
+}
+
+fn alert_matches_filters(alert: &Value, body: &SearchAlertsBody) -> bool {
+    if let Some(ref sid) = body.stream_id
+        && !sid.is_empty()
+        && alert["stream_id"].as_str() != Some(sid.as_str())
+    {
+        return false;
+    }
+    if let Some(ref tr) = body.triage_result
+        && !tr.is_empty()
+        && alert["triage_result"].as_str() != Some(tr.as_str())
+    {
+        return false;
+    }
+    if let Some(ref st) = body.status
+        && !st.is_empty()
+        && alert["status"].as_str() != Some(st.as_str())
+    {
+        return false;
+    }
+    if let Some(ref tid) = body.tenant_id
+        && !tid.is_empty()
+        && alert["tenant_id"].as_str() != Some(tid.as_str())
+    {
+        return false;
+    }
+    if let Some(ref eid) = body.external_id
+        && !eid.is_empty()
+        && alert["external_id"].as_str() != Some(eid.as_str())
+        && alert["stream_external_id"].as_str() != Some(eid.as_str())
+    {
+        return false;
+    }
+    true
+}
+
+struct RerankDecision {
+    matched: bool,
+    score: f64,
+    reason: Option<String>,
+}
+
+fn parse_rerank_json(text: &str) -> Option<HashMap<String, RerankDecision>> {
+    let trimmed = text.trim();
+    let candidate = if let Some(end_think) = trimmed.rfind("</think>") {
+        let after = trimmed[end_think + "</think>".len()..].trim();
+        if !after.is_empty() { after } else { trimmed }
+    } else {
+        trimmed
+    };
+
+    let parse_obj = |v: &Value| -> Option<HashMap<String, RerankDecision>> {
+        let arr = v.get("results")?.as_array()?;
+        let mut map = HashMap::new();
+        for item in arr {
+            let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if id.is_empty() {
+                continue;
+            }
+            let matched = item
+                .get("match")
+                .and_then(|m| {
+                    m.as_bool()
+                        .or_else(|| m.as_i64().map(|n| n != 0))
+                        .or_else(|| {
+                            m.as_str()
+                                .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                                    "true" | "1" | "yes" => Some(true),
+                                    "false" | "0" | "no" => Some(false),
+                                    _ => None,
+                                })
+                        })
+                })
+                .unwrap_or(false);
+            let score = item
+                .get("score")
+                .and_then(|s| s.as_f64().or_else(|| s.as_str()?.parse::<f64>().ok()))
+                .unwrap_or(if matched { 0.7 } else { 0.0 })
+                .clamp(0.0, 1.0);
+            let reason = item
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            map.insert(
+                id.to_owned(),
+                RerankDecision {
+                    matched,
+                    score,
+                    reason,
+                },
+            );
+        }
+        Some(map)
+    };
+
+    if let Ok(v) = serde_json::from_str::<Value>(candidate)
+        && let Some(m) = parse_obj(&v)
+    {
+        return Some(m);
+    }
+
+    let bytes = candidate.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'{' {
+            let mut de = serde_json::Deserializer::from_str(&candidate[idx..]).into_iter::<Value>();
+            if let Some(Ok(v)) = de.next()
+                && let Some(m) = parse_obj(&v)
+            {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+impl App {
+    fn pick_semantic_rerank_model(&self) -> Option<String> {
+        let models = self.db.list("models").ok()?;
+        let mut fallback_vlm: Option<String> = None;
+        for m in models {
+            if self.ensure_model_enabled(&m).is_err() {
+                continue;
+            }
+            let engine = m["engine"].as_str().unwrap_or("");
+            if matches!(engine, "mock" | "local_vision") {
+                continue;
+            }
+            if self.worker_for(&m).is_err() {
+                continue;
+            }
+            let mtype = m["type"].as_str().unwrap_or("");
+            let Some(mid) = m["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if mtype == "llm" {
+                return Some(mid.to_owned());
+            }
+            if mtype == "vlm" && fallback_vlm.is_none() {
+                fallback_vlm = Some(mid.to_owned());
+            }
+        }
+        fallback_vlm
+    }
+
+    async fn llm_rerank_alerts(
+        &self,
+        model_id: &str,
+        query: &str,
+        candidates: &[(String, String)],
+    ) -> Option<HashMap<String, RerankDecision>> {
+        if candidates.is_empty() {
+            return Some(HashMap::new());
+        }
+        let mut list_text = String::new();
+        for (aid, summary) in candidates {
+            let compact: String = summary.chars().take(260).collect();
+            list_text.push_str(&format!("- id={aid} | {compact}\n"));
+        }
+        let prompt = format!(
+            "你是工业视觉安防告警的语义检索裁判。请根据用户查询「{query}」，逐条判断以下候选告警是否真正符合查询条件。\n\
+            严格规则：\n\
+            1. 必须严格区分肯定与否定语义。例如用户搜「未带安全帽/未戴安全帽/没穿反光衣」，若告警描述明确是「佩戴安全帽/穿着反光背心」，属于语义完全相反，必须判定 match=false, score=0。\n\
+            2. 正确理解中文同义词和口语表达（如「未带」=「未戴/没戴/无」，「头盔」=「安全帽」，「反光背心」=「反光衣」，「着火」=「明火/火焰」，「走动」=「移动」）。\n\
+            3. 只有在候选告警的画面描述、标签、点位或备注中有明确证据支持查询条件时才判 match=true；信息不足或无关一律 match=false。\n\
+            4. score 为 0.0~1.0 的语义匹配度（0.9~1.0 高度吻合，0.6~0.89 较吻合，0.45~0.59 弱相关，<0.45 必须判 match=false）。\n\
+            5. 只输出严格 JSON 对象，不要输出任何额外说明，格式：{{\"results\":[{{\"id\":\"告警id\",\"match\":true,\"score\":0.92,\"reason\":\"15字内简短理由\"}}]}}\n\n\
+            候选告警列表：\n{list_text}"
+        );
+        let payload = json!({
+            "model": model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 1024,
+            "temperature": 0.0,
+            "stream": false,
+            "reasoning_effort": "none",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "alert_semantic_rerank",
+                    "strict": false,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "results": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string" },
+                                        "match": { "type": "boolean" },
+                                        "score": { "type": "number" },
+                                        "reason": { "type": "string" }
+                                    },
+                                    "required": ["id", "match", "score"]
+                                }
+                            }
+                        },
+                        "required": ["results"]
+                    }
+                }
+            }
+        });
+
+        let resp = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.chat(payload),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                tracing::debug!(model = %model_id, error = %e, "alert semantic LLM rerank failed, falling back to lexical");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(model = %model_id, "alert semantic LLM rerank timed out, falling back to lexical");
+                return None;
+            }
+        };
+        let parsed: omni_core::UnifiedChatResponse = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(model = %model_id, error = %e, "alert semantic rerank response decode failed");
+                return None;
+            }
+        };
+        parse_rerank_json(&parsed.text)
+    }
+}
+
 pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlertsBody>) -> Api {
     let query = body.query.trim().to_owned();
     if query.is_empty() {
         return Err(Error(StatusCode::BAD_REQUEST, "query is required".into()));
     }
     let top_k = body.top_k.unwrap_or(24).clamp(1, 100);
-    let q_vec = omni_kb::local_vector(&query);
+    let norm_query = normalize_semantic_text(&query);
+    let q_vec = omni_kb::local_vector(&norm_query);
     let db = app.db.clone();
-    let q_clone = query.clone();
-    let fetch_k = (top_k * 3).min(200);
+    let q_clone = norm_query.clone();
 
-    let hits = tokio::task::spawn_blocking(move || {
-        SqliteHybridVectorStore(db).search(ALERTS_KB_ID, &q_clone, &q_vec, fetch_k)
+    // Stage 1a: Hybrid FTS + vector recall from ALERTS_KB_ID
+    let kb_hits = tokio::task::spawn_blocking(move || {
+        SqliteHybridVectorStore(db).search(ALERTS_KB_ID, &q_clone, &q_vec, 100)
     })
     .await
     .map_err(|e| anyhow::anyhow!("alert search task failed: {e}"))??;
 
+    // Stage 1b: Load filtered alerts so structured filters never lose matches to premature KB truncation
+    // and newly created/unindexed alerts or pure semantic paraphrases are still covered.
+    let all_alerts = app.db.list_limit("alerts", 5000)?;
+    let mut alert_by_id: HashMap<String, Value> = HashMap::new();
+    let mut filtered_order: Vec<String> = Vec::new();
+    for a in all_alerts {
+        if let Some(aid) = a["id"].as_str().map(str::to_owned)
+            && alert_matches_filters(&a, &body)
+        {
+            filtered_order.push(aid.clone());
+            alert_by_id.insert(aid, a);
+        }
+    }
+
+    // Lazily prune ghost alert entries in ALERTS_KB_ID whose records no longer exist
+    let mut kb_candidate_ids: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut stale_ids: Vec<String> = Vec::new();
+    for hit in &kb_hits {
+        let Some(aid) = hit["document"].as_str() else {
+            continue;
+        };
+        if alert_by_id.contains_key(aid) {
+            if seen_ids.insert(aid.to_owned()) {
+                kb_candidate_ids.push(aid.to_owned());
+            }
+        } else if app.db.get("alerts", aid).is_err() {
+            stale_ids.push(aid.to_owned());
+        }
+    }
+    if !stale_ids.is_empty() {
+        let store = SqliteHybridVectorStore(app.db.clone());
+        for stale in stale_ids {
+            let _ = store.delete_document(ALERTS_KB_ID, &stale);
+        }
+    }
+
+    // Compute deterministic negation-aware lexical relevance across all filtered alerts
+    let mut lexical_scores: HashMap<String, (f64, String, String)> = HashMap::new();
+    for aid in &filtered_order {
+        if let Some(alert) = alert_by_id.get(aid) {
+            let scene = build_alert_scene_text(alert);
+            let full = build_alert_search_text(alert);
+            let score = compute_lexical_relevance(&query, &scene, &full);
+            lexical_scores.insert(aid.clone(), (score, scene, full));
+        }
+    }
+
+    // Stage 2: Optional LLM semantic rerank + polarity verification when a real LLM is available
+    let rerank_model = app.pick_semantic_rerank_model();
+    let mut final_scored: Vec<(String, f64, Option<String>)> = Vec::new();
+    let mut search_mode = "lexical_hybrid";
+    let mut used_model: Option<String> = None;
+
+    if let Some(ref model_id) = rerank_model
+        && !filtered_order.is_empty()
+    {
+        // Prioritize lexical hits, then KB recall hits, then most recent filtered alerts (up to 24)
+        // so paraphrased semantic queries (e.g. "画面里有人走动") are never missed.
+        let mut rerank_ids: Vec<String> = Vec::new();
+        let mut added: HashSet<String> = HashSet::new();
+
+        let mut lex_ranked: Vec<(&String, f64)> = lexical_scores
+            .iter()
+            .filter(|(_, (sc, _, _))| *sc > 0.0)
+            .map(|(id, (sc, _, _))| (id, *sc))
+            .collect();
+        lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (aid, _) in lex_ranked.into_iter().take(24) {
+            if added.insert(aid.clone()) {
+                rerank_ids.push(aid.clone());
+            }
+        }
+        for aid in &kb_candidate_ids {
+            if rerank_ids.len() >= 24 {
+                break;
+            }
+            if added.insert(aid.clone()) {
+                rerank_ids.push(aid.clone());
+            }
+        }
+        for aid in &filtered_order {
+            if rerank_ids.len() >= 24 {
+                break;
+            }
+            if added.insert(aid.clone()) {
+                rerank_ids.push(aid.clone());
+            }
+        }
+
+        let candidates: Vec<(String, String)> = rerank_ids
+            .iter()
+            .filter_map(|aid| {
+                lexical_scores
+                    .get(aid)
+                    .map(|(_, scene, _)| (aid.clone(), scene.clone()))
+            })
+            .collect();
+
+        if let Some(decisions) = app.llm_rerank_alerts(model_id, &query, &candidates).await {
+            search_mode = "llm_rerank";
+            used_model = Some(model_id.clone());
+            for (aid, dec) in decisions {
+                if !dec.matched || dec.score < 0.45 {
+                    continue;
+                }
+                if let Some((_, _, full)) = lexical_scores.get(&aid) {
+                    let norm_full = normalize_semantic_text(full);
+                    if has_explicit_polarity_contradiction(&norm_query, &norm_full) {
+                        continue;
+                    }
+                    final_scored.push((aid, dec.score, dec.reason));
+                }
+            }
+        }
+    }
+
+    if search_mode != "llm_rerank" {
+        for (aid, (sc, _, _)) in &lexical_scores {
+            if *sc >= 0.38 {
+                final_scored.push((aid.clone(), *sc, None));
+            }
+        }
+    }
+
+    final_scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1).then_with(|| {
+            let ca = alert_by_id
+                .get(&a.0)
+                .and_then(|v| v["created"].as_u64())
+                .unwrap_or(0);
+            let cb = alert_by_id
+                .get(&b.0)
+                .and_then(|v| v["created"].as_u64())
+                .unwrap_or(0);
+            cb.cmp(&ca)
+        })
+    });
+
     let mut results: Vec<Value> = Vec::new();
-    for hit in hits {
-        let Some(alert_id) = hit["document"].as_str() else {
+    for (aid, score, reason) in final_scored.into_iter().take(top_k) {
+        let Some(mut alert) = alert_by_id.remove(&aid) else {
             continue;
         };
-        let Ok(mut alert) = app.db.get("alerts", alert_id) else {
-            continue;
-        };
-        if let Some(ref sid) = body.stream_id
-            && !sid.is_empty()
-            && alert["stream_id"].as_str() != Some(sid.as_str())
-        {
-            continue;
-        }
-        if let Some(ref tr) = body.triage_result
-            && !tr.is_empty()
-            && alert["triage_result"].as_str() != Some(tr.as_str())
-        {
-            continue;
-        }
-        if let Some(ref st) = body.status
-            && !st.is_empty()
-            && alert["status"].as_str() != Some(st.as_str())
-        {
-            continue;
-        }
-        if let Some(ref tid) = body.tenant_id
-            && !tid.is_empty()
-            && alert["tenant_id"].as_str() != Some(tid.as_str())
-        {
-            continue;
-        }
-        if let Some(ref eid) = body.external_id
-            && !eid.is_empty()
-            && alert["external_id"].as_str() != Some(eid.as_str())
-            && alert["stream_external_id"].as_str() != Some(eid.as_str())
-        {
-            continue;
-        }
         app.enrich_alert_evidence(&mut alert, None);
-        alert["search_score"] = hit["score"].clone();
-        alert["matched_snippet"] = hit["content"].clone();
-        results.push(alert);
-        if results.len() >= top_k {
-            break;
+        let rounded_score = (score * 1000.0).round() / 1000.0;
+        alert["search_score"] = json!(rounded_score);
+        if let Some(r) = reason {
+            alert["search_reason"] = json!(r);
         }
+        if let Some((_, scene, _)) = lexical_scores.get(&aid) {
+            alert["matched_snippet"] = json!(scene);
+        }
+        results.push(alert);
     }
 
     Ok(Json(json!({
         "query": query,
+        "search_mode": search_mode,
+        "rerank_model": used_model,
         "total": results.len(),
         "items": results,
     })))
