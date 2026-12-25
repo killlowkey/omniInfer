@@ -1158,9 +1158,9 @@ function StreamCard({
     stream.analysis_mode ?? (stream.detect_mode === 'zero_shot' ? 'large_only' : 'hybrid')
   const modeBadge =
     effMode === 'small_only'
-      ? { label: '只小模型', tone: 'info' as const }
+      ? { label: '仅小模型', tone: 'info' as const }
       : effMode === 'large_only'
-        ? { label: '只大模型', tone: 'indigo' as const }
+        ? { label: '仅大模型', tone: 'indigo' as const }
         : {
             label:
               stream.vlm_review?.trigger_strategy === 'gray_zone'
@@ -1839,9 +1839,9 @@ export function Streams() {
               style={{ minHeight: 34, width: 'auto' }}
             >
               <option value="all">全部模式</option>
-              <option value="small_only">只小模型</option>
+              <option value="small_only">仅小模型</option>
               <option value="hybrid">大小模型协同</option>
-              <option value="large_only">只大模型</option>
+              <option value="large_only">仅大模型</option>
             </select>
           </div>
 

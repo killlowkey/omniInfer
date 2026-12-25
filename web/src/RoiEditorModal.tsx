@@ -1011,7 +1011,7 @@ export function RoiEditorModal({
   return (
     <Modal
       title={`区域与规则画板 · ${stream.name}`}
-      subtitle="左键点击添加顶点 · 拖动任意顶点微调位置 · 双击或点击起点闭合屏蔽区 · Ctrl+Z / Ctrl+Y 撤销重做"
+      subtitle="单击加点，拖动调整，双击或点起点闭合"
       size="xl"
       close={onClose}
       beforeClose={handleBeforeClose}

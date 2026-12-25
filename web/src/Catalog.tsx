@@ -260,10 +260,10 @@ function describeItem(kind: Kind, item: Item): string {
     if (m.base_url) parts.push(m.base_url)
     if (m.fallback_id) parts.push(`备用回退 ${m.fallback_id}`)
     if (parts.length) return parts.join(' · ')
-    if (m.type === 'vlm') return '支持图像与文本联合理解的多模态推理模型，可直接用于对话与流程视觉复核。'
-    if (m.type === 'embedding') return '用于文档切片向量化与知识库语义检索的嵌入模型。'
-    if (m.type === 'cv') return '本地视觉目标检测与推理模型，支持节点部署与视频流实时分析。'
-    return '通用大语言推理模型，兼容 OpenAI / Anthropic 接口并支持流程编排调用。'
+    if (m.type === 'vlm') return '图文对话与视觉复核'
+    if (m.type === 'embedding') return '文档向量化与语义检索'
+    if (m.type === 'cv') return '目标检测与视频流分析'
+    return '文本推理与对话'
   }
   const parts: string[] = []
   if (a.plugin) {
@@ -274,7 +274,7 @@ function describeItem(kind: Kind, item: Item): string {
   if (a.url) parts.push(a.url)
   if (a.labels?.length) parts.push(`标签 ${a.labels.slice(0, 4).join('、')}`)
   if (parts.length) return parts.join(' · ')
-  return '面向实时视频流与图像目标检测的推理算法，支持置信度阈值调节与自动标注。'
+  return '图片与视频流目标检测'
 }
 
 function CopyIdMini({ text }: { text: string }) {
@@ -539,7 +539,7 @@ function WeightsModal({ close }: { close: () => void }) {
             })}
           </div>
         ) : (
-          <Empty title="暂无权重文件" description="点击右上角“上传权重”导入本地视觉模型权重文件" />
+          <Empty title="暂无权重文件" />
         )}
       </div>
     </Modal>
@@ -1708,8 +1708,8 @@ function TestBench({ kind, item, close }: { kind: Kind; item: Item; close: () =>
             fileName={imageData?.name}
             hint={
               type === 'vlm'
-                ? '可选：点击、拖拽或 Ctrl+V 粘贴图片用于多模态理解'
-                : '点击、拖拽或 Ctrl+V 粘贴测试图片（JPG/PNG/WebP）'
+                ? '上传或粘贴图片（可选）'
+                : '上传或粘贴测试图片（JPG / PNG / WebP）'
             }
             onSelect={(file, dataUrl) => {
               setActiveSampleUrl('')
@@ -2317,117 +2317,28 @@ export default function Catalog({ kind }: { kind: Kind }) {
 
   return (
     <div className="stack">
-      {/* Bailian-style Discovery Hero */}
-      <section className="mkt-hero">
-        <h1 className="mkt-hero-title">
-          {isModel ? '海量模型，即刻体验' : '视觉算法，即插即用'}
-        </h1>
-
-        {section === 'list' && (
-          <>
-            <div className="mkt-hero-search">
-              <Search className="mkt-search-icon" />
-              <input
-                type="search"
-                value={filterDraft}
-                onChange={(e) => updateFilterDebounced(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    flushFilter(filterDraft)
-                  } else if (e.key === 'Escape' && filterDraft) {
-                    e.stopPropagation()
-                    flushFilter('')
-                  }
-                }}
-                placeholder={
-                  isModel
-                    ? '搜索模型名称、ID、标签、引擎或接口地址…'
-                    : '搜索算法名称、标签、权重路径或插件中文名…'
-                }
-                aria-label={`搜索${label}`}
-              />
-              {filterDraft && (
-                <button
-                  type="button"
-                  className="icon-btn mkt-search-clear"
-                  aria-label="清空搜索"
-                  onClick={() => flushFilter('')}
-                >
-                  <X />
-                </button>
-              )}
-            </div>
-
-            <div className="mkt-quick-pills" role="tablist" aria-label={`${label}分类快捷筛选`}>
-              {tabs.map(([id, text]) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  className={`mkt-quick-pill ${tab === id ? 'active' : ''}`}
-                  aria-selected={tab === id}
-                  onClick={() => setTab(id)}
-                >
-                  {text}
-                </button>
-              ))}
-              {isModel && (
-                <>
-                  <span
-                    aria-hidden="true"
-                    style={{ width: 1, height: 18, background: 'var(--sep-strong)', margin: '0 4px' }}
-                  />
-                  {(
-                    [
-                      ['all', '全部状态'],
-                      ['enabled', '已启用'],
-                      ['disabled', '已禁用'],
-                    ] as const
-                  ).map(([val, text]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className={`mkt-quick-pill ${statusFilter === val ? 'active' : ''}`}
-                      aria-pressed={statusFilter === val}
-                      onClick={() => setStatusFilter(val)}
-                    >
-                      {text}
-                    </button>
-                  ))}
-                </>
-              )}
-            </div>
-          </>
-        )}
-      </section>
-
-      {/* Bailian Section Bar */}
       <div className="mkt-section-bar" ref={listTopRef}>
-        <div className="mkt-title-group">
-          <h2 className="mkt-title">{section === 'list' ? label : isModel ? '引擎库' : '插件工作台'}</h2>
-          {section === 'list' && <span className="mkt-count-pill">{items.length}</span>}
-          <div className="tabs" role="tablist" style={{ marginLeft: 6 }}>
-            <button
-              type="button"
-              role="tab"
-              className="tab-btn"
-              aria-selected={section === 'list'}
-              onClick={() => setSection('list')}
-            >
-              <Icon />
-              已接入{label} ({data[kind].length})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tab-btn"
-              aria-selected={section === 'extra'}
-              onClick={() => setSection('extra')}
-            >
-              {isModel ? <Layers /> : <Code2 />}
-              {isModel ? '引擎库' : '插件工作台'}
-            </button>
-          </div>
+        <div className="tabs" role="tablist" aria-label={isModel ? '模型广场' : '算法与插件'}>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={section === 'list'}
+            onClick={() => setSection('list')}
+          >
+            <Icon />
+            已接入{label} ({data[kind].length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={section === 'extra'}
+            onClick={() => setSection('extra')}
+          >
+            {isModel ? <Layers /> : <Code2 />}
+            {isModel ? '引擎库' : '插件工作台'}
+          </button>
         </div>
 
         <div className="mkt-controls">
@@ -2494,6 +2405,79 @@ export default function Catalog({ kind }: { kind: Kind }) {
           )}
         </div>
       </div>
+
+      {section === 'list' && (
+        <div className="mkt-filters">
+          <div className="mkt-hero-search">
+            <Search className="mkt-search-icon" />
+            <input
+              type="search"
+              value={filterDraft}
+              onChange={(e) => updateFilterDebounced(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  flushFilter(filterDraft)
+                } else if (e.key === 'Escape' && filterDraft) {
+                  e.stopPropagation()
+                  flushFilter('')
+                }
+              }}
+              placeholder={isModel ? '搜索模型、ID 或引擎' : '搜索算法、权重或插件'}
+              aria-label={`搜索${label}`}
+            />
+            {filterDraft && (
+              <button
+                type="button"
+                className="icon-btn mkt-search-clear"
+                aria-label="清空搜索"
+                onClick={() => flushFilter('')}
+              >
+                <X />
+              </button>
+            )}
+          </div>
+
+          <div className="mkt-quick-pills" role="tablist" aria-label={`${label}分类快捷筛选`}>
+            {tabs.map(([id, text]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                className={`mkt-quick-pill ${tab === id ? 'active' : ''}`}
+                aria-selected={tab === id}
+                onClick={() => setTab(id)}
+              >
+                {text}
+              </button>
+            ))}
+            {isModel && (
+              <>
+                <span
+                  aria-hidden="true"
+                  style={{ width: 1, height: 18, background: 'var(--sep-strong)', margin: '0 4px' }}
+                />
+                {(
+                  [
+                    ['all', '全部状态'],
+                    ['enabled', '已启用'],
+                    ['disabled', '已禁用'],
+                  ] as const
+                ).map(([val, text]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={`mkt-quick-pill ${statusFilter === val ? 'active' : ''}`}
+                    aria-pressed={statusFilter === val}
+                    onClick={() => setStatusFilter(val)}
+                  >
+                    {text}
+                  </button>
+                ))}
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {section === 'extra' ? (
         isModel ? (

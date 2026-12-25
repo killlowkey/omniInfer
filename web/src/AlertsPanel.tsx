@@ -154,7 +154,7 @@ const TRIAGE_BADGE: Record<
 }
 
 const ROUTE_LABEL: Record<string, string> = {
-  small_only: '只小模型直出',
+  small_only: '小模型直接告警',
   large_only: '纯大模型巡检',
   always_vlm: '全量 VLM 复核',
   gray_zone_vlm: '灰区 VLM 复核',
@@ -165,9 +165,9 @@ const ROUTE_LABEL: Record<string, string> = {
 }
 
 const MODE_LABEL: Record<string, string> = {
-  small_only: '只小模型',
+  small_only: '仅小模型',
   hybrid: '大小模型协同',
-  large_only: '只大模型',
+  large_only: '仅大模型',
 }
 
 const DECISION_LABEL: Record<string, string> = {
@@ -1428,7 +1428,7 @@ export default function AlertsPanel() {
                         minHeight: 37,
                       }}
                     >
-                      {a.vlm_review?.description || a.answer || '小模型检测触发，点击查看详情'}
+                      {a.vlm_review?.description || a.answer || '小模型触发'}
                     </p>
 
                     <div

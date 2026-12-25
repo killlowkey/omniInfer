@@ -934,8 +934,8 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
                       <div className="list-row">
                         <small className="grow">
                           {dev.protocol === 'onvif'
-                            ? '尚未探测到媒体通道，请点击上方“探测通道”获取摄像机流地址'
-                            : '尚未收到设备目录，请确认国标信令已启动并点击“同步目录”'}
+                            ? '暂无媒体通道，请先探测通道'
+                            : '暂无目录，请启动国标信令并同步目录'}
                         </small>
                       </div>
                     ) : (
@@ -1735,9 +1735,9 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
                   value={bindMode}
                   onChange={(e) => setBindMode(e.target.value as AnalysisMode)}
                 >
-                  <option value="small_only">只小模型（高速直出）</option>
-                  <option value="hybrid">大小模型协同（灰区复核）</option>
-                  <option value="large_only">只大模型（零样本巡检）</option>
+                  <option value="small_only">仅小模型</option>
+                  <option value="hybrid">大小模型协同</option>
+                  <option value="large_only">仅大模型</option>
                 </select>
               </label>
 

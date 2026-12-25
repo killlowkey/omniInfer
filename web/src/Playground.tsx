@@ -905,7 +905,7 @@ function VideoInferenceLab({
               emptyText={
                 inferring
                   ? '当前帧未检出目标'
-                  : '点击「开始推理」或「单帧检测」查看目标框与数据'
+                  : '等待推理结果'
               }
             />
           </section>
@@ -1657,7 +1657,7 @@ function VisionCascadeLab({
                 </button>
               </>
             ) : (
-              <small style={{ color: '#94a3b8' }}>选择样本或拖入 JPG/PNG/WebP 图片（支持 Ctrl+V）</small>
+              <small style={{ color: '#94a3b8' }}>选择样本、拖入或粘贴图片</small>
             )}
           </div>
 
@@ -2289,8 +2289,8 @@ function ChatLab({
               style={{ minHeight: 36, maxHeight: 152, resize: 'none', overflowY: 'auto' }}
               placeholder={
                 supportsVision
-                  ? '输入消息（Enter 发送，Shift+Enter 换行，支持拖拽或粘贴图片）…'
-                  : '输入消息（Enter 发送，Shift+Enter 换行）…'
+                  ? '输入消息或粘贴图片'
+                  : '输入消息'
               }
             />
             {streaming ? (

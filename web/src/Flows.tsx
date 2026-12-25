@@ -2733,7 +2733,7 @@ export default function Flows() {
                         compact
                         previewUrl={runImagePreview}
                         fileName={runImageName}
-                        hint="点击、拖拽或 Ctrl+V 粘贴图片"
+                        hint="上传、拖入或粘贴图片"
                         onSelect={(file, dataUrl) => {
                           setRunImagePreview(dataUrl)
                           setRunImageBase64(dataUrl.split(',')[1] ?? '')
@@ -2751,7 +2751,7 @@ export default function Flows() {
 
                       {samples.length > 0 && (
                         <div className="stack-sm" style={{ gap: 4 }}>
-                          <small style={{ color: 'var(--tertiary)' }}>内置样本图快捷选择：</small>
+                          <small style={{ color: 'var(--tertiary)' }}>样本图</small>
                           <div
                             style={{
                               display: 'grid',
@@ -3265,7 +3265,7 @@ export default function Flows() {
                       )}
 
                       <small style={{ color: 'var(--tertiary)', lineHeight: 1.45 }}>
-                        提示：从右侧绿色「是」出口连线表示条件满足，橙色「否」出口表示不满足；点击画布上的连线标签可快速切换分支。
+                        点击连线标签切换「是 / 否」分支。
                       </small>
                     </>
                   )
@@ -3630,8 +3630,7 @@ export default function Flows() {
                   </div>
                 )}
                 <small style={{ color: 'var(--tertiary)', lineHeight: 1.5 }}>
-                  点击画布中的节点或连线以编辑配置；支持 {UNDO_HINT} 撤销、{REDO_HINT} 重做、{CLONE_HINT}{' '}
-                  克隆选中节点。
+                  选择节点或连线进行编辑
                 </small>
               </div>
             )}

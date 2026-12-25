@@ -633,8 +633,8 @@ export function CompareLab({
             <AlertTriangle />
             <span>
               {noVlmWarning
-                ? '当前未启用任何 VLM 对比模型，本次运行仅执行小模型初筛检测。'
-                : 'VLM A 与 VLM B 当前选择了同一模型，建议选择两个不同模型以观察复核差异。'}
+                ? '未启用大模型，仅运行小模型初筛。'
+                : 'A、B 使用了同一模型。'}
             </span>
           </div>
         )}
@@ -657,7 +657,7 @@ export function CompareLab({
             rows={3}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
-            placeholder="输入统一的复核提示词，支持要求返回 JSON 格式以便自动对比结论"
+            placeholder="输入两组共用的复核提示词"
           />
         </label>
 
@@ -666,7 +666,7 @@ export function CompareLab({
             compact
             previewUrl={imageUrl || undefined}
             fileName={imageName || undefined}
-            hint="点击、拖入图片或按 Ctrl+V 粘贴（JPG / PNG / WebP，≤ 11 MB）"
+            hint="上传、拖入或粘贴图片（JPG / PNG / WebP，≤ 11 MB）"
             onSelect={handleSelectImage}
             onClear={imageUrl ? handleClearImage : undefined}
             onError={(msg) => notice(msg, 'error')}

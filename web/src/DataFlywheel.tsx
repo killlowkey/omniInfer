@@ -979,7 +979,7 @@ export default function DataFlywheel() {
               >
                 <div className="row" style={{ gap: 6, fontSize: 12.5, fontWeight: 600 }}>
                   <Sparkles size={14} style={{ color: 'var(--accent)' }} />
-                  <span>编写示例（点击可直接填入上方输入框）</span>
+                  <span>填入示例</span>
                 </div>
                 <div className="stack" style={{ gap: 6 }}>
                   {MEMORY_EXAMPLES.map((ex) => (

@@ -1742,7 +1742,7 @@ export function PluginStudio({
               <SearchInput
                 value={search}
                 onChange={setSearch}
-                placeholder="搜索插件名称、用途或场景…"
+                placeholder="搜索插件或场景"
                 ariaLabel="搜索算法插件"
                 style={{ flex: 1, minWidth: 0 }}
               />
@@ -1793,7 +1793,6 @@ export function PluginStudio({
                       </div>
                     </div>
                   </div>
-                  <p className="plugin-item-desc">正在编写新的 Python 算法插件，保存后将通过 AST 校验并热重载。</p>
                 </div>
               )}
 
@@ -1812,6 +1811,8 @@ export function PluginStudio({
                       key={p.name}
                       type="button"
                       className={`plugin-item ${isSelected ? 'active' : ''}`}
+                      aria-pressed={isSelected}
+                      title={meta.title}
                       onClick={() => pickPlugin(p)}
                     >
                       <div className="plugin-item-top">
@@ -1836,8 +1837,6 @@ export function PluginStudio({
                           <div className="plugin-item-sub">
                             <span className="plugin-slug">{p.name}</span>
                             <span>·</span>
-                            <span>v{p.version}</span>
-                            <span>·</span>
                             <span>{meta.category}</span>
                             {p.editable === false && (
                               <>
@@ -1848,7 +1847,6 @@ export function PluginStudio({
                           </div>
                         </div>
                       </div>
-                      <p className="plugin-item-desc">{meta.description}</p>
                     </button>
                   )
                 })
@@ -1858,8 +1856,8 @@ export function PluginStudio({
                     title={search ? '没有匹配的算法插件' : '暂无已加载插件'}
                     description={
                       search
-                        ? '换个关键词试试，或清空筛选查看全部插件。'
-                        : '请确认计算节点在线，或点击上方「新建」编写插件。'
+                        ? '请换个关键词'
+                        : '请检查计算节点或新建插件'
                     }
                     action={
                       search ? (
@@ -1882,8 +1880,8 @@ export function PluginStudio({
                   title={loadError ? '插件列表加载失败' : '请选择左侧算法插件'}
                   description={
                     loadError
-                      ? '请检查计算节点与网关连接状态后点击重试。'
-                      : '选择任意插件可查看其算法原理、适用场景、可调参数、一键在线试跑或编辑 Python 源码。'
+                      ? '请检查计算节点与网关连接'
+                      : '选中插件即可试跑'
                   }
                   action={
                     loadError ? (
@@ -1923,19 +1921,9 @@ export function PluginStudio({
                             <Lock /> 只读
                           </Badge>
                         )}
-                        {!creating &&
-                          (mountedAlg ? (
-                            <Badge tone="success">已接入算法库</Badge>
-                          ) : (
-                            <Badge tone="neutral">未接入</Badge>
-                          ))}
                         {isDirty && <Badge tone="warning">未保存</Badge>}
                       </div>
-                      <p className="plugin-detail-desc">
-                        {creating
-                          ? '通过继承 AlgorithmPlugin 定义自定义视觉算法，支持调用 OpenCV / NumPy 或内置 ONNX 检测器，保存即热重载。'
-                          : activeMeta.description}
-                      </p>
+                      {creating && <p className="plugin-detail-desc">继承 AlgorithmPlugin，保存后自动重载。</p>}
                     </div>
                   </div>
 
@@ -1953,7 +1941,7 @@ export function PluginStudio({
                             disabled={mounting}
                             onClick={() => void onMountPlugin(activePlugin)}
                           >
-                            <Plus /> {mounting ? '接入中…' : '一键接入算法库'}
+                            <Plus /> {mounting ? '接入中…' : '接入算法库'}
                           </button>
                         )}
                         {mountedAlg && onMounted && (
@@ -1963,7 +1951,7 @@ export function PluginStudio({
                             onClick={() => runWithUnsavedGuard('前往已接入算法列表', () => onMounted())}
                             title={`已在算法库中注册为「${mountedAlg.name}」`}
                           >
-                            <CheckCircle2 /> 查看已接入算法
+                            <CheckCircle2 /> 查看算法
                           </button>
                         )}
                         <button
@@ -2045,7 +2033,7 @@ export function PluginStudio({
                         aria-selected={workspaceTab === 'overview'}
                         onClick={() => setWorkspaceTab('overview')}
                       >
-                        <Eye /> 算法说明与试跑
+                        <Eye /> 试跑
                       </button>
                     )}
                     <button
@@ -2061,15 +2049,6 @@ export function PluginStudio({
                   </div>
 
                   <div className="row" style={{ gap: 8 }}>
-                    {workspaceTab === 'overview' && !creating && (
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        onClick={() => setWorkspaceTab('code')}
-                      >
-                        <Code2 /> {isReadOnly ? '查看源码' : '编辑源码'}
-                      </button>
-                    )}
                     {workspaceTab === 'code' && (
                       <>
                         {!creating && isDirty && !isReadOnly && (
@@ -2114,11 +2093,9 @@ export function PluginStudio({
                   <div className="plugin-overview-body">
                     {/* Capability & Editable Trial Parameters Grid */}
                     <div className="plugin-info-grid">
-                      <div className="plugin-info-card">
-                        <div className="plugin-info-card-head">
-                          <Layers />
-                          <strong>算法说明与输出能力</strong>
-                        </div>
+                      <details className="plugin-info-details">
+                        <summary><Layers /> 算法说明与输出</summary>
+                        <p className="plugin-detail-desc">{activeMeta.description}</p>
                         <dl className="plugin-kv-list">
                           <div>
                             <dt>适用场景</dt>
@@ -2129,14 +2106,14 @@ export function PluginStudio({
                             <dd>
                               <Badge tone={activeMeta.requiresBaseModel ? 'info' : 'success'}>
                                 {activeMeta.requiresBaseModel
-                                  ? '联动基础 ONNX 检测模型（可复用默认权重或上游检测框）'
-                                  : '纯 OpenCV 轻量算法（无需深度学习权重，即装即用）'}
+                                  ? 'ONNX 检测模型或上游检测框'
+                                  : 'OpenCV · 无需权重'}
                               </Badge>
                             </dd>
                           </div>
                           {activeMeta.outputs.length > 0 && (
                             <div>
-                              <dt>输出标签与字段</dt>
+                              <dt>输出</dt>
                               <dd className="plugin-tag-wrap">
                                 {activeMeta.outputs.map((tag) => (
                                   <span key={tag} className="plugin-output-pill">
@@ -2147,13 +2124,13 @@ export function PluginStudio({
                             </div>
                           )}
                         </dl>
-                      </div>
+                      </details>
 
                       <div className="plugin-info-card">
                         <div className="row-between">
                           <div className="plugin-info-card-head">
                             <SlidersHorizontal />
-                            <strong>试跑参数调节 ({paramEntries.length})</strong>
+                            <strong>试跑参数 ({paramEntries.length})</strong>
                           </div>
                           {paramEntries.length > 0 && (
                             <button
@@ -2195,10 +2172,9 @@ export function PluginStudio({
 
                               return (
                                 <div key={key} className="plugin-param-row" style={{ alignItems: 'center' }}>
-                                  <div className="plugin-param-main" style={{ flex: 1 }}>
-                                    <strong>{spec?.label || key}</strong>
-                                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                                      <span className="plugin-slug">{key}</span>
+                                  <div className="plugin-param-main">
+                                    <strong title={key}>{spec?.label || key}</strong>
+                                    <div className="row">
                                       <span className="plugin-param-default">
                                         默认 <code>{formatParamDefault(spec?.default)}</code>
                                       </span>
@@ -2209,7 +2185,7 @@ export function PluginStudio({
                                       </small>
                                     )}
                                   </div>
-                                  <div style={{ minWidth: 124, maxWidth: 180 }}>
+                                  <div className="plugin-param-control">
                                     {isSelect ? (
                                       <select
                                         aria-label={spec?.label || key}
@@ -2289,7 +2265,7 @@ export function PluginStudio({
                           </div>
                         ) : (
                           <p className="plugin-muted-note">
-                            该插件未声明额外业务参数，可在接入算法时直接调整通用置信度阈值。
+                            无可调参数
                           </p>
                         )}
                       </div>
@@ -2298,12 +2274,7 @@ export function PluginStudio({
                     {/* Interactive Dry-Run Section */}
                     <div className="plugin-try-panel">
                       <div className="plugin-try-head">
-                        <div>
-                          <strong className="plugin-try-title">在线效果试跑</strong>
-                          <p className="plugin-try-sub">
-                            已自动匹配推荐样本图并透传上方试跑参数，支持拖拽/点击/Ctrl+V 粘贴本地图片验证标注效果
-                          </p>
-                        </div>
+                        <strong className="plugin-try-title">测试图片</strong>
                         <div className="row" style={{ gap: 8 }}>
                           {hasModifiedTrialParams && (
                             <Badge tone="info" title="试跑将使用当前表单中修改后的参数">
@@ -2316,7 +2287,7 @@ export function PluginStudio({
                             disabled={testing || !selected}
                             onClick={() => void onDryRun()}
                           >
-                            <Play /> {testing ? '推理运行中…' : isDirty ? '保存并试跑' : '立即试跑'}
+                            <Play /> {testing ? '试跑中…' : isDirty ? '保存并试跑' : '立即试跑'}
                           </button>
                         </div>
                       </div>
@@ -2327,7 +2298,7 @@ export function PluginStudio({
                           compact
                           previewUrl={customImage?.dataUrl}
                           fileName={customImage?.name}
-                          hint="点击、拖拽或 Ctrl+V 粘贴本地图片作为试跑素材（JPG / PNG / WebP，≤ 11 MB）"
+                          hint="上传、拖入或粘贴图片（JPG / PNG / WebP，≤ 11 MB）"
                           onSelect={(file, dataUrl) => {
                             const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl
                             if (!base64) return
@@ -2345,7 +2316,7 @@ export function PluginStudio({
                         {samples.length > 0 && (
                           <>
                             <span className="plugin-sample-label" style={{ marginTop: 4 }}>
-                              <ImageIcon /> 内置样本图快捷选择
+                              <ImageIcon /> 样本图
                             </span>
                             <div className="plugin-sample-strip" role="radiogroup" aria-label="选择测试素材">
                               {samples.map((s) => {
@@ -2357,6 +2328,7 @@ export function PluginStudio({
                                     type="button"
                                     role="radio"
                                     aria-checked={isPicked}
+                                    title={`${s.name} · ${s.scene}`}
                                     className={`plugin-sample-chip ${isPicked ? 'active' : ''}`}
                                     onClick={() => {
                                       setCustomImage(null)
@@ -2364,13 +2336,10 @@ export function PluginStudio({
                                       setTestOut(undefined)
                                     }}
                                   >
-                                    <img src={s.url} alt={s.name} className="plugin-sample-thumb" />
+                                    <img src={s.url} alt="" className="plugin-sample-thumb" />
                                     <div className="plugin-sample-meta">
-                                      <span className="plugin-sample-name">
-                                        {s.name}
-                                        {isRec && <em className="plugin-rec-tag">推荐</em>}
-                                      </span>
-                                      <small>{s.scene}</small>
+                                      <span className="plugin-sample-name">{s.name}</span>
+                                      <small>{isRec && <em className="plugin-rec-tag">推荐</em>}{s.scene}</small>
                                     </div>
                                   </button>
                                 )
@@ -2453,19 +2422,7 @@ export function PluginStudio({
                             </div>
                           ) : (
                             <div className="plugin-output-placeholder">
-                              <strong>等待运行试跑</strong>
-                              <p>
-                                点击右上角「{isDirty ? '保存并试跑' : '立即试跑'}」，系统会使用当前素材与试跑参数调用{' '}
-                                <code>{selected}</code> 插件，返回标注画面、目标框和业务字段结果。
-                              </p>
-                              <button
-                                type="button"
-                                className="btn-sm primary"
-                                disabled={testing || !selected}
-                                onClick={() => void onDryRun()}
-                              >
-                                <Play /> {testing ? '推理运行中…' : isDirty ? '保存并试跑' : '立即试跑'}
-                              </button>
+                              <strong>{testing ? '正在识别…' : '试跑结果将显示在这里'}</strong>
                             </div>
                           )}
                         </div>
@@ -2482,7 +2439,7 @@ export function PluginStudio({
                         <div className="row" style={{ gap: 8 }}>
                           <Lock style={{ flexShrink: 0 }} />
                           <span>
-                            当前插件为只读权限（内置只读插件或未映射可写源码文件），已禁用直接编辑与保存。您可以将其复制为新插件进行二次开发。
+                            只读插件，复制后可编辑。
                           </span>
                         </div>
                         <button type="button" className="btn-sm primary" onClick={cloneAsNewPlugin}>

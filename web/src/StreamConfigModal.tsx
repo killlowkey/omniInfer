@@ -10,7 +10,6 @@ import {
   ChevronRight,
   Layers,
   LoaderCircle,
-  Plus,
   SlidersHorizontal,
   Sparkles,
   Unlink,
@@ -110,8 +109,8 @@ const MODE_CARDS: {
 }[] = [
   {
     id: 'small_only',
-    title: '只小模型',
-    subtitle: '纯 CV 引擎 + 算法插件高频检测，达阈值直出告警，零大模型耗时与费用',
+    title: '仅小模型',
+    subtitle: '达到阈值即告警',
     icon: Zap,
     accent: '#0891b2',
     tint: 'rgba(6, 182, 212, 0.12)',
@@ -119,62 +118,71 @@ const MODE_CARDS: {
   {
     id: 'hybrid',
     title: '大小模型协同',
-    subtitle: '小模型实时初筛，按触发路由、画面复合与判定融合策略交由大模型复核',
+    subtitle: '小模型初筛，大模型复核',
     icon: Layers,
     accent: '#4f46e5',
     tint: 'rgba(79, 70, 229, 0.12)',
   },
   {
     id: 'large_only',
-    title: '只大模型',
-    subtitle: '无需小模型与权重，按冷却与帧差抽帧直接送 VLM 按自然语言规则巡检',
+    title: '仅大模型',
+    subtitle: '按巡检规则分析画面',
     icon: Brain,
     accent: '#9333ea',
     tint: 'rgba(147, 51, 234, 0.12)',
   },
 ]
 
-const MODE_LABEL: Record<AnalysisMode, string> = {
-  small_only: '只小模型',
-  hybrid: '大小模型协同',
-  large_only: '只大模型',
+const TRIGGER_STRATEGIES = [
+  { id: 'gray_zone', title: '灰区复核' },
+  { id: 'always', title: '全部复核' },
+  { id: 'by_label', title: '按类别复核' },
+] as const
+
+const EVIDENCE_MODES = [
+  { id: 'full', title: '仅全景' },
+  { id: 'full_and_crops', title: '全景 + 特写' },
+  { id: 'full_and_temporal', title: '全景 + 多帧' },
+  { id: 'all', title: '全景 + 特写 + 多帧' },
+] as const
+
+const DECISION_MODES = [
+  { id: 'vlm_veto', title: '大模型可否决' },
+  { id: 'vlm_enhance', title: '仅补充描述' },
+  { id: 'consensus', title: '加权判定' },
+] as const
+
+function ReviewChoices<T extends string>({ label, options, value, onChange }: {
+  label: string
+  options: readonly { id: T; title: string }[]
+  value: T
+  onChange: (value: T) => void
+}) {
+  return (
+    <div role="group" aria-label={label} className="review-choices">
+      <strong>{label}</strong>
+      <div className={options.length === 4 ? 'choice-grid-4' : 'choice-grid-3'}>
+        {options.map((option) => (
+          <button
+            key={option.id}
+            type="button"
+            className="choice-tile"
+            aria-pressed={value === option.id}
+            onClick={() => onChange(option.id)}
+          >
+            {value === option.id && <Check />}
+            {option.title}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
 }
 
-const TRIGGER_STRATEGIES: {
-  id: NonNullable<VlmReviewConfig['trigger_strategy']>
-  title: string
-  desc: string
-}[] = [
-  { id: 'gray_zone', title: '灰区复核（省算力）', desc: '低于下限丢弃，灰区送大模型，高于上限直出' },
-  { id: 'always', title: '全量复核', desc: '小模型每次触发均送大模型二次研判' },
-  { id: 'by_label', title: '按指定类别复核', desc: '仅指定高风险目标送大模型，其余直出' },
-]
-
-const EVIDENCE_MODES: {
-  id: NonNullable<VlmReviewConfig['evidence_mode']>
-  title: string
-  desc: string
-}[] = [
-  { id: 'full', title: '仅全景画面', desc: '单张完整帧，Token 消耗最低' },
-  { id: 'full_and_crops', title: '全景 + 目标特写', desc: '自动裁剪 Top-K 目标放大图辅助细节判断' },
-  { id: 'full_and_temporal', title: '全景 + 时序多帧', desc: '附加触发前后 3 帧拼接条判断持续行为' },
-  { id: 'all', title: '全量复合', desc: '全景 + 目标特写 + 时序多帧，准确率最高' },
-]
-
-const DECISION_MODES: {
-  id: NonNullable<VlmReviewConfig['decision_mode']>
-  title: string
-  desc: string
-}[] = [
-  { id: 'vlm_veto', title: '大模型一票否决', desc: '大模型判否自动过滤误报，适合高降噪场景' },
-  { id: 'vlm_enhance', title: '仅语义增强', desc: '保留小模型告警，大模型补充描述与风险定级' },
-  { id: 'consensus', title: '联合置信度融合', desc: '按权重加权大小模型置信度，过综合阈值才告警' },
-]
-
 const STEPS = [
-  { id: 0, title: '视频源与采样' },
-  { id: 1, title: '识别模式与插件' },
-  { id: 2, title: '复核策略与布防' },
+  { id: 0, title: '视频源' },
+  { id: 1, title: '识别模式' },
+  { id: 2, title: '复核与布防' },
 ] as const
 
 function inferInitialAnalysisMode(item: Stream | null): AnalysisMode {
@@ -288,6 +296,10 @@ export function StreamConfigModal({
   )
 
   const [step, setStep] = useState<0 | 1 | 2>(0)
+  const formRef = useRef<HTMLFormElement>(null)
+  useEffect(() => {
+    formRef.current?.closest('.modal-body')?.scrollTo({ top: 0 })
+  }, [step])
 
   // Basic stream fields
   const [name, setName] = useState(item?.name ?? '')
@@ -331,13 +343,7 @@ export function StreamConfigModal({
   const [plugins, setPlugins] = useState<PluginInfo[]>([])
   const [weights, setWeights] = useState<WeightFile[]>([])
   const [pluginQuery, setPluginQuery] = useState('')
-  const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>(() => {
-    const init: Record<string, boolean> = {}
-    for (const m of inferInitialPlugins(item, data.algorithms)) {
-      if (m.enabled) init[m.plugin] = true
-    }
-    return init
-  })
+  const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({})
   const [expandedParams, setExpandedParams] = useState<Record<string, boolean>>({})
   const [customClassDraft, setCustomClassDraft] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
@@ -797,16 +803,16 @@ export function StreamConfigModal({
       (vlmCfg.trigger_strategy ?? 'gray_zone') === 'gray_zone' &&
       (vlmCfg.low_threshold ?? 0.35) >= (vlmCfg.high_threshold ?? 0.8)
     ) {
-      failValidation('灰区下限必须严格小于灰区上限', 2)
+      failValidation('灰区下限需小于上限', 2)
       return
     }
     if (analysisMode !== 'small_only' && !pipelineId && !vlmCfg.model) {
-      failValidation('请选择用于复核/巡检的视觉大模型（或前往模型广场添加）', 2)
+      failValidation('请选择视觉大模型。', 2)
       return
     }
     if ((schedStart && !schedEnd) || (!schedStart && schedEnd)) {
       setAdvancedOpen(true)
-      failValidation('布防时段需同时填写开始时间与结束时间（若需全天布防请两项均留空）', 2)
+      failValidation('请补全布防时段，全天布防请留空。', 2)
       return
     }
 
@@ -909,7 +915,7 @@ export function StreamConfigModal({
     if (!isDirty) return true
     return confirm({
       title: '放弃未保存的流配置？',
-      message: '当前视频流配置中有尚未保存的更改，关闭后将丢失这些修改。',
+      message: '关闭后将丢失本次修改。',
       confirmText: '放弃修改',
       cancelText: '继续编辑',
       tone: 'warning',
@@ -927,13 +933,8 @@ export function StreamConfigModal({
     [data.pipelines, pipelineId],
   )
   const activePipelineName = activePipeline?.name || pipelineId
-  const activeVlmModel = useMemo(
-    () => enabledVlmModels.find((m) => m.id === vlmCfg.model),
-    [enabledVlmModels, vlmCfg.model],
-  )
-
   const lowPct = Math.max(0, Math.min(95, Math.round((vlmCfg.low_threshold ?? 0.35) * 100)))
-  const highPct = Math.max(lowPct + 1, Math.min(100, Math.round((vlmCfg.high_threshold ?? 0.8) * 100)))
+  const highPct = Math.min(100, Math.round((vlmCfg.high_threshold ?? 0.8) * 100))
   const isGrayZoneActive =
     analysisMode === 'hybrid' &&
     !pipelineId &&
@@ -942,40 +943,18 @@ export function StreamConfigModal({
   return (
     <Modal
       title={item ? `配置视频流 · ${item.name}` : '新建视频流'}
-      subtitle="分步配置视频源、推理引擎与算法插件、大模型复核及布防策略"
       size="lg"
       close={onClose}
       beforeClose={handleBeforeClose}
       closeOnEsc={!saving}
       hideCloseButton={saving}
       footer={
-        <div className="row-between" style={{ width: '100%', gap: 12, flexWrap: 'wrap' }}>
-          {/* Left: live summary */}
-          <div className="row" style={{ gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-            <Badge tone="indigo">{MODE_LABEL[analysisMode]}</Badge>
-            {analysisMode !== 'large_only' && (
-              <Badge tone="info">{enabledMounts.length} 个插件</Badge>
-            )}
-            {pipelineId ? (
-              <Badge tone="warning">流程：{activePipelineName}</Badge>
-            ) : analysisMode !== 'small_only' && activeVlmModel ? (
-              <Badge tone="neutral">{activeVlmModel.name}</Badge>
-            ) : null}
-            {item?.running && (
-              <span
-                style={{
-                  fontSize: 11.5,
-                  color: 'var(--warn)',
-                  fontWeight: 500,
-                }}
-              >
-                保存后将自动短暂重启生效
-              </span>
-            )}
-          </div>
-
-          {/* Right: step nav + cancel + save */}
-          <div className="row" style={{ gap: 8 }}>
+        <div className="stream-cfg-actions">
+          {item?.running && <span>保存后将重启视频流</span>}
+          <div className="row" style={{ justifyContent: 'flex-end' }}>
+            <button type="button" onClick={handleCancelClick} disabled={saving}>
+              取消
+            </button>
             {step > 0 && (
               <button
                 type="button"
@@ -985,9 +964,6 @@ export function StreamConfigModal({
                 <ChevronLeft size={14} /> 上一步
               </button>
             )}
-            <button type="button" onClick={handleCancelClick} disabled={saving}>
-              取消
-            </button>
             {step < 2 ? (
               <>
                 {item && (
@@ -1024,7 +1000,7 @@ export function StreamConfigModal({
         </div>
       }
     >
-      <form className="stream-cfg-form" onSubmit={handleSubmit}>
+      <form ref={formRef} className="stream-cfg-form form-stack" onSubmit={handleSubmit}>
         {/* Top 3-step Navigation Bar */}
         <div className="step-bar" role="tablist" aria-label="视频流配置步骤">
           {STEPS.map((st) => {
@@ -1068,10 +1044,6 @@ export function StreamConfigModal({
         {/* ================= STEP 1: 视频源与采样 ================= */}
         {step === 0 && (
           <section className="stream-cfg-section">
-            <div className="stream-cfg-sec-head">
-              <strong>1. 基础信息与视频源</strong>
-              <small>设置视频流名称、接入地址与抽帧频率</small>
-            </div>
 
             <div className="pair">
               <label>
@@ -1081,7 +1053,7 @@ export function StreamConfigModal({
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   required
-                  placeholder="如：园区北门通道 / 1号车间产线"
+                  placeholder="如园区北门"
                 />
               </label>
               <label>
@@ -1145,9 +1117,7 @@ export function StreamConfigModal({
 
               {analysisMode !== 'large_only' && (
                 <label>
-                  <span>
-                    {isGrayZoneActive ? '基础触发阈值（灰区优先）' : '小模型触发阈值'}
-                  </span>
+                  <span>小模型触发阈值</span>
                   <NumberInput
                     min={0}
                     max={1}
@@ -1159,7 +1129,7 @@ export function StreamConfigModal({
                   />
                   {isGrayZoneActive && (
                     <small style={{ fontSize: 11 }}>
-                      当前启用灰区复核，可在第 3 步直接调节灰区上下限
+                      第 3 步灰区阈值优先
                     </small>
                   )}
                 </label>
@@ -1179,7 +1149,7 @@ export function StreamConfigModal({
               </label>
 
               <label>
-                <span>帧差跳过阈值 (0~1)</span>
+                <span>帧差阈值 (0~1)</span>
                 <NumberInput
                   min={0}
                   max={1}
@@ -1197,10 +1167,6 @@ export function StreamConfigModal({
         {step === 1 && (
           <>
             <section className="stream-cfg-section">
-              <div className="stream-cfg-sec-head">
-                <strong>2. 分析模式</strong>
-                <small>决定小模型与视觉大模型的分工方式</small>
-              </div>
               <div className="mode-card-grid">
                 {MODE_CARDS.map((card) => {
                   const Icon = card.icon
@@ -1209,51 +1175,26 @@ export function StreamConfigModal({
                     <button
                       key={card.id}
                       type="button"
-                      className={`mode-card ${active ? 'active' : ''}`}
+                      className="mode-card"
+                      aria-pressed={active}
                       onClick={() => setAnalysisMode(card.id)}
                     >
-                      <div className="row-between">
-                        <span
-                          className="mode-card-icon"
-                          style={{ background: card.tint, color: card.accent }}
-                        >
-                          <Icon />
-                        </span>
-                        {active && (
-                          <span className="mode-card-check">
-                            <Check />
-                          </span>
-                        )}
-                      </div>
-                      <strong>{card.title}</strong>
-                      <small>{card.subtitle}</small>
+                      <span className="mode-card-icon" style={{ background: card.tint, color: card.accent }}>
+                        <Icon />
+                      </span>
+                      <span>
+                        <strong>{card.title}</strong>
+                        <small>{card.subtitle}</small>
+                      </span>
+                      {active && <Check />}
                     </button>
                   )
                 })}
               </div>
             </section>
 
-            {analysisMode === 'large_only' ? (
+            {analysisMode !== 'large_only' && (
               <section className="stream-cfg-section">
-                <div className="row" style={{ gap: 10 }}>
-                  <Brain style={{ color: 'var(--indigo)', flexShrink: 0 }} />
-                  <div>
-                    <strong style={{ fontSize: 13 }}>当前为「只大模型」零样本巡检模式</strong>
-                    <small>
-                      无需配置本地 CV 引擎、检测权重或算法插件，请点击「下一步」选择视觉大模型并编写自然语言巡检规则。
-                    </small>
-                  </div>
-                </div>
-              </section>
-            ) : (
-              <section className="stream-cfg-section">
-                <div className="stream-cfg-sec-head">
-                  <div className="row" style={{ gap: 8 }}>
-                    <strong>推理引擎与算法插件</strong>
-                    <Badge tone="info">已启用 {enabledMounts.length} 个插件</Badge>
-                  </div>
-                  <small>同路流多插件共享单次底座推理，不重复消耗算力</small>
-                </div>
 
                 {/* Engine selector bar */}
                 <div className="stream-engine-bar">
@@ -1300,14 +1241,7 @@ export function StreamConfigModal({
                       </label>
                     ) : (
                       <label>
-                        <div className="row-between">
-                          <span>基础检测权重</span>
-                          {engineWeightExts.length > 0 && (
-                            <small style={{ fontSize: 10.5 }}>
-                              支持 {engineWeightExts.join(' / ')}
-                            </small>
-                          )}
-                        </div>
+                        <span title={engineWeightExts.join(' / ')}>检测权重</span>
                         <input
                           list="omni-weight-options"
                           value={engineCfg.weight ?? ''}
@@ -1371,10 +1305,10 @@ export function StreamConfigModal({
                     <div className="row" style={{ gap: 8 }}>
                       <AlertTriangle size={15} style={{ flexShrink: 0 }} />
                       <span style={{ fontSize: 12.5 }}>
-                        当前引擎「{activeEngineMeta.name}」运行状态为「
+                        引擎「{activeEngineMeta.name}」「
                         {STATUS_BADGE_MAP[activeEngineMeta.runtime_status]?.label ??
                           activeEngineMeta.runtime_status}
-                        」，保存后可能无法正常启动推理，建议切换已就绪引擎或在计算节点安装对应运行时。
+                        」，请选择就绪引擎或安装运行时。
                       </span>
                     </div>
                   </div>
@@ -1382,13 +1316,12 @@ export function StreamConfigModal({
 
                 {/* Plugin Search Bar */}
                 <div className="row-between" style={{ gap: 10, flexWrap: 'wrap' }}>
+                  <strong>算法插件 · 已启用 {enabledMounts.length}</strong>
                   <SearchInput
                     value={pluginQuery}
                     onChange={setPluginQuery}
-                    placeholder="搜索算法插件名称、场景或支持检测的目标类别…"
-                    style={{ flex: 1, minWidth: 220 }}
+                    placeholder="搜索插件、场景或目标"
                   />
-                  <small>右侧开关控制启用/停用（停用保留已配草稿），点击标题可展开或折叠配置</small>
                 </div>
 
                 {/* Plugin Cards Grid or Empty Fallback */}
@@ -1431,77 +1364,41 @@ export function StreamConfigModal({
                           key={info.name}
                           className={`stream-plugin-card ${isEnabled ? 'enabled' : ''}`}
                         >
-                          <div
-                            className="stream-plugin-head"
-                            onClick={() => {
-                              if (isEnabled) {
-                                setExpandedCards((prev) => ({
-                                  ...prev,
-                                  [info.name]: !prev[info.name],
-                                }))
-                              } else {
-                                togglePluginEnabled(info)
-                              }
-                            }}
-                          >
-                            <span
-                              className="plugin-item-icon"
-                              style={{ background: meta.accentBg, color: meta.accentColor }}
+                          <div className="stream-plugin-head">
+                            <button
+                              type="button"
+                              className="stream-plugin-toggle"
+                              title={meta.description}
+                              aria-expanded={isEnabled ? isExpanded : undefined}
+                              aria-label={isEnabled ? `配置${meta.title}` : `启用并配置${meta.title}`}
+                              onClick={() => {
+                                if (!isEnabled) return togglePluginEnabled(info)
+                                setExpandedCards((prev) => ({ ...prev, [info.name]: !prev[info.name] }))
+                              }}
                             >
-                              <Icon />
-                            </span>
-                            <div className="stream-plugin-copy">
-                              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                              <span className="plugin-item-icon" style={{ background: meta.accentBg, color: meta.accentColor }}>
+                                <Icon />
+                              </span>
+                              <span className="stream-plugin-copy">
                                 <strong>{meta.title}</strong>
                                 <Badge tone="neutral">{meta.category}</Badge>
-                                {!meta.requiresBaseModel && <Badge tone="info">纯CV</Badge>}
-                                {hasDraftPreserved && (
-                                  <Badge tone="warning" title="停用期间已保留之前配置的类别与参数，重新启用即可恢复">
-                                    已保留草稿
-                                  </Badge>
+                                {!meta.requiresBaseModel && <Badge tone="info">纯 CV</Badge>}
+                                {hasDraftPreserved && <Badge tone="warning">已保留配置</Badge>}
+                                {isEnabled && (
+                                  <small>{isUnlimitedClasses ? '不限目标' : `已选 ${selectedLabels.length} 个目标`}</small>
                                 )}
-                              </div>
-                              <small>{meta.description}</small>
-                            </div>
-                            <div className="row" style={{ gap: 4, flexShrink: 0 }}>
-                              {isEnabled && (
-                                <button
-                                  type="button"
-                                  className="icon-btn btn-sm"
-                                  title={isExpanded ? '折叠配置' : '展开配置'}
-                                  aria-label={isExpanded ? '折叠配置' : '展开配置'}
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    setExpandedCards((prev) => ({
-                                      ...prev,
-                                      [info.name]: !prev[info.name],
-                                    }))
-                                  }}
-                                >
-                                  {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                role="switch"
-                                aria-checked={isEnabled}
-                                title={
-                                  isEnabled
-                                    ? '点击停用此插件（保留已配草稿）'
-                                    : hasDraftPreserved
-                                      ? '重新启用并恢复草稿配置'
-                                      : '启用此插件'
-                                }
-                                className={`stream-plugin-switch ${isEnabled ? 'on' : ''}`}
-                                style={{ minHeight: 24, padding: 0 }}
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  togglePluginEnabled(info)
-                                }}
-                              >
-                                {isEnabled ? <Check /> : <Plus />}
-                              </button>
-                            </div>
+                              </span>
+                              {isEnabled && (isExpanded ? <ChevronDown /> : <ChevronRight />)}
+                            </button>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-label={meta.title}
+                              title={isEnabled ? '停用并保留配置' : '启用'}
+                              aria-checked={isEnabled}
+                              className="stream-plugin-switch"
+                              onClick={() => togglePluginEnabled(info)}
+                            />
                           </div>
 
                           {isEnabled && mounted && isExpanded && (
@@ -1509,12 +1406,7 @@ export function StreamConfigModal({
                               {/* Detectable classes chips */}
                               <div className="stream-plugin-classes">
                                 <div className="row-between">
-                                  <small style={{ fontWeight: 600, color: 'var(--ink-2)' }}>
-                                    支持检测目标：
-                                    {isUnlimitedClasses
-                                      ? '全部目标（不限）'
-                                      : `已选 ${selectedLabels.length} 项`}
-                                  </small>
+                                  <strong>检测目标</strong>
                                   {allLabels.length > 0 && (
                                     <div className="row" style={{ gap: 8 }}>
                                       <button
@@ -1538,7 +1430,7 @@ export function StreamConfigModal({
                                           updateMount(info.name, { classes: [] }, true)
                                         }
                                       >
-                                        全部目标（不限）
+                                        不限
                                       </button>
                                     </div>
                                   )}
@@ -1547,17 +1439,17 @@ export function StreamConfigModal({
                                 <div className="label-chip-wrap">
                                   {allLabels.map((lbl) => {
                                     const picked = selectedLabels.includes(lbl)
-                                    const cn = localizeLabel(lbl)
-                                    const display = cn !== lbl ? `${cn} (${lbl})` : lbl
                                     return (
                                       <button
                                         key={lbl}
                                         type="button"
                                         className={`label-chip ${picked ? 'active' : ''}`}
+                                        aria-pressed={picked}
+                                        title={lbl}
                                         onClick={() => togglePluginClass(info.name, lbl, allLabels)}
                                       >
                                         {picked && <Check style={{ width: 11, height: 11 }} />}
-                                        <span>{display}</span>
+                                        <span>{localizeLabel(lbl)}</span>
                                       </button>
                                     )
                                   })}
@@ -1579,7 +1471,7 @@ export function StreamConfigModal({
                                         addCustomClass(info.name)
                                       }
                                     }}
-                                    placeholder="自定义目标类别（逗号分隔，回车添加）"
+                                    placeholder="自定义类别，逗号分隔"
                                     style={{ fontSize: 12, padding: '4px 8px', minHeight: 30 }}
                                   />
                                   <button
@@ -1597,6 +1489,7 @@ export function StreamConfigModal({
                                 <button
                                   type="button"
                                   className="link-btn row"
+                                  aria-expanded={paramsOpen}
                                   style={{ gap: 4 }}
                                   onClick={() =>
                                     setExpandedParams((prev) => ({
@@ -1762,45 +1655,15 @@ export function StreamConfigModal({
         {/* ================= STEP 3: 复核策略与布防 ================= */}
         {step === 2 && (
           <>
-            {analysisMode === 'small_only' ? (
+            {analysisMode !== 'small_only' && (
               <section className="stream-cfg-section">
-                <div className="row" style={{ gap: 10 }}>
-                  <Zap style={{ color: '#0891b2', flexShrink: 0 }} />
-                  <div>
-                    <strong style={{ fontSize: 13 }}>当前为「只小模型」模式</strong>
-                    <small>
-                      告警由小模型插件达到阈值后直接触发，不调用视觉大模型。你可以在下方配置停留时长、布防时段或可选挂载编排流程。
-                    </small>
-                  </div>
-                </div>
-              </section>
-            ) : (
-              <section className="stream-cfg-section">
-                <div className="stream-cfg-sec-head">
-                  <div className="row" style={{ gap: 8 }}>
-                    <strong>
-                      {analysisMode === 'hybrid'
-                        ? '3. 大小模型复合复核策略'
-                        : '3. 大模型视觉巡检配置'}
-                    </strong>
-                    <Badge tone="indigo">
-                      {analysisMode === 'hybrid' ? 'VLM 复合研判' : '零样本直达 VLM'}
-                    </Badge>
-                  </div>
-                  <small>
-                    {analysisMode === 'hybrid'
-                      ? '配置何时触发大模型、如何复合画面以及如何融合双方结论'
-                      : '选择视觉大模型并编写自然语言巡检规则'}
-                  </small>
-                </div>
-
                 {/* Pipeline Override Banner */}
                 {pipelineId && (
                   <div className="warn-banner" role="status">
                     <div className="row" style={{ gap: 8 }}>
                       <AlertTriangle size={15} style={{ flexShrink: 0 }} />
                       <span style={{ fontSize: 12.5 }}>
-                        当前已挂载编排流程「<strong>{activePipelineName}</strong>」，以下自包含复核策略不生效
+                        流程「<strong>{activePipelineName}</strong>」已接管复核
                       </span>
                     </div>
                     <button
@@ -1813,20 +1676,11 @@ export function StreamConfigModal({
                   </div>
                 )}
 
-                {/* Self-contained VLM strategy body (dimmed when pipeline overrides it) */}
-                <div
-                  className="stack"
-                  style={{
-                    gap: 12,
-                    opacity: pipelineId ? 0.48 : 1,
-                    pointerEvents: pipelineId ? 'none' : 'auto',
-                  }}
-                  aria-disabled={Boolean(pipelineId)}
-                >
+                <div className="stack" style={{ gap: 12, display: pipelineId ? 'none' : undefined }}>
                   {enabledVlmModels.length === 0 ? (
                     <div className="warn-banner">
                       <span style={{ fontSize: 12.5 }}>
-                        当前暂无可用的视觉大模型，无法执行大模型复核或零样本巡检。
+                        暂无可用的视觉大模型
                       </span>
                       <button
                         type="button"
@@ -1836,11 +1690,11 @@ export function StreamConfigModal({
                           navigate('#models')
                         }}
                       >
-                        前往模型广场添加 <ArrowRight size={13} />
+                        添加模型 <ArrowRight size={13} />
                       </button>
                     </div>
                   ) : (
-                    <div className="pair">
+                    <div className={analysisMode === 'large_only' ? 'pair' : undefined}>
                       <label>
                         <span>视觉大模型 (VLM)</span>
                         <select
@@ -1883,59 +1737,34 @@ export function StreamConfigModal({
                     <>
                       {/* Trigger Routing */}
                       <div className="vlm-sub-block">
-                        <div className="vlm-sub-title">触发路由（何时调用大模型）</div>
-                        <div className="choice-grid-3">
-                          {TRIGGER_STRATEGIES.map((st) => {
-                            const active = (vlmCfg.trigger_strategy ?? 'gray_zone') === st.id
-                            return (
-                              <button
-                                key={st.id}
-                                type="button"
-                                className={`choice-tile ${active ? 'active' : ''}`}
-                                onClick={() =>
-                                  setVlmCfg((prev) => ({ ...prev, trigger_strategy: st.id }))
-                                }
-                              >
-                                <strong>{st.title}</strong>
-                                <small>{st.desc}</small>
-                              </button>
-                            )
-                          })}
-                        </div>
+                        <ReviewChoices
+                          label="复核范围"
+                          options={TRIGGER_STRATEGIES}
+                          value={vlmCfg.trigger_strategy ?? 'gray_zone'}
+                          onChange={(trigger_strategy) => setVlmCfg((prev) => ({ ...prev, trigger_strategy }))}
+                        />
 
                         {(vlmCfg.trigger_strategy ?? 'gray_zone') === 'gray_zone' && (
                           <div className="gray-zone-box">
-                            <small style={{ color: 'var(--ink-2)' }}>
-                              三段阈值执行顺序：<strong>① 检测过滤</strong>（低于 {lowPct}% 直接丢弃）→{' '}
-                              <strong>② 灰区复核</strong>（{lowPct}%~{highPct}% 送 VLM 降误报）→{' '}
-                              <strong>③ 高置信直出</strong>（≥{highPct}% 跳过 VLM 直接告警）。
-                            </small>
-                            <div className="gray-zone-bar" aria-label="三段置信度阈值可视化">
-                              <div
-                                className="gz-seg gz-drop"
-                                style={{ width: `${Math.max(8, lowPct)}%` }}
-                                title={`0% ~ ${lowPct}%：直接丢弃`}
-                              >
-                                过滤 &lt;{lowPct}%
-                              </div>
-                              <div
-                                className="gz-seg gz-vlm"
-                                style={{ width: `${Math.max(12, highPct - lowPct)}%` }}
-                                title={`${lowPct}% ~ ${highPct}%：送大模型复核`}
-                              >
-                                灰区复核 {lowPct}%~{highPct}%
-                              </div>
-                              <div
-                                className="gz-seg gz-direct"
-                                style={{ width: `${Math.max(8, 100 - highPct)}%` }}
-                                title={`≥${highPct}%：高置信直出告警`}
-                              >
-                                直出 ≥{highPct}%
-                              </div>
-                            </div>
+                            {lowPct < highPct ? (
+                              <>
+                                <div className="gray-zone-bar" aria-hidden="true">
+                                  <span className="gz-drop" style={{ width: `${lowPct}%` }} />
+                                  <span className="gz-vlm" style={{ width: `${highPct - lowPct}%` }} />
+                                  <span className="gz-direct" style={{ width: `${100 - highPct}%` }} />
+                                </div>
+                                <div className="gray-zone-legend">
+                                  <span>过滤 &lt;{lowPct}%</span>
+                                  <span>复核 {lowPct}%~{highPct}%</span>
+                                  <span>告警 ≥{highPct}%</span>
+                                </div>
+                              </>
+                            ) : (
+                              <span role="alert" className="inline-alert">灰区下限需小于上限</span>
+                            )}
                             <div className="pair">
                               <label>
-                                <span>灰区下限（检测过滤门槛）</span>
+                                <span>灰区下限</span>
                                 <NumberInput
                                   min={0}
                                   max={0.95}
@@ -1948,7 +1777,7 @@ export function StreamConfigModal({
                                 />
                               </label>
                               <label>
-                                <span>灰区上限（高置信直出门槛）</span>
+                                <span>灰区上限</span>
                                 <NumberInput
                                   min={0.05}
                                   max={1}
@@ -1967,12 +1796,12 @@ export function StreamConfigModal({
                         {vlmCfg.trigger_strategy === 'by_label' && (
                           <div className="stack-sm" style={{ marginTop: 8 }}>
                             <small style={{ color: 'var(--ink-2)' }}>
-                              勾选需要送大模型复核的目标类别（留空表示全部检出类别均送复核）：
+                              复核类别（不选则全部复核）
                             </small>
                             {ghostTriggerLabels.length > 0 && (
                               <div className="warn-banner" style={{ padding: '6px 10px' }}>
                                 <span style={{ fontSize: 12 }}>
-                                  检测到已失效的复核类别（所挂插件不再输出）：
+                                  失效类别：
                                   {ghostTriggerLabels.map((l) => localizeLabel(l)).join('、')}
                                 </span>
                                 <button
@@ -1987,7 +1816,7 @@ export function StreamConfigModal({
                                     }))
                                   }
                                 >
-                                  一键清理
+                                  清理失效类别
                                 </button>
                               </div>
                             )}
@@ -2000,6 +1829,8 @@ export function StreamConfigModal({
                                     key={lbl}
                                     type="button"
                                     className={`label-chip ${picked ? 'active' : ''}`}
+                                    aria-pressed={picked}
+                                    title={lbl}
                                     onClick={() => {
                                       const cur = vlmCfg.trigger_labels ?? []
                                       const next = picked
@@ -2009,7 +1840,7 @@ export function StreamConfigModal({
                                     }}
                                   >
                                     {picked && <Check style={{ width: 11, height: 11 }} />}
-                                    <span>{cn !== lbl ? `${cn} (${lbl})` : lbl}</span>
+                                    <span>{cn}</span>
                                   </button>
                                 )
                               })}
@@ -2020,30 +1851,17 @@ export function StreamConfigModal({
 
                       {/* Evidence Fusion */}
                       <div className="vlm-sub-block">
-                        <div className="vlm-sub-title">画面复合方式（送给大模型看什么）</div>
-                        <div className="choice-grid-4">
-                          {EVIDENCE_MODES.map((ev) => {
-                            const active = (vlmCfg.evidence_mode ?? 'full_and_crops') === ev.id
-                            return (
-                              <button
-                                key={ev.id}
-                                type="button"
-                                className={`choice-tile ${active ? 'active' : ''}`}
-                                onClick={() =>
-                                  setVlmCfg((prev) => ({ ...prev, evidence_mode: ev.id }))
-                                }
-                              >
-                                <strong>{ev.title}</strong>
-                                <small>{ev.desc}</small>
-                              </button>
-                            )
-                          })}
-                        </div>
+                        <ReviewChoices
+                          label="送审画面"
+                          options={EVIDENCE_MODES}
+                          value={vlmCfg.evidence_mode ?? 'full_and_crops'}
+                          onChange={(evidence_mode) => setVlmCfg((prev) => ({ ...prev, evidence_mode }))}
+                        />
                         {(vlmCfg.evidence_mode === 'full_and_crops' ||
                           vlmCfg.evidence_mode === 'all') && (
                           <div className="pair" style={{ marginTop: 8 }}>
                             <label>
-                              <span>最大裁剪目标数 (1~4)</span>
+                              <span>最多裁剪目标数 (1~4)</span>
                               <NumberInput
                                 min={1}
                                 max={4}
@@ -2055,7 +1873,7 @@ export function StreamConfigModal({
                               />
                             </label>
                             <label>
-                              <span>目标扩边留白比例 (0~0.5)</span>
+                              <span>扩边比例 (0~0.5)</span>
                               <NumberInput
                                 min={0}
                                 max={0.5}
@@ -2071,25 +1889,12 @@ export function StreamConfigModal({
 
                       {/* Decision Fusion */}
                       <div className="vlm-sub-block">
-                        <div className="vlm-sub-title">判定融合策略（双方结果如何定案）</div>
-                        <div className="choice-grid-3">
-                          {DECISION_MODES.map((dm) => {
-                            const active = (vlmCfg.decision_mode ?? 'vlm_veto') === dm.id
-                            return (
-                              <button
-                                key={dm.id}
-                                type="button"
-                                className={`choice-tile ${active ? 'active' : ''}`}
-                                onClick={() =>
-                                  setVlmCfg((prev) => ({ ...prev, decision_mode: dm.id }))
-                                }
-                              >
-                                <strong>{dm.title}</strong>
-                                <small>{dm.desc}</small>
-                              </button>
-                            )
-                          })}
-                        </div>
+                        <ReviewChoices
+                          label="告警判定"
+                          options={DECISION_MODES}
+                          value={vlmCfg.decision_mode ?? 'vlm_veto'}
+                          onChange={(decision_mode) => setVlmCfg((prev) => ({ ...prev, decision_mode }))}
+                        />
                         {vlmCfg.decision_mode === 'consensus' && (
                           <div className="pair" style={{ marginTop: 8 }}>
                             <label>
@@ -2134,8 +1939,8 @@ export function StreamConfigModal({
                     <div className="row-between">
                       <span>
                         {analysisMode === 'large_only'
-                          ? '自然语言巡检规则'
-                          : '大模型复核提示词（留空则按所挂插件自动生成）'}
+                          ? '巡检规则'
+                          : '复核提示词'}
                       </span>
                       <button
                         type="button"
@@ -2143,7 +1948,7 @@ export function StreamConfigModal({
                         onClick={() => void fillRecommendedPrompt()}
                       >
                         <Sparkles size={12} />
-                        填充推荐提示词
+                        填入推荐内容
                       </button>
                     </div>
                     <textarea
@@ -2154,8 +1959,8 @@ export function StreamConfigModal({
                       }
                       placeholder={
                         analysisMode === 'large_only'
-                          ? '例如：检查画面是否存在消防通道堵塞、人员摔倒或违规吸烟，并描述具体隐患与风险等级'
-                          : '留空将根据当前挂载的算法插件自动合成复核指令，也可在此补充现场业务判断规则'
+                          ? '例如，检查消防通道是否堵塞'
+                          : '留空时根据插件自动生成'
                       }
                     />
                   </label>
@@ -2171,7 +1976,7 @@ export function StreamConfigModal({
             >
               <summary>
                 <span className="row" style={{ display: 'inline-flex', gap: 8, flexWrap: 'wrap', verticalAlign: 'middle' }}>
-                  <span>高级设置（停留时长、布防时段与编排流程）</span>
+                  <span>布防与流程</span>
                   {minDwell > 0 && <Badge tone="info">停留 ≥ {minDwell}s</Badge>}
                   {schedStart && schedEnd && (
                     <Badge tone="info">
@@ -2184,7 +1989,7 @@ export function StreamConfigModal({
                   {pipelineId && <Badge tone="warning">流程：{activePipelineName}</Badge>}
                   {minDwell <= 0 && !schedStart && !schedEnd && !pipelineId && (
                     <span className="muted" style={{ fontSize: 11.5, fontWeight: 400 }}>
-                      默认全天实时
+                      全天
                     </span>
                   )}
                 </span>
@@ -2219,9 +2024,9 @@ export function StreamConfigModal({
                   </label>
                 </div>
                 <label>
-                  <span>可选：挂载自定义编排流程（留空则按上方流自带策略直接运行）</span>
+                  <span>编排流程</span>
                   <select value={pipelineId} onChange={(e) => setPipelineId(e.target.value)}>
-                    <option value="">不挂载（推荐：流自包含策略直接生效）</option>
+                    <option value="">不挂载，使用当前策略</option>
                     <Options items={data.pipelines} />
                   </select>
                 </label>

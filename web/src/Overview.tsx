@@ -130,9 +130,9 @@ function formatStreamSubtitle(
     s.analysis_mode ?? (s.detect_mode === 'zero_shot' ? 'large_only' : 'hybrid')
   const modeLabel =
     effMode === 'small_only'
-      ? '只小模型'
+      ? '仅小模型'
       : effMode === 'large_only'
-        ? '只大模型'
+        ? '仅大模型'
         : '大小模型协同'
 
   const activePlugins = (s.plugins ?? [])
@@ -789,7 +789,7 @@ export default function Overview() {
                 />
               </div>
               <div className="ov-kpi-foot">
-                <span>点击进入视频监控</span>
+                <span>查看视频流</span>
                 <ArrowUpRight />
               </div>
             </div>
@@ -893,8 +893,8 @@ export default function Overview() {
                   {deliveryTotal > 0
                     ? `累计告警 ${totalAlerts.toLocaleString()} · 失败 ${failed}`
                     : data.webhooks.length > 0
-                      ? `已配 ${data.webhooks.length} 路回调 · 点击进入告警复核`
-                      : '点击进入告警复核中心'}
+                      ? `${data.webhooks.length} 路回调 · 复核告警`
+                      : '复核告警'}
                 </span>
                 <ArrowUpRight />
               </div>
