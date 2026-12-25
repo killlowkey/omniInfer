@@ -373,9 +373,7 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
                     {!channels.length ? (
                       <div className="list-row">
                         <small>
-                          {dev.protocol === 'onvif'
-                            ? '尚未探测到媒体通道，点击「探测通道」获取 RTSP/Snapshot 信息'
-                            : '尚未收到设备目录，请确认设备已向国标信令注册后点击「同步目录」，或直接点击「绑定分析」使用设备主通道'}
+                          {dev.protocol === 'onvif' ? '尚未探测到媒体通道' : '尚未收到设备目录'}
                         </small>
                       </div>
                     ) : (
@@ -435,8 +433,7 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
 
       {discoverOpen && (
         <Modal
-          title="局域网 ONVIF 设备发现 (WS-Discovery)"
-          subtitle="UDP 239.255.255.250:3702 组播探测"
+          title="局域网 ONVIF 设备发现"
           close={() => setDiscoverOpen(false)}
         >
           <div className="stack-sm">
@@ -667,7 +664,6 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
       {gbModalOpen && gbInfo && (
         <Modal
           title="GB/T 28181 国标信令服务配置"
-          subtitle="开启后摄像头或 NVR 可同时通过本服务 UDP / TCP 端口发起 SIP 注册并自动同步目录"
           close={() => setGbModalOpen(false)}
         >
           <Form
@@ -772,7 +768,6 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
       {bindModal && (
         <Modal
           title={`绑定分析流 · ${bindModal.device.name}`}
-          subtitle="选择检测算法与联动流程，生成实时分析任务"
           close={() => setBindModal(undefined)}
         >
           <Form

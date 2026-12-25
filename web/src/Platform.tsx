@@ -140,6 +140,7 @@ export default function Platform() {
   const [jobModal, setJobModal] = useState(false)
   const [hookEventsDraft, setHookEventsDraft] = useState('alert.confirmed,pipeline.completed')
   const [sdk, setSdk] = useState<keyof typeof SDK_EXAMPLES>('streams')
+  const [sdkOpen, setSdkOpen] = useState(false)
   const [inspectJob, setInspectJob] = useState<JobRecord>()
   const [requests, setRequests] = useState<AppKeyRequest[]>([])
   const [rejectTarget, setRejectTarget] = useState<AppKeyRequest>()
@@ -158,6 +159,10 @@ export default function Platform() {
   }, [loadRequests, data.apps.length])
 
   const pagedApps = usePagination(data.apps, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50],
+  })
+  const pagedRequests = usePagination(requests, {
     defaultPageSize: 10,
     pageSizeOptions: [10, 20, 50],
   })
@@ -254,20 +259,23 @@ export default function Platform() {
           </button>
         </div>
 
-        <a href="/openapi.json" target="_blank" rel="noreferrer" className="button btn-sm">
-          OpenAPI 3.1
-          <ArrowUpRight />
-        </a>
+        <div className="row" style={{ gap: 6 }}>
+          <button type="button" className="btn-sm" onClick={() => setSdkOpen(true)}>
+            <Code2 />
+            对接示例
+          </button>
+          <a href="/openapi.json" target="_blank" rel="noreferrer" className="button btn-sm">
+            OpenAPI 3.1
+            <ArrowUpRight />
+          </a>
+        </div>
       </div>
 
       {tab === 'apps' && (
         <div className="stack">
           <section className="surface surface-tight">
             <div className="surface-head">
-              <div>
-                <h2>独立应用密钥 ({data.apps.length})</h2>
-                <small>每个外部业务应用单独申请/签发专属 Key，支持租户隔离、双密钥无缝轮换与用量审计</small>
-              </div>
+              <h2>独立应用密钥 ({data.apps.length})</h2>
               <button type="button" className="primary btn-sm" onClick={() => setAppModal(null)}>
                 <Plus />
                 签发新应用 Key
@@ -345,33 +353,6 @@ export default function Platform() {
             )}
           </section>
 
-          <section className="surface stack-sm">
-            <div className="row-between">
-              <div className="row">
-                <Code2 style={{ color: 'var(--accent)' }} />
-                <h2>业务对接示例</h2>
-              </div>
-              <CopyButton text={SDK_EXAMPLES[sdk].code} />
-            </div>
-
-            <div className="tabs" role="tablist">
-              {(Object.keys(SDK_EXAMPLES) as (keyof typeof SDK_EXAMPLES)[]).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  role="tab"
-                  className="tab-btn"
-                  aria-selected={sdk === k}
-                  onClick={() => setSdk(k)}
-                >
-                  {SDK_EXAMPLES[k].label}
-                </button>
-              ))}
-            </div>
-
-            <pre className="code-block">{SDK_EXAMPLES[sdk].code}</pre>
-          </section>
-
           <Pagination
             page={pagedApps.page}
             pageSize={pagedApps.pageSize}
@@ -386,22 +367,20 @@ export default function Platform() {
       )}
 
       {tab === 'requests' && (
-        <section className="surface surface-tight">
-          <div className="surface-head">
-            <div>
+        <div className="stack">
+          <section className="surface surface-tight">
+            <div className="surface-head">
               <h2>应用 Key 申请审批 ({requests.length})</h2>
-              <small>业务方可通过 POST /open/v1/apps/apply 提交独立密钥申请</small>
+              <button type="button" className="btn-sm" onClick={() => void loadRequests()}>
+                <RefreshCw />
+                刷新
+              </button>
             </div>
-            <button type="button" className="btn-sm" onClick={() => void loadRequests()}>
-              <RefreshCw />
-              刷新
-            </button>
-          </div>
-          {!requests.length ? (
-            <Empty title="暂无应用申请记录" />
-          ) : (
-            <div>
-              {requests.map((r) => (
+            {!requests.length ? (
+              <Empty title="暂无应用申请记录" />
+            ) : (
+              <div>
+                {pagedRequests.pageItems.map((r) => (
                 <div className="list-row" key={r.id}>
                   <div className="grow">
                     <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
@@ -472,7 +451,19 @@ export default function Platform() {
               ))}
             </div>
           )}
-        </section>
+          </section>
+
+          <Pagination
+            page={pagedRequests.page}
+            pageSize={pagedRequests.pageSize}
+            total={pagedRequests.total}
+            onPageChange={pagedRequests.setPage}
+            onPageSizeChange={pagedRequests.setPageSize}
+            pageSizeOptions={pagedRequests.pageSizeOptions}
+            unit="条"
+            label="申请审批"
+          />
+        </div>
       )}
 
       {tab === 'webhooks' && (
@@ -1174,6 +1165,31 @@ export default function Platform() {
           close={() => setInspectJob(undefined)}
         >
           <RunResultView result={inspectJob.result} error={inspectJob.error} />
+        </Drawer>
+      )}
+
+      {sdkOpen && (
+        <Drawer title="业务对接示例" close={() => setSdkOpen(false)}>
+          <div className="stack-sm">
+            <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <div className="tabs" role="tablist">
+                {(Object.keys(SDK_EXAMPLES) as (keyof typeof SDK_EXAMPLES)[]).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    role="tab"
+                    className="tab-btn"
+                    aria-selected={sdk === k}
+                    onClick={() => setSdk(k)}
+                  >
+                    {SDK_EXAMPLES[k].label}
+                  </button>
+                ))}
+              </div>
+              <CopyButton text={SDK_EXAMPLES[sdk].code} />
+            </div>
+            <pre className="code-block">{SDK_EXAMPLES[sdk].code}</pre>
+          </div>
         </Drawer>
       )}
     </div>

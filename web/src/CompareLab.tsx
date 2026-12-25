@@ -182,9 +182,6 @@ export function CompareLab() {
           <div className="row" style={{ gap: 8 }}>
             <Scale size={16} />
             <strong>大小模型 A/B 协同对比评测</strong>
-            <span className="muted" style={{ fontSize: 12 }}>
-              同一画面并行对比「纯小模型」与两款 VLM 复核模型的准确性、拦截效果和耗时
-            </span>
           </div>
           <div className="row" style={{ gap: 8 }}>
             <input ref={fileRef} type="file" accept="image/*" hidden onChange={onUpload} />

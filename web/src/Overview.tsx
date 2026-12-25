@@ -568,11 +568,6 @@ export default function Overview() {
               </span>
             </div>
             <h1 className="ov-hero-title">OmniInfer 推理工作台</h1>
-            <p className="ov-hero-sub">
-              {onlineNodes > 0
-                ? `${onlineNodes} 个异构算力节点就绪，支持 ${totalCapacity.toLocaleString()} 路一致性哈希并发调度，累计处理 ${totalRequests.toLocaleString()} 次网关请求。`
-                : '请先接入本地或远程算力 Worker 节点以开启视觉流与大模型协同推理。'}
-            </p>
           </div>
 
           <div className="ov-hero-actions">
@@ -1146,7 +1141,6 @@ export default function Overview() {
             ) : (
               <Empty
                 title="暂无推理流程"
-                description="在编排画布中拖拽算法、视觉复核与大模型节点即可创建"
                 action={
                   <a className="button primary btn-sm" href="#pipelines">
                     前往编排

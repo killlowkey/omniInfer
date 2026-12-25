@@ -773,7 +773,7 @@ function VideoInferenceLab() {
             {vlmText ? (
               <pre className="prose-out">{vlmText}</pre>
             ) : (
-              <small>可随时抓拍当前视频帧并结合检测框交给 VLM 复核</small>
+              <small>待复核</small>
             )}
           </section>
         </div>

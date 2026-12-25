@@ -334,7 +334,7 @@ export default function AlertsPanel() {
             </span>
           </div>
           <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
-            自动沉淀困难样本至数据飞轮
+            困难样本 {stats?.feedback_samples ?? 0}
           </div>
         </div>
         <div className="surface" style={{ padding: '14px 16px' }}>
@@ -500,11 +500,6 @@ export default function AlertsPanel() {
         <section className="surface">
           <Empty
             title={semanticActive ? '未检索到匹配的告警事件' : '暂无视觉告警记录'}
-            description={
-              semanticActive
-                ? '可尝试换个描述词，如目标类别、点位名或异常行为描述'
-                : '在「视频流」启动实时分析或在「流程编排」执行一次包含视觉检测/VLM 复核的流程后，抓拍证据与复核结论会自动汇聚到这里'
-            }
             action={
               <button
                 type="button"
@@ -874,7 +869,7 @@ export default function AlertsPanel() {
                   checked={addMemory}
                   onChange={(e) => setAddMemory(e.target.checked)}
                 />
-                <span>标记误报时，自动写入「防误报提示记忆」（立即注入后续 VLM Prompt 压降同类误报）</span>
+                <span>标记误报时自动写入防误报提示记忆</span>
               </label>
               <div className="row" style={{ gap: 8 }}>
                 <button

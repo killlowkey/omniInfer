@@ -906,12 +906,6 @@ select {
   color: var(--ink-strong);
 }
 
-.mkt-hero-sub {
-  font-size: 14px;
-  color: var(--muted);
-  max-width: 560px;
-}
-
 .mkt-hero-search {
   position: relative;
   width: min(560px, 100%);
@@ -1794,19 +1788,6 @@ select {
 .pager-info strong {
   color: var(--ink-strong);
   font-weight: 600;
-}
-
-.pager-label {
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-3);
-  color: var(--ink-2);
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.pager-range {
-  color: var(--tertiary);
 }
 
 .pager-controls {
@@ -3691,12 +3672,6 @@ dialog.modal::backdrop {
   font-weight: 700;
   letter-spacing: -0.028em;
   color: var(--ink-strong);
-}
-
-.ov-hero-sub {
-  font-size: 13.5px;
-  line-height: 1.6;
-  color: var(--ink-2);
 }
 
 .ov-hero-actions {

@@ -92,8 +92,6 @@ export function Pagination({
   const safePage = Math.min(Math.max(1, page), totalPages)
   const [jumpDraft, setJumpDraft] = useState('')
 
-  const startIndex = total === 0 ? 0 : (safePage - 1) * pageSize + 1
-  const endIndex = Math.min(total, safePage * pageSize)
   const pageNumbers = useMemo(() => buildPageNumbers(safePage, totalPages), [safePage, totalPages])
 
   function goTo(next: number) {
@@ -120,15 +118,9 @@ export function Pagination({
     <nav className="pager-bar" aria-label={label ? `${label}分页` : '分页导航'}>
       <div className="pager-inner">
         <div className="pager-info">
-          {label && <span className="pager-label">{label}</span>}
           <span>
             共 <strong>{total.toLocaleString()}</strong> {unit}
           </span>
-          {total > 0 && (
-            <span className="pager-range hide-sm">
-              第 {startIndex.toLocaleString()}–{endIndex.toLocaleString()} {unit}
-            </span>
-          )}
         </div>
 
         <div className="pager-controls">

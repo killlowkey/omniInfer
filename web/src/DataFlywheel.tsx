@@ -217,7 +217,6 @@ export default function DataFlywheel() {
             <section className="surface">
               <Empty
                 title="暂无回流样本"
-                description="在「告警复核中心」标记真警/误报，或当 VLM 自动拦截小模型高分误报时，困难样本会自动沉淀于此，并支持一键导出 YOLO / COCO / VLM SFT 数据集"
                 action={
                   <button
                     type="button"
@@ -257,10 +256,12 @@ export default function DataFlywheel() {
                       <div style={{ fontSize: 13, fontWeight: 600 }}>
                         {s.stream_name || s.pipeline_id || s.alert_id}
                       </div>
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        {s.corrected_label ? `修正类: ${s.corrected_label} · ` : ''}
-                        {s.note || s.vlm_reason || s.vlm_description || '可用于微调小模型或 VLM'}
-                      </div>
+                      {(s.corrected_label || s.note || s.vlm_reason || s.vlm_description) && (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          {s.corrected_label ? `修正类: ${s.corrected_label}${s.note || s.vlm_reason || s.vlm_description ? ' · ' : ''}` : ''}
+                          {s.note || s.vlm_reason || s.vlm_description}
+                        </div>
+                      )}
                       <div className="row-between">
                         <span className="muted" style={{ fontSize: 11 }}>{relativeTime(s.created)}</span>
                         <button
@@ -292,10 +293,7 @@ export default function DataFlywheel() {
       ) : (
         <div className="stack">
           <form onSubmit={addMemory} className="surface stack" style={{ gap: 10 }}>
-            <div style={{ fontWeight: 600, fontSize: 14 }}>新增防误报提示记忆（免训练即时生效）</div>
-            <div className="muted" style={{ fontSize: 12 }}>
-              这里的规则会在对应视频流/算法调用 VLM 复核时自动注入 System Prompt，立即抑制重复场景误报。
-            </div>
+            <div style={{ fontWeight: 600, fontSize: 14 }}>新增防误报提示记忆</div>
             <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr 1fr auto', gap: 8, alignItems: 'end' }}>
               <label className="field">
                 <span>排除规则描述</span>
@@ -332,10 +330,7 @@ export default function DataFlywheel() {
 
           {memories.length === 0 ? (
             <section className="surface">
-              <Empty
-                title="暂无防误报提示记忆"
-                description="可在上方手动添加，或在「告警复核中心」标记误报时自动生成"
-              />
+              <Empty title="暂无防误报提示记忆" />
             </section>
           ) : (
             <section className="surface stack" style={{ gap: 8 }}>

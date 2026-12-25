@@ -223,7 +223,7 @@ function WeightsModal({ close }: { close: () => void }) {
   }
 
   return (
-    <Modal title="权重管理" subtitle="统一管理本地视觉推理模型权重制品" size="lg" close={close}>
+    <Modal title="权重管理" size="lg" close={close}>
       <div className="stack-sm">
         <div className="row-between">
           <small>{weights.length} 个权重文件</small>
@@ -953,11 +953,6 @@ export default function Catalog({ kind }: { kind: Kind }) {
         <h1 className="mkt-hero-title">
           {isModel ? '海量模型，即刻体验' : '视觉算法，即插即用'}
         </h1>
-        <p className="mkt-hero-sub">
-          {isModel
-            ? '统一纳管本地 Ollama、多模态大模型与国产异构算力引擎，一键测试、对话与流程调度'
-            : '灵活接入本地检测权重、Triton 推理服务与自定义 Python 插件，实时赋能视频流分析'}
-        </p>
 
         {section === 'list' && (
           <>
@@ -1449,11 +1444,6 @@ export default function Catalog({ kind }: { kind: Kind }) {
                 <section className="surface">
                   <Empty
                     title={`未找到匹配的${label}`}
-                    description={
-                      activeFilterCount > 0 || filter
-                        ? '尝试清空搜索关键词或重置右侧筛选条件'
-                        : `点击右上角「接入${label}」即可快速开始`
-                    }
                     action={
                       activeFilterCount > 0 || filter ? (
                         <button type="button" className="btn-sm" onClick={resetFilters}>
