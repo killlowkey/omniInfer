@@ -764,14 +764,23 @@ export function updateGb28181Config(payload: Partial<Gb28181Config>) {
   )
 }
 
-export async function getSampleManifest(): Promise<SampleManifest> {
-  try {
-    const res = await fetch('/samples/manifest.json')
-    if (!res.ok) return { images: [], videos: [] }
-    return (await res.json()) as SampleManifest
-  } catch {
-    return { images: [], videos: [] }
-  }
+let sampleManifestPromise: Promise<SampleManifest> | null = null
+
+export function getSampleManifest(): Promise<SampleManifest> {
+  if (sampleManifestPromise) return sampleManifestPromise
+  sampleManifestPromise = fetch('/samples/manifest.json')
+    .then(async (res) => {
+      if (!res.ok) {
+        sampleManifestPromise = null
+        return { images: [], videos: [] }
+      }
+      return (await res.json()) as SampleManifest
+    })
+    .catch(() => {
+      sampleManifestPromise = null
+      return { images: [], videos: [] }
+    })
+  return sampleManifestPromise
 }
 
 export async function fetchSampleAsBase64(url: string): Promise<{ dataUrl: string; base64: string }> {

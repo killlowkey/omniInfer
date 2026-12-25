@@ -656,6 +656,8 @@ function VideoInferenceLab() {
               ref={videoRef}
               key={cameraActive ? 'camera' : videoSrc}
               src={videoSrc}
+              poster={!cameraActive && !customVideo ? activeSample?.preview : undefined}
+              preload="auto"
               controls={!cameraActive}
               muted
               loop={!cameraActive}
@@ -665,6 +667,11 @@ function VideoInferenceLab() {
                 const v = e.currentTarget
                 if (v.videoWidth > 0 && v.videoHeight > 0) {
                   setFrameSize({ w: v.videoWidth, h: v.videoHeight })
+                }
+              }}
+              onError={() => {
+                if (!cameraActive && videoSrc) {
+                  notice('视频加载或解码失败，请确认编码为浏览器支持的 H.264 (MP4) / WebM 格式', 'error')
                 }
               }}
               onSeeked={() => {

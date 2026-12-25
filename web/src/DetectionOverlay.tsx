@@ -135,7 +135,7 @@ export function colorForDetection(label?: string, category?: TargetCategory): st
 
 export function resolveSampleVideoUrl(url: string): string {
   if (url.startsWith('sample://')) {
-    return `/samples/${url.slice('sample://'.length)}`
+    return `/samples/${url.slice('sample://'.length)}?v=h264`
   }
   return url
 }
