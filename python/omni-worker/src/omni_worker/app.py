@@ -65,6 +65,7 @@ from .schemas import (
     Stream,
     StreamBatchStart,
     StreamBatchStop,
+    StreamMuxReq,
 )
 from .streams import Streams
 
@@ -333,7 +334,7 @@ async def lifespan(app: FastAPI):
         log.info("OmniInfer worker shutting down")
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        await streams.close_all()
+        await streams.close_all(shutdown_pools=True)
         await gb28181.stop()
         await _close_control_client()
         await close_shared_http_clients()
@@ -346,7 +347,7 @@ app = FastAPI(lifespan=lifespan)
 
 def _is_quiet_worker_path(path: str) -> bool:
     return (
-        path in ("/health", "/capabilities")
+        path in ("/health", "/capabilities", "/streams/multiplex")
         or path.startswith("/logs")
         or path.endswith(("/snapshot", "/mjpeg", "/events"))
     )
@@ -560,6 +561,8 @@ async def infer_batch(req: BatchInfer):
 @app.post("/crop")
 async def crop(req: Crop):
     def run() -> str:
+        import cv2
+
         frame = decode(req.image)
         h, w = frame.shape[:2]
         rx1, ry1, rx2, ry2 = (round(v) for v in req.box)
@@ -567,7 +570,17 @@ async def crop(req: Crop):
         y1, y2 = min(ry1, ry2), max(ry1, ry2)
         x1, y1 = max(0, min(x1, w - 1)), max(0, min(y1, h - 1))
         x2, y2 = max(x1 + 1, min(x2, w)), max(y1 + 1, min(y2, h))
-        return encode(frame[y1:y2, x1:x2])
+        patch = frame[y1:y2, x1:x2]
+        ph, pw = patch.shape[:2]
+        max_side = max(ph, pw)
+        if max_side > 640:
+            scale = 640.0 / max_side
+            patch = cv2.resize(
+                patch,
+                (max(1, round(pw * scale)), max(1, round(ph * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        return encode(patch, 75)
 
     return {"image": await asyncio.to_thread(run)}
 
@@ -790,13 +803,19 @@ async def stream_mjpeg(
     key: str,
     annotated: Annotated[bool, Query()] = False,
     quality: Annotated[int, Query(ge=40, le=95)] = 78,
+    max_width: Annotated[int, Query(ge=0, le=3840)] = 0,
+    max_fps: Annotated[float, Query(gt=0, le=60)] = 30.0,
 ):
     if not app.state.streams.has_realtime(key):
         return Response(status_code=404)
 
     async def body():
         async for chunk in app.state.streams.iter_mjpeg(
-            key, annotated=annotated, quality=quality
+            key,
+            annotated=annotated,
+            quality=quality,
+            max_width=max_width,
+            max_fps=max_fps,
         ):
             if await request.is_disconnected():
                 break
@@ -805,6 +824,28 @@ async def stream_mjpeg(
     return StreamingResponse(
         body(),
         media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/streams/multiplex")
+async def stream_multiplex(request: Request, req: StreamMuxReq):
+    if not any(app.state.streams.has_realtime(item.id) for item in req.streams):
+        return Response(status_code=404)
+
+    async def body():
+        async for chunk in app.state.streams.iter_multiplex(req.streams):
+            if await request.is_disconnected():
+                break
+            yield chunk
+
+    return StreamingResponse(
+        body(),
+        media_type="application/x-omni-stream-mux",
         headers={
             "Cache-Control": "no-store, no-cache, must-revalidate",
             "Pragma": "no-cache",

@@ -183,6 +183,19 @@ class StreamBatchStop(BaseModel):
     ids: list[str]
 
 
+class StreamMuxItem(BaseModel):
+    id: str
+    max_width: int = Field(default=640, ge=0, le=3840)
+    max_fps: float = Field(default=15.0, gt=0, le=60.0)
+    quality: int = Field(default=72, ge=40, le=95)
+    annotated: bool = False
+    include_frames: bool = True
+
+
+class StreamMuxReq(BaseModel):
+    streams: list[StreamMuxItem] = Field(default_factory=list, max_length=64)
+
+
 class PluginSource(BaseModel):
     code: str
 

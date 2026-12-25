@@ -1831,3 +1831,174 @@ async fn vlm_analyze_sends_structured_json_and_handles_thinking_output() {
     assert!(!prompt_text.contains("输入：null"));
     assert!(!prompt_text.contains("复核：null"));
 }
+
+#[tokio::test]
+async fn stream_trigger_deduplicates_in_flight_and_multiplex_proxies() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let chat_calls_c = chat_calls.clone();
+
+    let worker = serve(
+        Router::new()
+            .route(
+                "/chat",
+                post(move || {
+                    let calls = chat_calls_c.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        Json(json!({"text": r#"{"confirmed": true, "description": "ok"}"#}))
+                    }
+                }),
+            )
+            .route(
+                "/streams/multiplex",
+                post(|Json(body): Json<Value>| async move {
+                    let ids: Vec<String> = body["streams"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x["id"].as_str().unwrap().to_owned())
+                        .collect();
+                    let mut out = Vec::new();
+                    for sid in ids {
+                        let meta = json!({"id": sid, "running": true, "video_fps": 12.0})
+                            .to_string();
+                        out.push(2u8);
+                        out.extend_from_slice(&(sid.len() as u16).to_be_bytes());
+                        out.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+                        out.extend_from_slice(sid.as_bytes());
+                        out.extend_from_slice(meta.as_bytes());
+                    }
+                    (
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            "application/x-omni-stream-mux",
+                        )],
+                        out,
+                    )
+                }),
+            ),
+    )
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_mux", "url": worker, "seen": now(), "capabilities": ["ollama", "mock"]}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "pipelines",
+            &json!({
+                "id": "p_slow_vlm",
+                "nodes": [
+                    {"id": "0", "type": "input"},
+                    {"id": "1", "type": "vlm_analyze", "model": "ollama-qwen3-vl", "prompt": "复核"}
+                ],
+                "edges": [{"source": "0", "target": "1"}]
+            }),
+        )
+        .unwrap();
+    for sid in ["cam_a", "cam_b"] {
+        app.db
+            .put(
+                "streams",
+                &json!({
+                    "id": sid,
+                    "name": sid,
+                    "url": "synthetic",
+                    "fps": 2.0,
+                    "threshold": 0.5,
+                    "cooldown": 10.0,
+                    "algorithm_id": "detector",
+                    "pipeline_id": "p_slow_vlm",
+                    "running": true,
+                    "node_id": "w_mux"
+                }),
+            )
+            .unwrap();
+    }
+
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Concurrent triggers for the same stream: second one must be skipped as in_flight
+    let payload = json!({
+        "stream_id": "cam_a",
+        "algorithm_id": "detector",
+        "pipeline_id": "p_slow_vlm",
+        "input": {"score": 0.9, "detections": [{"label": "person", "score": 0.9, "box": [0,0,10,10]}]}
+    });
+    let r1: Value = client
+        .post(format!("{base}/internal/trigger"))
+        .bearer_auth("worker")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["ok"], true);
+    assert!(r1.get("skipped").is_none());
+
+    let r2: Value = client
+        .post(format!("{base}/internal/trigger"))
+        .bearer_auth("worker")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["ok"], true);
+    assert_eq!(r2["skipped"], "in_flight");
+
+    // 2. Single /api/v1/streams/multiplex request serves both streams in one response
+    let mux_resp = client
+        .post(format!("{base}/api/v1/streams/multiplex"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "streams": [
+                {"id": "cam_a", "max_width": 640, "max_fps": 12.0, "quality": 68},
+                {"id": "cam_b", "max_width": 640, "max_fps": 12.0, "quality": 68}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mux_resp.status(), StatusCode::OK);
+    assert_eq!(
+        mux_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/x-omni-stream-mux"
+    );
+    let raw = mux_resp.bytes().await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("cam_a") && text.contains("cam_b"));
+
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+
+    // After first run completes, a new trigger is accepted again
+    let r3: Value = client
+        .post(format!("{base}/internal/trigger"))
+        .bearer_auth("worker")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3["ok"], true);
+    assert!(r3.get("skipped").is_none());
+}

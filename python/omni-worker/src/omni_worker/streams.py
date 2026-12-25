@@ -1,10 +1,13 @@
 import asyncio
+import functools
 import heapq
 import json
 import logging
 import os
+import struct
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -31,7 +34,32 @@ from .onvif import (
     resolve_onvif_stream_target,
     sanitize_error,
 )
-from .schemas import Stream
+from .schemas import Stream, StreamMuxItem
+
+MUX_KIND_KEEPALIVE = 0
+MUX_KIND_FRAME = 1
+MUX_KIND_META = 2
+
+
+def pack_mux_packet(kind: int, stream_id: str, payload: bytes) -> bytes:
+    """Packs a binary multiplexed frame: [1B kind][2B id_len][4B payload_len][id][payload]."""
+    sid_bytes = stream_id.encode("utf-8")
+    return struct.pack("!BHI", kind, len(sid_bytes), len(payload)) + sid_bytes + payload
+
+
+def _resize_max_side(frame: np.ndarray, max_side: int) -> np.ndarray:
+    if max_side <= 0:
+        return frame
+    h, w = frame.shape[:2]
+    cur_max = max(h, w)
+    if cur_max <= max_side:
+        return frame
+    scale = max_side / float(cur_max)
+    return cv2.resize(
+        frame,
+        (max(1, round(w * scale)), max(1, round(h * scale))),
+        interpolation=cv2.INTER_LINEAR,
+    )
 
 STATIC_IMAGE_EXTS: frozenset[str] = frozenset(
     {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -395,10 +423,11 @@ class RealtimeStreamState:
     # Waiter sets for zero-latency MJPEG + SSE fan-out
     frame_waiters: set[asyncio.Event] = field(default_factory=set)
     meta_waiters: set[asyncio.Event] = field(default_factory=set)
-    # Per-stream lazy JPEG byte cache keyed by (annotated, quality) -> (cache_key, jpg_bytes)
-    jpeg_cache: dict[tuple[bool, int], tuple[tuple[int, int], bytes]] = field(
+    # Per-stream lazy JPEG byte cache keyed by (annotated, quality, max_width) -> (cache_key, jpg_bytes)
+    jpeg_cache: dict[tuple[bool, int, int], tuple[tuple[int, int], bytes]] = field(
         default_factory=dict
     )
+    trigger_task: asyncio.Task[None] | None = None
 
     def notify_frame(self) -> None:
         for ev in list(self.frame_waiters):
@@ -475,6 +504,29 @@ class Streams:
         self.mux_frames: int = 0
         self.realtime_frames: int = 0
         self.lock = asyncio.Lock()
+        cpu_n = os.cpu_count() or 4
+        # Keep infer_workers * ORT intra_op_threads (~2) within physical core budget to prevent HT thrashing
+        default_infer_workers = max(1, min(4, cpu_n // 4))
+        infer_workers = int(os.getenv("OMNI_INFER_WORKERS", "") or default_infer_workers)
+        io_workers = int(
+            os.getenv("OMNI_IO_WORKERS", "") or max(4, min(16, cpu_n * 2))
+        )
+        self._infer_pool = ThreadPoolExecutor(
+            max_workers=max(1, infer_workers), thread_name_prefix="omni-infer"
+        )
+        self._io_pool = ThreadPoolExecutor(
+            max_workers=max(2, io_workers), thread_name_prefix="omni-io"
+        )
+
+    def _run_infer_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Awaitable[Any]:
+        loop = asyncio.get_running_loop()
+        call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
+        return loop.run_in_executor(self._infer_pool, call)
+
+    def _run_io_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Awaitable[Any]:
+        loop = asyncio.get_running_loop()
+        call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
+        return loop.run_in_executor(self._io_pool, call)
 
     def active_realtime_ids(self) -> list[str]:
         return sorted(self.tasks.keys())
@@ -484,7 +536,12 @@ class Streams:
         return state is not None and not state.stopped
 
     def encode_mjpeg_frame(
-        self, key: str, *, annotated: bool = False, quality: int = 78
+        self,
+        key: str,
+        *,
+        annotated: bool = False,
+        quality: int = 78,
+        max_width: int = 0,
     ) -> tuple[tuple[int, int], bytes] | None:
         state = self.states.get(key)
         if state is None or state.latest_frame is None:
@@ -493,18 +550,25 @@ class Streams:
         fseq = state.frame_seq
         mseq = state.meta_seq if annotated else 0
         cache_ver = (fseq, mseq)
-        ckey = (annotated, quality)
+        ckey = (annotated, quality, max_width)
         cached = state.jpeg_cache.get(ckey)
         if cached is not None and cached[0] == cache_ver:
             return cached
+        work = frame
         if annotated:
             roi_eff = state.stream.roi or state.stream.algorithm.roi
             rendered = annotate_frame(
-                frame, list(state.detections), roi_eff, state.hud_text()
+                work, list(state.detections), roi_eff, state.hud_text()
             )
+            if max_width > 0:
+                rendered = _resize_max_side(rendered, max_width)
             jpg = encode_jpeg_bytes(rendered, quality)
         else:
-            jpg = encode_jpeg_bytes(frame, quality)
+            if max_width > 0:
+                work = _resize_max_side(work, max_width)
+            jpg = encode_jpeg_bytes(work, quality)
+        if len(state.jpeg_cache) >= 8 and ckey not in state.jpeg_cache:
+            state.jpeg_cache.clear()
         state.jpeg_cache[ckey] = (cache_ver, jpg)
         return (cache_ver, jpg)
 
@@ -515,6 +579,7 @@ class Streams:
         annotated: bool = False,
         quality: int = 78,
         max_fps: float = 30.0,
+        max_width: int = 0,
     ) -> AsyncIterator[bytes]:
         state = self.states.get(key)
         if state is None or state.stopped:
@@ -541,11 +606,12 @@ class Streams:
                         wait_gap = min_interval - (now_mono - last_emit_at)
                         if wait_gap > 0.002:
                             await asyncio.sleep(wait_gap)
-                    encoded = await asyncio.to_thread(
+                    encoded = await self._run_io_sync(
                         self.encode_mjpeg_frame,
                         key,
                         annotated=annotated,
                         quality=quality,
+                        max_width=max_width,
                     )
                     if encoded is not None:
                         ver, jpg = encoded
@@ -564,6 +630,133 @@ class Streams:
                     continue
         finally:
             state.frame_waiters.discard(ev)
+
+    async def iter_multiplex(self, items: list[StreamMuxItem]) -> AsyncIterator[bytes]:
+        """Multiplexes JPEG frames and detection metadata for multiple streams over one connection."""
+        active_items: list[tuple[StreamMuxItem, RealtimeStreamState]] = []
+        seen_ids: set[str] = set()
+        for item in items:
+            if item.id in seen_ids:
+                continue
+            state = self.states.get(item.id)
+            if state is None or state.stopped:
+                continue
+            seen_ids.add(item.id)
+            active_items.append((item, state))
+        if not active_items:
+            return
+
+        out_q: asyncio.Queue[bytes | None] = asyncio.Queue(
+            maxsize=max(16, len(active_items) * 4)
+        )
+
+        def _enqueue(packet: bytes, *, droppable: bool) -> None:
+            try:
+                out_q.put_nowait(packet)
+            except asyncio.QueueFull:
+                if droppable:
+                    return
+                try:
+                    out_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    out_q.put_nowait(packet)
+                except asyncio.QueueFull:
+                    pass
+
+        async def _pump_frames(item: StreamMuxItem, state: RealtimeStreamState) -> None:
+            ev = asyncio.Event()
+            state.frame_waiters.add(ev)
+            last_sent_ver: tuple[int, int] | None = None
+            last_emit_at = 0.0
+            min_interval = 1.0 / max(1.0, min(item.max_fps, 60.0))
+            try:
+                while not state.stopped and self.states.get(item.id) is state:
+                    ev.clear()
+                    now_mono = time.monotonic()
+                    has_new = state.latest_frame is not None and (
+                        last_sent_ver is None
+                        or state.frame_seq != last_sent_ver[0]
+                        or (item.annotated and state.meta_seq != last_sent_ver[1])
+                    )
+                    if has_new:
+                        if last_emit_at > 0.0:
+                            wait_gap = min_interval - (now_mono - last_emit_at)
+                            if wait_gap > 0.002:
+                                await asyncio.sleep(wait_gap)
+                        encoded = await self._run_io_sync(
+                            self.encode_mjpeg_frame,
+                            item.id,
+                            annotated=item.annotated,
+                            quality=item.quality,
+                            max_width=item.max_width,
+                        )
+                        if encoded is not None:
+                            ver, jpg = encoded
+                            last_sent_ver = ver
+                            last_emit_at = time.monotonic()
+                            _enqueue(
+                                pack_mux_packet(MUX_KIND_FRAME, item.id, jpg),
+                                droppable=True,
+                            )
+                            continue
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=10.0)
+                    except TimeoutError:
+                        continue
+            finally:
+                state.frame_waiters.discard(ev)
+
+        async def _pump_meta(item: StreamMuxItem, state: RealtimeStreamState) -> None:
+            ev = asyncio.Event()
+            state.meta_waiters.add(ev)
+            last_sent_meta = -1
+            last_sent_fps_at = 0.0
+            try:
+                while not state.stopped and self.states.get(item.id) is state:
+                    ev.clear()
+                    now_mono = time.monotonic()
+                    if (
+                        state.meta_seq != last_sent_meta
+                        or (now_mono - last_sent_fps_at) >= 2.0
+                    ):
+                        last_sent_meta = state.meta_seq
+                        last_sent_fps_at = now_mono
+                        payload = json.dumps(
+                            state.meta_payload(), ensure_ascii=False
+                        ).encode("utf-8")
+                        _enqueue(
+                            pack_mux_packet(MUX_KIND_META, item.id, payload),
+                            droppable=False,
+                        )
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=10.0)
+                    except TimeoutError:
+                        continue
+            finally:
+                state.meta_waiters.discard(ev)
+
+        pump_tasks: list[asyncio.Task[None]] = []
+        for item, state in active_items:
+            pump_tasks.append(asyncio.create_task(_pump_meta(item, state)))
+            if item.include_frames:
+                pump_tasks.append(asyncio.create_task(_pump_frames(item, state)))
+
+        try:
+            while any(not t.done() for t in pump_tasks):
+                try:
+                    pkt = await asyncio.wait_for(out_q.get(), timeout=12.0)
+                except TimeoutError:
+                    yield pack_mux_packet(MUX_KIND_KEEPALIVE, "", b"")
+                    continue
+                if pkt is None:
+                    break
+                yield pkt
+        finally:
+            for t in pump_tasks:
+                t.cancel()
+            await asyncio.gather(*pump_tasks, return_exceptions=True)
 
     async def iter_events(self, key: str) -> AsyncIterator[str]:
         state = self.states.get(key)
@@ -705,6 +898,9 @@ class Streams:
         self.mux_streams.pop(key, None)
         self.mux_gen.pop(key, None)
         tasks: list[asyncio.Task[None]] = []
+        if state is not None and state.trigger_task is not None:
+            tasks.append(state.trigger_task)
+            state.trigger_task = None
         if cap_task := self.tasks.pop(key, None):
             tasks.append(cap_task)
         if inf_task := self.infer_tasks.pop(key, None):
@@ -824,13 +1020,16 @@ class Streams:
         except asyncio.CancelledError:
             pass
 
-    async def close_all(self) -> None:
+    async def close_all(self, *, shutdown_pools: bool = False) -> None:
         for key in list(self.tasks):
             await self.stop(key)
         self.mux_streams.clear()
         if self.mux_task:
             self.mux_task.cancel()
             await asyncio.gather(self.mux_task, return_exceptions=True)
+        if shutdown_pools:
+            self._infer_pool.shutdown(wait=False, cancel_futures=True)
+            self._io_pool.shutdown(wait=False, cancel_futures=True)
 
     async def _capture_loop(self, state: RealtimeStreamState) -> None:
         """Dedicated smooth video capture loop — completely decoupled from AI inference."""
@@ -874,8 +1073,8 @@ class Streams:
                             gb_session = await self.gb28181.start_play(
                                 gb_dev, gb_ch, transport=gb_transport
                             )
-                        sampler = await asyncio.to_thread(Sampler, s, gb_session)
-                    frame = await asyncio.to_thread(
+                        sampler = await self._run_io_sync(Sampler, s, gb_session)
+                    frame = await self._run_io_sync(
                         sampler.read_frame, apply_diff=False
                     )
                     if frame is not None:
@@ -987,7 +1186,7 @@ class Streams:
 
                 try:
                     if s.diff:
-                        gray = await asyncio.to_thread(
+                        gray = await self._run_io_sync(
                             lambda f: cv2.resize(
                                 cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (64, 48)
                             ),
@@ -1004,7 +1203,7 @@ class Streams:
                                 await asyncio.sleep(sleep_for)
                             continue
 
-                    result = await asyncio.to_thread(
+                    result = await self._run_infer_sync(
                         self.registry.infer,
                         s.algorithm,
                         {
@@ -1063,41 +1262,17 @@ class Streams:
                     self.snapshots[s.id] = {**state.meta_payload(), "image": None}
                     state.notify_meta()
 
-                    if score >= s.threshold and start >= next_event:
-                        roi_eff = s.roi or s.algorithm.roi
-                        raw_b64 = await asyncio.to_thread(encode, frame)
-                        trigger_input: Data = {
-                            "image": raw_b64,
-                            "detections": tracked,
-                            "score": score,
-                            "frame_width": w,
-                            "frame_height": h,
-                        }
-                        if s.annotate:
-                            annotated = await asyncio.to_thread(
-                                annotate_frame,
-                                frame,
-                                tracked,
-                                roi_eff,
-                                state.hud_text(),
-                            )
-                            trigger_input["annotated_image"] = await asyncio.to_thread(
-                                encode, annotated, 82
-                            )
-                        await self.send(
-                            "/internal/trigger",
-                            {
-                                "stream_id": s.id,
-                                "algorithm_id": s.algorithm.id,
-                                "pipeline_id": s.pipeline_id,
-                                "input": trigger_input,
-                            },
-                        )
+                    if (
+                        score >= s.threshold
+                        and start >= next_event
+                        and (state.trigger_task is None or state.trigger_task.done())
+                    ):
                         next_event = start + s.cooldown
-                        state.triggers += 1
-                        state.meta_seq += 1
-                        self.snapshots[s.id] = {**state.meta_payload(), "image": None}
-                        state.notify_meta()
+                        state.trigger_task = asyncio.create_task(
+                            self._dispatch_trigger(
+                                state, frame, list(tracked), score, w, h
+                            )
+                        )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -1129,3 +1304,67 @@ class Streams:
         finally:
             state.frame_waiters.discard(ev)
             stream_id_var.reset(sid_tok)
+
+    async def _dispatch_trigger(
+        self,
+        state: RealtimeStreamState,
+        frame: np.ndarray,
+        tracked: list[Data],
+        score: float,
+        w: int,
+        h: int,
+    ) -> None:
+        """Encodes compact trigger frame and posts /internal/trigger off the inference critical path."""
+        s = state.stream
+        log = logging.getLogger(__name__)
+        try:
+            compact = _resize_max_side(frame, 640)
+            ch, cw = compact.shape[:2]
+            if (cw, ch) != (w, h) and w > 0 and h > 0:
+                sx, sy = cw / float(w), ch / float(h)
+                scaled_dets: list[Data] = []
+                for det in tracked:
+                    item = dict(det)
+                    box = det.get("box")
+                    if isinstance(box, (list, tuple)) and len(box) == 4:
+                        item["box"] = [
+                            float(box[0]) * sx,
+                            float(box[1]) * sy,
+                            float(box[2]) * sx,
+                            float(box[3]) * sy,
+                        ]
+                    scaled_dets.append(item)
+            else:
+                scaled_dets = tracked
+            raw_b64 = await self._run_io_sync(encode, compact, 75)
+            trigger_input: Data = {
+                "image": raw_b64,
+                "detections": scaled_dets,
+                "score": score,
+                "frame_width": cw,
+                "frame_height": ch,
+            }
+            await self.send(
+                "/internal/trigger",
+                {
+                    "stream_id": s.id,
+                    "algorithm_id": s.algorithm.id,
+                    "pipeline_id": s.pipeline_id,
+                    "input": trigger_input,
+                },
+            )
+            if not state.stopped:
+                state.triggers += 1
+                state.meta_seq += 1
+                self.snapshots[s.id] = {**state.meta_payload(), "image": None}
+                state.notify_meta()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "stream %s async trigger failed (%s): %s",
+                s.id,
+                type(exc).__name__,
+                exc,
+                extra={"omni_fields": {"stream_id": s.id}},
+            )

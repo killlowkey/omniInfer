@@ -396,6 +396,11 @@ impl NodeExecutor for Executor<'_> {
                 state["citations"] = json!(hits);
             }
             "vlm_analyze" => {
+                let _vlm_permit = app
+                    .vlm_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("vlm concurrency limiter closed"))?;
                 let model = field(node, "model")?;
                 let opts = json!({
                     "response_format": {
@@ -467,6 +472,11 @@ impl NodeExecutor for Executor<'_> {
                 };
             }
             "llm_reason" => {
+                let _vlm_permit = app
+                    .vlm_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("vlm concurrency limiter closed"))?;
                 state["answer"] = json!(
                     app.answer(
                         field(node, "model")?,
@@ -640,19 +650,46 @@ pub async fn status(
     }
     Ok(Json(j))
 }
+struct ActiveStreamGuard {
+    active: Arc<Mutex<HashSet<String>>>,
+    stream_id: String,
+}
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.active.lock() {
+            set.remove(&self.stream_id);
+        }
+    }
+}
 pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
     let stream = app.db.get("streams", field(&v, "stream_id")?)?;
     if stream["running"] != true || stream["pipeline_id"] != v["pipeline_id"] {
         return Err(anyhow::anyhow!("stream inactive").into());
     }
+    let sid = field(&stream, "id")?.to_owned();
+    let inserted = app
+        .active_stream_pipelines
+        .lock()
+        .map_err(|_| anyhow::anyhow!("active stream lock poisoned"))?
+        .insert(sid.clone());
+    if !inserted {
+        tracing::debug!(
+            stream_id = %sid,
+            "stream trigger skipped: previous pipeline run still in flight"
+        );
+        return Ok(Json(json!({"ok": true, "skipped": "in_flight"})));
+    }
+    let active_guard = ActiveStreamGuard {
+        active: app.active_stream_pipelines.clone(),
+        stream_id: sid.clone(),
+    };
     let permit = app.bg_semaphore.clone().try_acquire_owned().map_err(|_| {
-        tracing::warn!(stream_id = %stream["id"], "stream trigger rejected: concurrency limit reached");
+        tracing::warn!(stream_id = %sid, "stream trigger rejected: concurrency limit reached");
         Error(
             StatusCode::TOO_MANY_REQUESTS,
             "too many concurrent stream triggers".into(),
         )
     })?;
-    let sid = field(&stream, "id")?.to_owned();
     let pid = field(&v, "pipeline_id")?.to_owned();
     let aid = field(&stream, "algorithm_id")?.to_owned();
     app.db.count("algorithm")?;
@@ -662,6 +699,7 @@ pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
     tokio::spawn(
         logging::CURRENT_REQUEST_ID
             .scope(rid, async move {
+                let _active_guard = active_guard;
                 let _permit = permit;
                 if let Err(e) = app.run(&pid, v["input"].clone(), Some(aid)).await {
                     tracing::warn!(pipeline = %pid, error = %e, "stream pipeline failed");

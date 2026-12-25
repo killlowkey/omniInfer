@@ -752,3 +752,83 @@ def test_decoupled_stream_mjpeg_and_sse(client, monkeypatch):
         client.post("/streams/stop", json={"id": "cam_smooth"})
         assert client.get("/streams/cam_smooth/mjpeg").status_code == 404
         assert client.get("/streams/cam_smooth/events").status_code == 404
+
+
+def test_stream_multiplex_and_downscale(client):
+    import struct
+    import threading
+    import time
+
+    import cv2
+
+    s1 = {**STREAM, "id": "mux_cam_1", "fps": 2.0}
+    s2 = {**STREAM, "id": "mux_cam_2", "fps": 2.0}
+    assert client.post("/streams/start", json=s1).is_success
+    assert client.post("/streams/start", json=s2).is_success
+    try:
+        time.sleep(0.2)
+        # Verify downscaled MJPEG cache key produces a smaller JPEG frame
+        full_enc = worker.app.state.streams.encode_mjpeg_frame(
+            "mux_cam_1", quality=75, max_width=0
+        )
+        small_enc = worker.app.state.streams.encode_mjpeg_frame(
+            "mux_cam_1", quality=75, max_width=160
+        )
+        assert full_enc is not None and small_enc is not None
+        small_arr = np.frombuffer(small_enc[1], dtype=np.uint8)
+        small_img = cv2.imdecode(small_arr, cv2.IMREAD_COLOR)
+        assert small_img is not None and max(small_img.shape[:2]) <= 160
+
+        def _stop_both():
+            client.post("/streams/stop", json={"id": "mux_cam_1"})
+            client.post("/streams/stop", json={"id": "mux_cam_2"})
+
+        stopper = threading.Timer(0.3, _stop_both)
+        stopper.start()
+        resp = client.post(
+            "/streams/multiplex",
+            json={
+                "streams": [
+                    {
+                        "id": "mux_cam_1",
+                        "max_width": 160,
+                        "max_fps": 12,
+                        "quality": 68,
+                    },
+                    {
+                        "id": "mux_cam_2",
+                        "max_width": 160,
+                        "max_fps": 12,
+                        "quality": 68,
+                    },
+                ]
+            },
+        )
+        stopper.join()
+        assert resp.status_code == 200
+        assert "application/x-omni-stream-mux" in resp.headers["content-type"]
+
+        # Parse binary mux packets: [1B kind][2B id_len][4B payload_len][id][payload]
+        raw = resp.content
+        pos = 0
+        seen_frames: set[str] = set()
+        seen_meta: set[str] = set()
+        while pos + 7 <= len(raw):
+            kind, id_len, payload_len = struct.unpack("!BHI", raw[pos : pos + 7])
+            pos += 7
+            sid = raw[pos : pos + id_len].decode("utf-8")
+            pos += id_len
+            payload = raw[pos : pos + payload_len]
+            pos += payload_len
+            if kind == 1:
+                assert payload[:2] == b"\xff\xd8"
+                seen_frames.add(sid)
+            elif kind == 2:
+                meta = json.loads(payload.decode("utf-8"))
+                assert meta["id"] == sid
+                seen_meta.add(sid)
+        assert {"mux_cam_1", "mux_cam_2"} <= seen_frames
+        assert {"mux_cam_1", "mux_cam_2"} <= seen_meta
+    finally:
+        client.post("/streams/stop", json={"id": "mux_cam_1"})
+        client.post("/streams/stop", json={"id": "mux_cam_2"})

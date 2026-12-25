@@ -22,15 +22,13 @@ import {
   Zap,
 } from 'lucide-react'
 import {
-  ApiError,
   controlDevicePtz,
   getClusterOverview,
   getSampleManifest,
   pingNode,
   request,
   save,
-  streamEvents,
-  streamMjpeg,
+  streamMuxHub,
   type ClusterOverview,
   type Log,
   type PipelineRunResult,
@@ -484,30 +482,14 @@ function useStreamDetections(streamId: string, active: boolean) {
       return
     }
     if (!pageVisible) return
-    const ctrl = new AbortController()
-    let retryTimer: number | undefined
-
-    const connect = async () => {
-      while (!ctrl.signal.aborted) {
-        try {
-          await streamEvents(streamId, ctrl.signal, (snap) => {
-            if (!ctrl.signal.aborted) setSnapshot(snap)
-          })
-        } catch (err) {
-          if (ctrl.signal.aborted) return
-          if (err instanceof ApiError && err.status === 404) return
-        }
-        if (ctrl.signal.aborted) return
-        await new Promise<void>((resolve) => {
-          retryTimer = window.setTimeout(resolve, 600)
-        })
-      }
-    }
-    void connect()
-    return () => {
-      ctrl.abort()
-      if (retryTimer !== undefined) clearTimeout(retryTimer)
-    }
+    return streamMuxHub.subscribe({
+      streamId,
+      maxWidth: 640,
+      maxFps: 12,
+      quality: 68,
+      includeFrames: false,
+      onMeta: (snap) => setSnapshot(snap),
+    })
   }, [streamId, active, pageVisible])
 
   return snapshot
@@ -516,13 +498,17 @@ function useStreamDetections(streamId: string, active: boolean) {
 function MjpegVideoCanvas({
   streamId,
   active,
-  quality = 78,
+  quality = 68,
+  maxWidth = 640,
+  maxFps = 12,
   onFrameSize,
   onHasFrame,
 }: {
   streamId: string
   active: boolean
   quality?: number
+  maxWidth?: number
+  maxFps?: number
   onFrameSize: (w: number, h: number) => void
   onHasFrame: (ready: boolean) => void
 }) {
@@ -540,8 +526,7 @@ function MjpegVideoCanvas({
     }
     if (!pageVisible) return
 
-    const ctrl = new AbortController()
-    let retryTimer: number | undefined
+    let disposed = false
     let pendingBlob: Blob | null = null
     let decoding = false
     let rafId = 0
@@ -577,13 +562,13 @@ function MjpegVideoCanvas({
     }
 
     const pumpDecode = () => {
-      if (decoding || !pendingBlob || ctrl.signal.aborted) return
+      if (decoding || !pendingBlob || disposed) return
       const blob = pendingBlob
       pendingBlob = null
       decoding = true
       createImageBitmap(blob)
         .then((bmp) => {
-          if (ctrl.signal.aborted) {
+          if (disposed) {
             bmp.close()
             return
           }
@@ -596,44 +581,35 @@ function MjpegVideoCanvas({
         })
         .finally(() => {
           decoding = false
-          if (pendingBlob && !ctrl.signal.aborted) pumpDecode()
+          if (pendingBlob && !disposed) pumpDecode()
         })
     }
 
-    const onFrame = (blob: Blob) => {
-      if (ctrl.signal.aborted) return
-      // Single-slot latest-frame buffer prevents queue buildup
-      pendingBlob = blob
-      pumpDecode()
-    }
-
-    const connect = async () => {
-      while (!ctrl.signal.aborted) {
-        try {
-          await streamMjpeg(streamId, ctrl.signal, onFrame, { quality })
-        } catch (err) {
-          if (ctrl.signal.aborted) return
-          if (err instanceof ApiError && err.status === 404) return
-        }
-        if (ctrl.signal.aborted) return
-        await new Promise<void>((resolve) => {
-          retryTimer = window.setTimeout(resolve, 400)
-        })
-      }
-    }
-    void connect()
+    const unsubscribe = streamMuxHub.subscribe({
+      streamId,
+      maxWidth,
+      maxFps,
+      quality,
+      includeFrames: true,
+      onFrame: (blob) => {
+        if (disposed) return
+        // Single-slot latest-frame buffer prevents queue buildup
+        pendingBlob = blob
+        pumpDecode()
+      },
+    })
 
     return () => {
-      ctrl.abort()
+      disposed = true
+      unsubscribe()
       pendingBlob = null
-      if (retryTimer !== undefined) clearTimeout(retryTimer)
       if (rafId) cancelAnimationFrame(rafId)
       if (readyBitmap) {
         readyBitmap.close()
         readyBitmap = null
       }
     }
-  }, [streamId, active, quality, pageVisible])
+  }, [streamId, active, quality, maxWidth, maxFps, pageVisible])
 
   return <canvas ref={canvasRef} className="stream-video-canvas" />
 }
@@ -666,8 +642,8 @@ function StreamStage({
     setSize((prev) => (prev?.w === w && prev?.h === h ? prev : { w, h }))
   }, [])
 
-  const fw = size?.w || snapshot?.frame_width || 0
-  const fh = size?.h || snapshot?.frame_height || 0
+  const fw = snapshot?.frame_width || size?.w || 0
+  const fh = snapshot?.frame_height || size?.h || 0
   const enriched = useMemo(
     () => (fw > 0 && fh > 0 ? enrichDetections(snapshot?.detections ?? [], fw, fh) : []),
     [snapshot?.detections, fw, fh],
@@ -682,6 +658,7 @@ function StreamStage({
   )
   const renderVectorOverlay = hasFrame && fw > 0 && fh > 0
   const videoFps = snapshot?.video_fps ? Math.round(snapshot.video_fps) : 0
+  const inferFps = snapshot?.infer_fps ? Number(snapshot.infer_fps.toFixed(1)) : 0
 
   return (
     <div className="stream-stage" style={large ? { aspectRatio: '16 / 9', borderRadius: 10 } : undefined}>
@@ -690,6 +667,9 @@ function StreamStage({
           <MjpegVideoCanvas
             streamId={stream.id}
             active={Boolean(stream.running) && !paused}
+            quality={large ? 78 : 68}
+            maxWidth={large ? 1280 : 640}
+            maxFps={large ? 25 : 12}
             onFrameSize={handleFrameSize}
             onHasFrame={setHasFrame}
           />
@@ -737,7 +717,7 @@ function StreamStage({
           <span className="stream-hud-pill mono">
             {snapshot.error
               ? snapshot.error
-              : `人 ${personCount} · 物 ${objectCount}${videoFps > 0 ? ` · ${videoFps}fps` : ''}${snapshot.latency_ms ? ` · ${Math.round(snapshot.latency_ms)}ms` : ''}`}
+              : `人 ${personCount} · 物 ${objectCount}${videoFps > 0 ? ` · ${videoFps}${inferFps > 0 ? `/${inferFps}` : ''}fps` : ''}${snapshot.latency_ms ? ` · ${Math.round(snapshot.latency_ms)}ms` : ''}`}
           </span>
         )}
       </div>
@@ -1166,7 +1146,7 @@ export function Streams() {
                   min=".01"
                   max="120"
                   step="any"
-                  defaultValue={item?.fps ?? 1}
+                  defaultValue={item?.fps ?? 2}
                   required
                 />
               </label>
@@ -1177,7 +1157,7 @@ export function Streams() {
                   type="number"
                   min="0"
                   step="any"
-                  defaultValue={item?.cooldown ?? 10}
+                  defaultValue={item?.cooldown ?? 15}
                   required
                 />
               </label>
@@ -1201,7 +1181,7 @@ export function Streams() {
                   min="0"
                   max="1"
                   step="any"
-                  defaultValue={item?.diff ?? 0}
+                  defaultValue={item?.diff ?? 0.02}
                 />
               </label>
             </div>

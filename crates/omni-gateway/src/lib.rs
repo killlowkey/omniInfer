@@ -85,6 +85,7 @@ fn is_quiet_path(path: &str) -> bool {
     path == "/health"
         || path == "/metrics"
         || path.starts_with("/api/v1/logs")
+        || path == "/api/v1/streams/multiplex"
         || path.ends_with("/snapshot")
         || path.ends_with("/mjpeg")
         || path.ends_with("/events")
@@ -190,6 +191,8 @@ pub struct App {
     app_cache: AppCache,
     stream_lock: Arc<tokio::sync::Mutex<()>>,
     bg_semaphore: Arc<Semaphore>,
+    vlm_semaphore: Arc<Semaphore>,
+    active_stream_pipelines: Arc<Mutex<HashSet<String>>>,
     streams: ShardedStreamRegistry,
     sim_streams: ShardedStreamRegistry,
     artifacts: artifacts::ArtifactStore,
@@ -212,6 +215,11 @@ impl App {
         );
         let db = Sqlite::open(path)?;
         let artifacts = artifacts::ArtifactStore::new(path)?;
+        let vlm_concurrency = std::env::var("OMNI_VLM_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 32);
         let app = Self {
             outbox: Outbox::new(db.clone()),
             bg_started: Arc::new(AtomicBool::new(false)),
@@ -233,6 +241,8 @@ impl App {
             app_cache: Arc::new(RwLock::new((0, None))),
             stream_lock: Default::default(),
             bg_semaphore: Arc::new(Semaphore::new(32)),
+            vlm_semaphore: Arc::new(Semaphore::new(vlm_concurrency)),
+            active_stream_pipelines: Default::default(),
             streams: ShardedStreamRegistry::new(),
             sim_streams: ShardedStreamRegistry::new(),
             artifacts,
@@ -604,6 +614,7 @@ impl App {
             .route("/api/v1/cluster/rebalance", post(cluster::rebalance))
             .route("/api/v1/cluster/benchmark", post(cluster::benchmark))
             .route("/api/v1/streams/page", get(cluster::streams_page))
+            .route("/api/v1/streams/multiplex", post(admin::stream_multiplex))
             .route("/api/v1/streams/batch", post(cluster::streams_batch_create))
             .route(
                 "/api/v1/streams/batch-action",

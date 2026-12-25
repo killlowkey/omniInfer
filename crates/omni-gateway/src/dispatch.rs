@@ -196,6 +196,15 @@ impl App {
     ) -> anyhow::Result<reqwest::Response> {
         self.post_with_client(&self.client, node, path, body).await
     }
+    pub(crate) async fn post_stream(
+        &self,
+        node: &Value,
+        path: &str,
+        body: &Value,
+    ) -> anyhow::Result<reqwest::Response> {
+        self.post_with_client(&self.stream_client, node, path, body)
+            .await
+    }
     async fn dispatch_with_client(
         &self,
         client: &reqwest::Client,
@@ -288,19 +297,18 @@ impl App {
         if let Err(ref primary_err) = result
             && let Some(id) = model["fallback_id"].as_str().filter(|s| !s.is_empty())
             && let Ok(fallback) = self.db.get("models", id)
+            && self.ensure_model_enabled(&fallback).is_ok()
         {
-            if self.ensure_model_enabled(&fallback).is_ok() {
-                tracing::warn!(
-                    primary_model = %model_id,
-                    fallback_model = %id,
-                    error = %primary_err,
-                    "primary chat model failed, switching to fallback"
-                );
-                body["model"] = fallback.clone();
-                return self
-                    .dispatch_with_client(client, &fallback, "/chat", &body)
-                    .await;
-            }
+            tracing::warn!(
+                primary_model = %model_id,
+                fallback_model = %id,
+                error = %primary_err,
+                "primary chat model failed, switching to fallback"
+            );
+            body["model"] = fallback.clone();
+            return self
+                .dispatch_with_client(client, &fallback, "/chat", &body)
+                .await;
         }
         result
     }

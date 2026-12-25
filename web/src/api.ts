@@ -1184,11 +1184,17 @@ export async function streamMjpeg(
   id: string,
   signal: AbortSignal,
   onFrame: (jpeg: Blob) => void,
-  options?: { annotated?: boolean; quality?: number },
+  options?: { annotated?: boolean; quality?: number; maxWidth?: number; maxFps?: number },
 ) {
   const sp = new URLSearchParams()
   if (options?.annotated) sp.set('annotated', '1')
   if (options?.quality !== undefined) sp.set('quality', String(options.quality))
+  if (options?.maxWidth !== undefined && options.maxWidth > 0) {
+    sp.set('max_width', String(options.maxWidth))
+  }
+  if (options?.maxFps !== undefined && options.maxFps > 0) {
+    sp.set('max_fps', String(options.maxFps))
+  }
   const qs = sp.toString()
   const url = `/api/v1/streams/${encodeURIComponent(id)}/mjpeg${qs ? `?${qs}` : ''}`
   const res = await fetch(url, {
@@ -1272,3 +1278,230 @@ export async function streamMjpeg(
     reader.releaseLock()
   }
 }
+
+export type StreamMuxSpec = {
+  id: string
+  max_width?: number
+  max_fps?: number
+  quality?: number
+  annotated?: boolean
+  include_frames?: boolean
+}
+
+const UTF8_DECODER = new TextDecoder('utf-8')
+
+export async function streamMultiplex(
+  streams: StreamMuxSpec[],
+  signal: AbortSignal,
+  onFrame: (streamId: string, jpeg: Blob) => void,
+  onMeta: (streamId: string, snap: StreamSnapshot) => void,
+) {
+  const res = await fetch('/api/v1/streams/multiplex', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + token,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ streams }),
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    throw new ApiError(res.status, res.statusText || 'Multiplex stream connection failed')
+  }
+  const reader = res.body.getReader()
+  let buf = new Uint8Array(65536)
+  let len = 0
+  const maxBuf = 16 * 1024 * 1024
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) return
+      if (!value || value.length === 0) continue
+
+      if (len + value.length > maxBuf) {
+        len = 0
+      }
+      if (len + value.length > buf.length) {
+        let nextCap = buf.length
+        while (nextCap < len + value.length) nextCap *= 2
+        const next = new Uint8Array(Math.min(nextCap, maxBuf))
+        next.set(buf.subarray(0, len))
+        buf = next
+      }
+      buf.set(value, len)
+      len += value.length
+
+      while (len >= 7) {
+        const kind = buf[0]
+        const idLen = (buf[1] << 8) | buf[2]
+        const payloadLen =
+          ((buf[3] << 24) | (buf[4] << 16) | (buf[5] << 8) | buf[6]) >>> 0
+        const total = 7 + idLen + payloadLen
+        if (total > maxBuf) {
+          len = 0
+          break
+        }
+        if (len < total) break
+
+        if (kind === 1 && idLen > 0 && payloadLen > 0) {
+          const sid = UTF8_DECODER.decode(buf.subarray(7, 7 + idLen))
+          const copy = buf.slice(7 + idLen, total)
+          onFrame(sid, new Blob([copy], { type: 'image/jpeg' }))
+        } else if (kind === 2 && idLen > 0 && payloadLen > 0) {
+          const sid = UTF8_DECODER.decode(buf.subarray(7, 7 + idLen))
+          try {
+            const snap = JSON.parse(
+              UTF8_DECODER.decode(buf.subarray(7 + idLen, total)),
+            ) as StreamSnapshot
+            onMeta(sid, snap)
+          } catch {
+            // ignore malformed JSON packet
+          }
+        }
+        buf.copyWithin(0, total, len)
+        len -= total
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+type HubSubscriber = {
+  subId: number
+  streamId: string
+  maxWidth: number
+  maxFps: number
+  quality: number
+  includeFrames: boolean
+  onFrame?: (blob: Blob) => void
+  onMeta?: (snap: StreamSnapshot) => void
+}
+
+class StreamMuxHub {
+  private nextSubId = 1
+  private subs = new Map<number, HubSubscriber>()
+  private lastMeta = new Map<string, StreamSnapshot>()
+  private ctrl: AbortController | null = null
+  private currentKey = ''
+  private debounceTimer: number | undefined
+  private retryTimer: number | undefined
+  private connGen = 0
+
+  subscribe(opts: Omit<HubSubscriber, 'subId'>): () => void {
+    const subId = this.nextSubId++
+    const entry: HubSubscriber = { subId, ...opts }
+    this.subs.set(subId, entry)
+    const cached = this.lastMeta.get(opts.streamId)
+    if (cached && opts.onMeta) {
+      opts.onMeta(cached)
+    }
+    this.scheduleSync()
+    return () => {
+      this.subs.delete(subId)
+      if (![...this.subs.values()].some((s) => s.streamId === opts.streamId)) {
+        this.lastMeta.delete(opts.streamId)
+      }
+      this.scheduleSync()
+    }
+  }
+
+  private buildSpecs(): StreamMuxSpec[] {
+    const merged = new Map<string, StreamMuxSpec>()
+    for (const sub of this.subs.values()) {
+      const prev = merged.get(sub.streamId)
+      if (!prev) {
+        merged.set(sub.streamId, {
+          id: sub.streamId,
+          max_width: sub.maxWidth,
+          max_fps: sub.maxFps,
+          quality: sub.quality,
+          include_frames: sub.includeFrames,
+        })
+      } else {
+        prev.max_width = Math.max(prev.max_width ?? 0, sub.maxWidth)
+        prev.max_fps = Math.max(prev.max_fps ?? 1, sub.maxFps)
+        prev.quality = Math.max(prev.quality ?? 40, sub.quality)
+        prev.include_frames = Boolean(prev.include_frames || sub.includeFrames)
+      }
+    }
+    return [...merged.values()].sort((a, b) => a.id.localeCompare(b.id))
+  }
+
+  private scheduleSync() {
+    if (this.debounceTimer !== undefined) {
+      clearTimeout(this.debounceTimer)
+    }
+    this.debounceTimer = window.setTimeout(() => {
+      this.debounceTimer = undefined
+      this.sync()
+    }, 40)
+  }
+
+  private teardown() {
+    this.connGen++
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = undefined
+    }
+    if (this.ctrl) {
+      this.ctrl.abort()
+      this.ctrl = null
+    }
+    this.currentKey = ''
+  }
+
+  private sync() {
+    const specs = this.buildSpecs()
+    if (specs.length === 0) {
+      this.teardown()
+      return
+    }
+    const key = JSON.stringify(specs)
+    if (key === this.currentKey && this.ctrl && !this.ctrl.signal.aborted) {
+      return
+    }
+    this.teardown()
+    this.currentKey = key
+    const gen = this.connGen
+    const ctrl = new AbortController()
+    this.ctrl = ctrl
+
+    const runLoop = async () => {
+      while (!ctrl.signal.aborted && this.connGen === gen) {
+        try {
+          await streamMultiplex(
+            specs,
+            ctrl.signal,
+            (sid, blob) => {
+              if (ctrl.signal.aborted) return
+              for (const sub of this.subs.values()) {
+                if (sub.streamId === sid && sub.onFrame) sub.onFrame(blob)
+              }
+            },
+            (sid, snap) => {
+              if (ctrl.signal.aborted) return
+              this.lastMeta.set(sid, snap)
+              for (const sub of this.subs.values()) {
+                if (sub.streamId === sid && sub.onMeta) sub.onMeta(snap)
+              }
+            },
+          )
+        } catch (err) {
+          if (ctrl.signal.aborted || this.connGen !== gen) return
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            return
+          }
+        }
+        if (ctrl.signal.aborted || this.connGen !== gen) return
+        await new Promise<void>((resolve) => {
+          this.retryTimer = window.setTimeout(resolve, 500)
+        })
+      }
+    }
+    void runLoop()
+  }
+}
+
+export const streamMuxHub = new StreamMuxHub()

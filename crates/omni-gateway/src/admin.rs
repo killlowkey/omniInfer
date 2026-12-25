@@ -775,6 +775,16 @@ pub async fn stream_mjpeg(
     if let Some(qual) = q.get("quality").and_then(|v| v.parse::<u8>().ok()) {
         params.push(format!("quality={}", qual.clamp(40, 95)));
     }
+    if let Some(mw) = q.get("max_width").and_then(|v| v.parse::<u16>().ok()) {
+        params.push(format!("max_width={}", mw.min(3840)));
+    }
+    if let Some(mfps) = q
+        .get("max_fps")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        params.push(format!("max_fps={:.2}", mfps.clamp(1.0, 60.0)));
+    }
     let path = if params.is_empty() {
         format!("/streams/{key}/mjpeg")
     } else {
@@ -797,6 +807,172 @@ pub async fn stream_mjpeg(
         )
         .header("x-accel-buffering", "no")
         .body(body)
+        .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct StreamMuxItem {
+    pub id: String,
+    #[serde(default = "default_mux_max_width")]
+    pub max_width: u16,
+    #[serde(default = "default_mux_max_fps")]
+    pub max_fps: f32,
+    #[serde(default = "default_mux_quality")]
+    pub quality: u8,
+    #[serde(default)]
+    pub annotated: bool,
+    #[serde(default = "default_mux_include_frames")]
+    pub include_frames: bool,
+}
+fn default_mux_max_width() -> u16 {
+    640
+}
+fn default_mux_max_fps() -> f32 {
+    15.0
+}
+fn default_mux_quality() -> u8 {
+    72
+}
+fn default_mux_include_frames() -> bool {
+    true
+}
+#[derive(Debug, Deserialize)]
+pub struct StreamMuxReq {
+    #[serde(default)]
+    pub streams: Vec<StreamMuxItem>,
+}
+
+pub async fn stream_multiplex(
+    State(app): State<App>,
+    Json(req): Json<StreamMuxReq>,
+) -> Result<Response, Error> {
+    if req.streams.is_empty() {
+        return Err(Error(StatusCode::BAD_REQUEST, "streams is required".into()));
+    }
+    let mut by_node: HashMap<String, (Value, Vec<StreamMuxItem>)> = HashMap::new();
+    let mut seen = HashSet::new();
+    for mut item in req.streams.into_iter().take(64) {
+        if !seen.insert(item.id.clone()) {
+            continue;
+        }
+        let Ok(s) = app.db.get("streams", &item.id) else {
+            continue;
+        };
+        if s["running"] != true {
+            continue;
+        }
+        let Some(node_id) = s["node_id"].as_str().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let Ok(node) = app.db.get("nodes", node_id) else {
+            continue;
+        };
+        item.max_width = item.max_width.min(3840);
+        item.quality = item.quality.clamp(40, 95);
+        item.max_fps = if item.max_fps.is_finite() && item.max_fps > 0.0 {
+            item.max_fps.clamp(1.0, 60.0)
+        } else {
+            15.0
+        };
+        by_node
+            .entry(node_id.to_owned())
+            .or_insert_with(|| (node, Vec::new()))
+            .1
+            .push(item);
+    }
+    if by_node.is_empty() {
+        return Err(Error(
+            StatusCode::NOT_FOUND,
+            "no running streams available".into(),
+        ));
+    }
+
+    if by_node.len() == 1 {
+        let (_, (node, items)) = by_node.into_iter().next().unwrap();
+        let resp = app
+            .post_stream(&node, "/streams/multiplex", &json!({"streams": items}))
+            .await?;
+        let body = Body::from_stream(resp.bytes_stream());
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "application/x-omni-stream-mux")
+            .header(
+                axum::http::header::CACHE_CONTROL,
+                "no-store, no-cache, must-revalidate",
+            )
+            .header("x-accel-buffering", "no")
+            .body(body)
+            .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+
+    // Multi-worker fan-in: parse complete binary mux packets per worker so frames never interleave.
+    let mut upstreams = Vec::with_capacity(by_node.len());
+    for (_, (node, items)) in by_node {
+        if let Ok(resp) = app
+            .post_stream(&node, "/streams/multiplex", &json!({"streams": items}))
+            .await
+        {
+            upstreams.push(resp);
+        }
+    }
+    if upstreams.is_empty() {
+        return Err(Error(
+            StatusCode::BAD_GATEWAY,
+            "failed to connect to upstream workers".into(),
+        ));
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(64);
+    for resp in upstreams {
+        let tx_clone = tx.clone();
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            let mut stream = resp.bytes_stream();
+            let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+            const MAX_PACKET: usize = 16 * 1024 * 1024;
+            while let Some(chunk_res) = stream.next().await {
+                let Ok(chunk) = chunk_res else {
+                    break;
+                };
+                buf.extend_from_slice(&chunk);
+                loop {
+                    if buf.len() < 7 {
+                        break;
+                    }
+                    let id_len = u16::from_be_bytes([buf[1], buf[2]]) as usize;
+                    let payload_len =
+                        u32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]]) as usize;
+                    let total = 7usize.saturating_add(id_len).saturating_add(payload_len);
+                    if total > MAX_PACKET {
+                        buf.clear();
+                        return;
+                    }
+                    if buf.len() < total {
+                        break;
+                    }
+                    let pkt: Vec<u8> = buf.drain(..total).collect();
+                    if tx_clone.send(axum::body::Bytes::from(pkt)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let merged = async_stream::stream! {
+        while let Some(pkt) = rx.recv().await {
+            yield Ok::<_, std::io::Error>(pkt);
+        }
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/x-omni-stream-mux")
+        .header(
+            axum::http::header::CACHE_CONTROL,
+            "no-store, no-cache, must-revalidate",
+        )
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(merged))
         .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 pub async fn stream_events(

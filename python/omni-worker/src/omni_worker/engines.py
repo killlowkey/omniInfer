@@ -903,6 +903,10 @@ class OnnxEngine(InferenceEngine):
                 opts.intra_op_num_threads = int(raw_threads)
             else:
                 opts.intra_op_num_threads = max(1, min(2, (os.cpu_count() or 2) // 2))
+            raw_spin = os.getenv("OMNI_ORT_ALLOW_SPINNING", "").strip()
+            if raw_spin in ("0", "1"):
+                opts.add_session_config_entry("session.intra_op.allow_spinning", raw_spin)
+                opts.add_session_config_entry("session.inter_op.allow_spinning", raw_spin)
         self.session: Any = ort.InferenceSession(
             str(model_path), sess_options=opts, providers=providers
         )
