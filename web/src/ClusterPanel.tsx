@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
-  ChevronLeft,
-  ChevronRight,
   Play,
   Plus,
   RefreshCcw,
@@ -26,6 +24,7 @@ import {
   type StreamPageResponse,
 } from './api'
 import { Badge, ENGINE_LABEL, Empty, Modal, useConsole } from './ui'
+import { Pagination, usePagination } from './Pagination'
 
 export function ClusterScaleManager({
   overview,
@@ -133,6 +132,10 @@ export function ClusterScaleManager({
 
   const streamStats = overview?.streams
   const virtualNodes = (overview?.nodes ?? []).filter((n) => n.virtual)
+  const pagedVirtualNodes = usePagination(virtualNodes, {
+    defaultPageSize: 12,
+    pageSizeOptions: [12, 24, 48],
+  })
   const realOnlineNodes =
     overview?.real_online_nodes ?? (overview?.nodes ?? []).filter((n) => !n.virtual && n.online).length
   const virtualNodeCount = overview?.virtual_nodes ?? virtualNodes.length
@@ -255,7 +258,7 @@ export function ClusterScaleManager({
           </div>
           <div className="surface-body">
             <div className="engine-grid">
-              {virtualNodes.map((n) => {
+              {pagedVirtualNodes.pageItems.map((n) => {
                 const dev = n.devices[0]
                 const util = Math.min(100, n.utilization ?? 0)
                 return (
@@ -300,6 +303,19 @@ export function ClusterScaleManager({
             </div>
           </div>
         </section>
+      )}
+
+      {virtualNodes.length > 0 && (
+        <Pagination
+          page={pagedVirtualNodes.page}
+          pageSize={pagedVirtualNodes.pageSize}
+          total={pagedVirtualNodes.total}
+          onPageChange={pagedVirtualNodes.setPage}
+          onPageSizeChange={pagedVirtualNodes.setPageSize}
+          pageSizeOptions={pagedVirtualNodes.pageSizeOptions}
+          unit="个"
+          label="虚拟节点"
+        />
       )}
 
       {addNodeOpen && (
@@ -358,6 +374,7 @@ export function ClusterStreamsExplorer() {
   const { data, notice } = useConsole()
   const [pageData, setPageData] = useState<StreamPageResponse>()
   const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
   const [q, setQ] = useState('')
   const [status, setStatus] = useState('')
   const [engine, setEngine] = useState('')
@@ -374,12 +391,12 @@ export function ClusterStreamsExplorer() {
     const ctrl = new AbortController()
     fetchCtrlRef.current = ctrl
     try {
-      const res = await getStreamsPage({ page, page_size: 20, q, status, engine }, ctrl.signal)
+      const res = await getStreamsPage({ page, page_size: pageSize, q, status, engine }, ctrl.signal)
       if (!ctrl.signal.aborted) setPageData(res)
     } catch {
       // ignore aborted or transient errors
     }
-  }, [page, q, status, engine])
+  }, [page, pageSize, q, status, engine])
 
   useEffect(() => {
     void fetchPage()
@@ -387,6 +404,12 @@ export function ClusterStreamsExplorer() {
       fetchCtrlRef.current?.abort()
     }
   }, [fetchPage, data.streams.length])
+
+  useEffect(() => {
+    if (!pageData) return
+    const maxPage = Math.max(1, Math.ceil(pageData.total / pageSize))
+    if (page > maxPage) setPage(maxPage)
+  }, [pageData, page, pageSize])
 
   async function runBatchAction(action: 'start' | 'stop') {
     setActionBusy(action)
@@ -407,7 +430,6 @@ export function ClusterStreamsExplorer() {
   }
 
   const summary = pageData?.summary
-  const totalPages = Math.max(1, Math.ceil((pageData?.total ?? 0) / 20))
 
   async function onBatchImport() {
     setBusy(true)
@@ -434,7 +456,8 @@ export function ClusterStreamsExplorer() {
   }
 
   return (
-    <section className="surface surface-tight">
+    <>
+      <section className="surface surface-tight">
       <div className="toolbar">
         <div className="row" style={{ flex: 1 }}>
           <div className="search-box" style={{ flex: '1 1 200px', maxWidth: 320 }}>
@@ -565,30 +588,6 @@ export function ClusterStreamsExplorer() {
         <Empty title="暂无通道" />
       )}
 
-      <div className="toolbar" style={{ borderBottom: 0, borderTop: '1px solid var(--sep)' }}>
-        <small>
-          共 {(pageData?.total ?? 0).toLocaleString()} 路 · {page} / {totalPages.toLocaleString()} 页
-        </small>
-        <div className="row">
-          <button
-            type="button"
-            className="btn-sm"
-            disabled={page <= 1}
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-          >
-            <ChevronLeft /> 上一页
-          </button>
-          <button
-            type="button"
-            className="btn-sm"
-            disabled={page >= totalPages}
-            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-          >
-            下一页 <ChevronRight />
-          </button>
-        </div>
-      </div>
-
       {batchOpen && (
         <Modal title="批量接入视频流" close={() => setBatchOpen(false)}>
           <div className="form-stack">
@@ -634,7 +633,21 @@ export function ClusterStreamsExplorer() {
           </div>
         </Modal>
       )}
-    </section>
+      </section>
+      <Pagination
+        page={page}
+        pageSize={pageSize}
+        total={pageData?.total ?? 0}
+        onPageChange={setPage}
+        onPageSizeChange={(nextSize) => {
+          setPageSize(nextSize)
+          setPage(1)
+        }}
+        pageSizeOptions={[20, 50, 100, 200]}
+        unit="路"
+        label="集群通道"
+      />
+    </>
   )
 }
 

@@ -22,6 +22,7 @@ import {
   type SystemLogEntry,
 } from './api'
 import { Action, Badge, CopyButton, Empty, Json, useConsole } from './ui'
+import { Pagination, usePagination } from './Pagination'
 
 const LEVEL_OPTIONS = [
   { value: 'debug', label: 'DEBUG+' },
@@ -185,6 +186,12 @@ export default function SystemLogs({ initialRequestId = '' }: { initialRequestId
     }
     return { errors, warns }
   }, [entries])
+
+  const paged = usePagination(entries, {
+    defaultPageSize: 20,
+    pageSizeOptions: [20, 50, 100],
+    resetDeps: [source, minLevel, requestId, keyword],
+  })
 
   const exportJsonl = () => {
     const lines = entries.map((e) => JSON.stringify(e)).join('\n')
@@ -389,7 +396,7 @@ export default function SystemLogs({ initialRequestId = '' }: { initialRequestId
           <Empty title={loading ? '正在加载日志…' : '暂无匹配的日志'} />
         ) : (
           <div>
-            {entries.map((entry) => {
+            {paged.pageItems.map((entry) => {
               const key = `${entry.service}-${entry.ts_ms}-${entry.seq}`
               const hasFields = entry.fields && Object.keys(entry.fields).length > 0
               return (
@@ -462,6 +469,17 @@ export default function SystemLogs({ initialRequestId = '' }: { initialRequestId
           </div>
         )}
       </section>
+
+      <Pagination
+        page={paged.page}
+        pageSize={paged.pageSize}
+        total={paged.total}
+        onPageChange={paged.setPage}
+        onPageSizeChange={paged.setPageSize}
+        pageSizeOptions={paged.pageSizeOptions}
+        unit="条"
+        label="系统日志"
+      />
     </div>
   )
 }

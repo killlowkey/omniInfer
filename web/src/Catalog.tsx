@@ -54,6 +54,7 @@ import {
   useConsole,
 } from './ui'
 import { defaultModelForEngine, EngineMatrix, PluginStudio } from './EnginesAndPlugins'
+import { Pagination, usePagination } from './Pagination'
 
 type Kind = 'models' | 'algorithms'
 type Item = Model | Algorithm
@@ -821,6 +822,12 @@ export default function Catalog({ kind }: { kind: Kind }) {
       .includes(q)
   })
 
+  const paged = usePagination(items, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50],
+    resetDeps: [kind, tab, filter],
+  })
+
   return (
     <div className="stack">
       <div className="row-between">
@@ -875,7 +882,8 @@ export default function Catalog({ kind }: { kind: Kind }) {
       {section === 'extra' ? (
         isModel ? <EngineMatrix onQuickAdd={handleEngineQuickAdd} /> : <PluginStudio />
       ) : (
-        <section className="surface surface-tight">
+        <>
+          <section className="surface surface-tight">
           <div className="toolbar">
             <div className="tabs" role="tablist">
               {tabs.map(([id, text]) => (
@@ -905,7 +913,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
 
           {items.length ? (
             <div>
-              {items.map((i) => {
+              {paged.pageItems.map((i) => {
                 const m = i as Model
                 const a = i as Algorithm
                 const deployable = isModel && (m.type === 'cv' || cvEngines.includes(m.engine))
@@ -1036,7 +1044,18 @@ export default function Catalog({ kind }: { kind: Kind }) {
               }
             />
           )}
-        </section>
+          </section>
+          <Pagination
+            page={paged.page}
+            pageSize={paged.pageSize}
+            total={paged.total}
+            onPageChange={paged.setPage}
+            onPageSizeChange={paged.setPageSize}
+            pageSizeOptions={paged.pageSizeOptions}
+            unit="个"
+            label={label}
+          />
+        </>
       )}
 
       {editorState && (

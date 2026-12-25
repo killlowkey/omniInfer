@@ -29,6 +29,7 @@ import {
   type SampleImage,
 } from './api'
 import { Badge, DetectionList, ENGINE_LABEL, useConsole } from './ui'
+import { Pagination, usePagination } from './Pagination'
 
 const PLUGIN_TEMPLATE = (name: string) => `from typing import Any, ClassVar
 from omni_worker.engines import (
@@ -169,6 +170,12 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
     return `${e.name} ${e.id} ${e.vendor}`.toLowerCase().includes(needle)
   })
 
+  const paged = usePagination(list, {
+    defaultPageSize: 12,
+    pageSizeOptions: [12, 24, 48],
+    resetDeps: [tab, q],
+  })
+
   async function quickCreate(eng: EngineDescriptor) {
     if (eng.disabled) {
       notice(`${eng.name} 已禁用，请先启用引擎`, 'error')
@@ -219,7 +226,8 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
   }
 
   return (
-    <section className="surface surface-tight">
+    <>
+      <section className="surface surface-tight">
       <div className="toolbar">
         <div className="row">
           <div className="tabs" role="tablist">
@@ -259,7 +267,7 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
 
       <div className="surface-body">
         <div className="engine-grid">
-          {list.map((eng) => {
+          {paged.pageItems.map((eng) => {
             const st = STATUS_LABEL[eng.runtime_status] ?? STATUS_LABEL.sdk_ready
             const isDisabled = Boolean(eng.disabled)
             return (
@@ -313,7 +321,18 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
           })}
         </div>
       </div>
-    </section>
+      </section>
+      <Pagination
+        page={paged.page}
+        pageSize={paged.pageSize}
+        total={paged.total}
+        onPageChange={paged.setPage}
+        onPageSizeChange={paged.setPageSize}
+        pageSizeOptions={paged.pageSizeOptions}
+        unit="个"
+        label="引擎"
+      />
+    </>
   )
 }
 

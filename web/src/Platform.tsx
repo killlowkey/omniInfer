@@ -46,6 +46,7 @@ import {
   useConsole,
   WEBHOOK_FORMAT_LABEL,
 } from './ui'
+import { Pagination, usePagination } from './Pagination'
 
 const origin = location.origin
 
@@ -102,7 +103,7 @@ const EVENT_PRESETS = [
 
 export default function Platform() {
   const { data, refresh, notice } = useConsole()
-  const [tab, setTab] = useState<'apps' | 'webhooks' | 'jobs'>('apps')
+  const [tab, setTab] = useState<'apps' | 'webhooks' | 'deliveries' | 'jobs'>('apps')
   const [createdKey, setCreatedKey] = useState('')
   const [appModal, setAppModal] = useState<AppKey | null>()
   const [hookModal, setHookModal] = useState<Hook | null>()
@@ -110,6 +111,23 @@ export default function Platform() {
   const [hookEventsDraft, setHookEventsDraft] = useState('alert.confirmed,pipeline.completed')
   const [sdk, setSdk] = useState<keyof typeof SDK_EXAMPLES>('curl')
   const [inspectJob, setInspectJob] = useState<JobRecord>()
+
+  const pagedApps = usePagination(data.apps, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50],
+  })
+  const pagedWebhooks = usePagination(data.webhooks, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50],
+  })
+  const pagedDeliveries = usePagination(data.deliveries, {
+    defaultPageSize: 20,
+    pageSizeOptions: [20, 50, 100],
+  })
+  const pagedJobs = usePagination(data.jobs, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50],
+  })
 
   function openHookEditor(target: Hook | null) {
     setHookEventsDraft(target ? target.events.join(',') : 'alert.confirmed,pipeline.completed')
@@ -152,6 +170,16 @@ export default function Platform() {
           >
             <Webhook />
             Webhook ({data.webhooks.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === 'deliveries'}
+            onClick={() => setTab('deliveries')}
+          >
+            <Send />
+            投递记录 ({data.deliveries.length})
             {failedDeliveries > 0 && <Badge tone="danger">{failedDeliveries}</Badge>}
           </button>
           <button
@@ -194,7 +222,7 @@ export default function Platform() {
               />
             ) : (
               <div>
-                {data.apps.map((a) => {
+                {pagedApps.pageItems.map((a) => {
                   const cbName = a.callback_id
                     ? data.webhooks.find((w) => w.id === a.callback_id)?.name ?? a.callback_id
                     : undefined
@@ -271,6 +299,17 @@ export default function Platform() {
 
             <pre className="code-block">{SDK_EXAMPLES[sdk].code}</pre>
           </section>
+
+          <Pagination
+            page={pagedApps.page}
+            pageSize={pagedApps.pageSize}
+            total={pagedApps.total}
+            onPageChange={pagedApps.setPage}
+            onPageSizeChange={pagedApps.setPageSize}
+            pageSizeOptions={pagedApps.pageSizeOptions}
+            unit="个"
+            label="应用"
+          />
         </div>
       )}
 
@@ -296,7 +335,7 @@ export default function Platform() {
               />
             ) : (
               <div>
-                {data.webhooks.map((h) => (
+                {pagedWebhooks.pageItems.map((h) => (
                   <div className="list-row" key={h.id}>
                     <span className="glyph">
                       <Webhook />
@@ -341,6 +380,21 @@ export default function Platform() {
             )}
           </section>
 
+          <Pagination
+            page={pagedWebhooks.page}
+            pageSize={pagedWebhooks.pageSize}
+            total={pagedWebhooks.total}
+            onPageChange={pagedWebhooks.setPage}
+            onPageSizeChange={pagedWebhooks.setPageSize}
+            pageSizeOptions={pagedWebhooks.pageSizeOptions}
+            unit="个"
+            label="Webhook"
+          />
+        </div>
+      )}
+
+      {tab === 'deliveries' && (
+        <div className="stack">
           <section className="surface surface-tight">
             <div className="surface-head">
               <h2>投递记录 ({data.deliveries.length})</h2>
@@ -349,7 +403,7 @@ export default function Platform() {
               <Empty title="暂无投递记录" />
             ) : (
               <div>
-                {data.deliveries.map((d) => {
+                {pagedDeliveries.pageItems.map((d) => {
                   const hookName = data.webhooks.find((h) => h.id === d.webhook_id)?.name ?? d.webhook_id
                   const badgeTone =
                     d.status === 'delivered' ? 'success' : d.status === 'failed' ? 'danger' : 'warning'
@@ -387,11 +441,23 @@ export default function Platform() {
               </div>
             )}
           </section>
+
+          <Pagination
+            page={pagedDeliveries.page}
+            pageSize={pagedDeliveries.pageSize}
+            total={pagedDeliveries.total}
+            onPageChange={pagedDeliveries.setPage}
+            onPageSizeChange={pagedDeliveries.setPageSize}
+            pageSizeOptions={pagedDeliveries.pageSizeOptions}
+            unit="条"
+            label="投递记录"
+          />
         </div>
       )}
 
       {tab === 'jobs' && (
-        <section className="surface surface-tight">
+        <>
+          <section className="surface surface-tight">
           <div className="surface-head">
             <h2>异步任务 ({data.jobs.length})</h2>
             <button type="button" className="primary btn-sm" onClick={() => setJobModal(true)}>
@@ -411,7 +477,7 @@ export default function Platform() {
             />
           ) : (
             <div>
-              {data.jobs.map((j) => {
+              {pagedJobs.pageItems.map((j) => {
                 const pipeName = data.pipelines.find((p) => p.id === j.pipeline_id)?.name ?? j.pipeline_id
                 const ownerName =
                   j.owner === '@admin'
@@ -446,7 +512,18 @@ export default function Platform() {
               })}
             </div>
           )}
-        </section>
+          </section>
+          <Pagination
+            page={pagedJobs.page}
+            pageSize={pagedJobs.pageSize}
+            total={pagedJobs.total}
+            onPageChange={pagedJobs.setPage}
+            onPageSizeChange={pagedJobs.setPageSize}
+            pageSizeOptions={pagedJobs.pageSizeOptions}
+            unit="条"
+            label="异步任务"
+          />
+        </>
       )}
 
       {appModal !== undefined && (

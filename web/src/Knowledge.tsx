@@ -23,6 +23,7 @@ import {
   str,
   useConsole,
 } from './ui'
+import { Pagination, usePagination } from './Pagination'
 
 const QUICK_PROMPTS = [
   { label: '人员入侵处置', query: '人员入侵后应如何处置？' },
@@ -104,6 +105,12 @@ function Documents({ base }: { base: Base }) {
     })
   }, [items, selectedDoc, chunkFilter])
 
+  const pagedChunks = usePagination(filteredChunks, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50],
+    resetDeps: [base.id, selectedDoc, chunkFilter],
+  })
+
   const chatModels = data.models.filter(
     (m) => !m.disabled && (!m.type || ['llm', 'vlm'].includes(m.type)),
   )
@@ -125,7 +132,8 @@ function Documents({ base }: { base: Base }) {
   }
 
   return (
-    <div className="kb-grid">
+    <>
+      <div className="kb-grid">
       <div className="stack">
         <section className="surface surface-tight">
           <div className="surface-head">
@@ -209,7 +217,7 @@ function Documents({ base }: { base: Base }) {
           )}
           {items ? (
             <ChunkList
-              items={filteredChunks}
+              items={pagedChunks.pageItems}
               emptyText={chunkFilter ? '无匹配片段' : '暂无片段'}
             />
           ) : (
@@ -409,7 +417,18 @@ function Documents({ base }: { base: Base }) {
           </Form>
         </Modal>
       )}
-    </div>
+      </div>
+      <Pagination
+        page={pagedChunks.page}
+        pageSize={pagedChunks.pageSize}
+        total={pagedChunks.total}
+        onPageChange={pagedChunks.setPage}
+        onPageSizeChange={pagedChunks.setPageSize}
+        pageSizeOptions={pagedChunks.pageSizeOptions}
+        unit="条"
+        label="知识片段"
+      />
+    </>
   )
 }
 

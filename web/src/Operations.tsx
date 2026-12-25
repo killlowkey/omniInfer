@@ -60,6 +60,7 @@ import {
 } from './ui'
 import { ClusterScaleManager, ClusterStreamsExplorer } from './ClusterPanel'
 import { DevicesPanel } from './DevicesPanel'
+import { Pagination, usePagination } from './Pagination'
 import {
   DEFAULT_OVERLAY_OPTIONS,
   DetectionOverlay,
@@ -100,28 +101,35 @@ export function Logs({ short = false }: { short?: boolean }) {
   const [filter, setFilter] = useState('')
   const [category, setCategory] = useState<'all' | 'alerts' | 'pipelines' | 'streams' | 'errors'>('all')
 
-  const list = data.events
-    .filter((e) => {
-      if (category === 'alerts' && e.event !== 'alert.confirmed' && e.event !== 'alert.filtered')
-        return false
-      if (category === 'pipelines' && !e.event.startsWith('pipeline.')) return false
-      if (category === 'streams' && e.event !== 'stream.triggered' && e.event !== 'algorithm.detected')
-        return false
-      if (category === 'errors' && !e.event.includes('failed')) return false
-      if (!filter.trim()) return true
-      const q = filter.toLowerCase()
-      return (
-        e.event.toLowerCase().includes(q) ||
-        eventLabel(e.event).label.includes(filter) ||
-        JSON.stringify(e.data).toLowerCase().includes(q)
-      )
-    })
-    .slice(0, short ? 6 : 120)
+  const filtered = data.events.filter((e) => {
+    if (category === 'alerts' && e.event !== 'alert.confirmed' && e.event !== 'alert.filtered')
+      return false
+    if (category === 'pipelines' && !e.event.startsWith('pipeline.')) return false
+    if (category === 'streams' && e.event !== 'stream.triggered' && e.event !== 'algorithm.detected')
+      return false
+    if (category === 'errors' && !e.event.includes('failed')) return false
+    if (!filter.trim()) return true
+    const q = filter.toLowerCase()
+    return (
+      e.event.toLowerCase().includes(q) ||
+      eventLabel(e.event).label.includes(filter) ||
+      JSON.stringify(e.data).toLowerCase().includes(q)
+    )
+  })
+
+  const paged = usePagination(filtered, {
+    defaultPageSize: 20,
+    pageSizeOptions: [20, 50, 100],
+    resetDeps: [category, filter],
+  })
+
+  const list = short ? filtered.slice(0, 6) : paged.pageItems
 
   const liveLabel = live === 'connected' ? '实时' : live === 'reconnecting' ? '重连' : '连接中'
 
   return (
-    <section className="surface surface-tight">
+    <>
+      <section className="surface surface-tight">
       <div className="surface-head">
         <div className="row">
           <h2>{short ? '实时事件' : `事件 (${data.events.length})`}</h2>
@@ -218,7 +226,20 @@ export function Logs({ short = false }: { short?: boolean }) {
           })}
         </div>
       )}
-    </section>
+      </section>
+      {!short && (
+        <Pagination
+          page={paged.page}
+          pageSize={paged.pageSize}
+          total={paged.total}
+          onPageChange={paged.setPage}
+          onPageSizeChange={paged.setPageSize}
+          pageSizeOptions={paged.pageSizeOptions}
+          unit="条"
+          label="事件"
+        />
+      )}
+    </>
   )
 }
 
@@ -238,6 +259,10 @@ export function Nodes() {
 
   const onlineWorkers = data.nodes.filter(isWorkerOnline).length
   const runningStreamCount = data.streams.filter((s) => s.running).length
+  const pagedNodes = usePagination(data.nodes, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50],
+  })
 
   useEffect(() => {
     void loadOverview()
@@ -335,7 +360,7 @@ export function Nodes() {
         </section>
       ) : (
         <div className="stack">
-          {data.nodes.map((n: Worker) => {
+          {pagedNodes.pageItems.map((n: Worker) => {
             const isUp = isWorkerOnline(n)
             const loadPct = Math.min(100, Math.max(0, Math.round(n.load * 1000) / 10))
             const meterClass = loadPct > 85 ? 'danger' : loadPct > 65 ? 'warn' : 'ok'
@@ -421,6 +446,19 @@ export function Nodes() {
             )
           })}
         </div>
+      )}
+
+      {tab === 'workers' && (
+        <Pagination
+          page={pagedNodes.page}
+          pageSize={pagedNodes.pageSize}
+          total={pagedNodes.total}
+          onPageChange={pagedNodes.setPage}
+          onPageSizeChange={pagedNodes.setPageSize}
+          pageSizeOptions={pagedNodes.pageSizeOptions}
+          unit="个"
+          label="计算节点"
+        />
       )}
     </div>
   )
@@ -923,6 +961,10 @@ export function Streams() {
 
   const runningCount = data.streams.filter((s) => s.running).length
   const expandedStream = expandedId ? data.streams.find((s) => s.id === expandedId) : undefined
+  const pagedStreams = usePagination(data.streams, {
+    defaultPageSize: 6,
+    pageSizeOptions: [6, 12, 24, 48],
+  })
 
   return (
     <div className="stack">
@@ -991,7 +1033,7 @@ export function Streams() {
           </section>
         ) : (
           <div className="stream-grid">
-            {data.streams.map((s) => (
+            {pagedStreams.pageItems.map((s) => (
               <StreamCard
                 key={s.id}
                 stream={s}
@@ -1008,6 +1050,19 @@ export function Streams() {
         <ClusterStreamsExplorer />
       ) : (
         <Logs />
+      )}
+
+      {tab === 'live' && (
+        <Pagination
+          page={pagedStreams.page}
+          pageSize={pagedStreams.pageSize}
+          total={pagedStreams.total}
+          onPageChange={pagedStreams.setPage}
+          onPageSizeChange={pagedStreams.setPageSize}
+          pageSizeOptions={pagedStreams.pageSizeOptions}
+          unit="路"
+          label="视频流"
+        />
       )}
 
       {expandedStream && (

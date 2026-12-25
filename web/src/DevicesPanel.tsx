@@ -30,6 +30,7 @@ import {
   type OnvifDiscovered,
 } from './api'
 import { Action, Badge, Empty, Form, Modal, Options, relativeTime, str, useConsole } from './ui'
+import { Pagination, usePagination } from './Pagination'
 
 export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => void }) {
   const { data, refresh, notice } = useConsole()
@@ -86,6 +87,11 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
   const filtered = devices.filter(
     (d) => filterProto === 'all' || d.protocol === filterProto,
   )
+  const pagedDevices = usePagination(filtered, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50],
+    resetDeps: [filterProto],
+  })
   const onvifCount = devices.filter((d) => d.protocol === 'onvif').length
   const gbCount = devices.filter((d) => d.protocol === 'gb28181').length
   const gbRuntime = gbInfo?.runtime
@@ -265,7 +271,7 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
         </section>
       ) : (
         <div className="stack-sm">
-          {filtered.map((dev) => {
+          {pagedDevices.pageItems.map((dev) => {
             const isOnline = dev.status === 'online'
             const channels = dev.channels ?? []
             const isOpen = Boolean(expanded[dev.id])
@@ -415,6 +421,17 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
           })}
         </div>
       )}
+
+      <Pagination
+        page={pagedDevices.page}
+        pageSize={pagedDevices.pageSize}
+        total={pagedDevices.total}
+        onPageChange={pagedDevices.setPage}
+        onPageSizeChange={pagedDevices.setPageSize}
+        pageSizeOptions={pagedDevices.pageSizeOptions}
+        unit="台"
+        label="接入设备"
+      />
 
       {discoverOpen && (
         <Modal
