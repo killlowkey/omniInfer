@@ -482,9 +482,11 @@ export default function AlertsPanel() {
       openDetail(found)
       return
     }
+    const startDrawerSession = drawerSessionRef.current
     deepLinkHandledRef.current = true
     listAlerts({ q: targetId, page: 1, page_size: 20 })
       .then((res) => {
+        if (drawerSessionRef.current !== startDrawerSession) return
         const exact = res.items.find((it) => it.id === targetId) ?? res.items[0]
         if (exact) openDetail(exact)
       })
@@ -726,7 +728,6 @@ export default function AlertsPanel() {
 
     // Re-verify list generation and visible items before dispatching batch mutation
     if (reqSeqRef.current !== snapSeq || latestQueryKeyRef.current !== snapKey) {
-      setCheckedIds(new Set())
       notice('列表条件已变更，已取消本次批量提交', 'info')
       return
     }
