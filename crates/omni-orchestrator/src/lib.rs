@@ -215,8 +215,8 @@ pub fn templates() -> Vec<Value> {
     let gate = json!({"type":"condition","field":"score","op":"gte","value":0.5});
     let kb = json!({"type":"kb_retrieve","kb_id":"sop","top_k":3});
     let confirm = json!({"type":"condition","field":"confirmed","op":"eq","value":true});
-    let review = json!({"type":"vlm_analyze","model":"demo","prompt":"复核异常，返回 JSON，包含 confirmed 布尔值和 description 描述。"});
-    let reason = json!({"type":"llm_reason","model":"local-vlm","prompt":"依据检索的制度与检测结果回答，注明来源。"});
+    let review = json!({"type":"vlm_analyze","model":"ollama-qwen3-vl","prompt":"复核异常，返回 JSON，包含 confirmed 布尔值和 description 描述。"});
+    let reason = json!({"type":"llm_reason","model":"ollama-qwen25-14b","prompt":"依据检索的制度与检测结果回答，注明来源。"});
     let mut result = vec![];
     for (id, name, mut nodes) in [
         (
@@ -241,7 +241,7 @@ pub fn templates() -> Vec<Value> {
                 detector,
                 gate,
                 kb.clone(),
-                json!({"type":"llm_reason","model":"local-vlm","prompt":"依据质检标准对缺陷分级，并提出复检建议。"}),
+                json!({"type":"llm_reason","model":"ollama-qwen25-14b","prompt":"依据质检标准对缺陷分级，并提出复检建议。"}),
             ],
         ),
         (
@@ -256,7 +256,7 @@ pub fn templates() -> Vec<Value> {
                 input.clone(),
                 json!({"type":"algorithm","algorithm_id":"ppe-inspector"}),
                 json!({"type":"condition","field":"score","op":"gte","value":0.35}),
-                json!({"type":"vlm_analyze","model":"local-vlm","prompt":"复核车间人员安全帽佩戴情况，返回 JSON，包含 confirmed 布尔值和 description 描述。"}),
+                json!({"type":"vlm_analyze","model":"ollama-qwen3-vl","prompt":"复核车间人员安全帽佩戴情况，返回 JSON，包含 confirmed 布尔值和 description 描述。"}),
                 kb.clone(),
                 reason.clone(),
             ],
@@ -267,7 +267,7 @@ pub fn templates() -> Vec<Value> {
             vec![
                 input,
                 json!({"type":"algorithm","algorithm_id":"traffic-counter"}),
-                json!({"type":"vlm_analyze","model":"local-vlm","prompt":"复核道路人车密度与交通异常，返回 JSON，包含 confirmed 布尔值和 description 描述。"}),
+                json!({"type":"vlm_analyze","model":"ollama-qwen3-vl","prompt":"复核道路人车密度与交通异常，返回 JSON，包含 confirmed 布尔值和 description 描述。"}),
                 reason,
             ],
         ),

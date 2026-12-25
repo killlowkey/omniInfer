@@ -94,12 +94,24 @@ function VideoInferenceLab() {
   const [framesDone, setFramesDone] = useState<number>(0)
   const [engineUsed, setEngineUsed] = useState<string>()
 
+  const enabledVlmCandidates = useMemo(
+    () =>
+      data.models.filter((m) => !m.disabled && (!m.type || m.type === 'vlm' || m.type === 'llm')),
+    [data.models],
+  )
   const [vlmModel, setVlmModel] = useState(
-    data.models.find((m) => m.id === 'local-vlm')?.id ??
-      data.models.find((m) => m.type === 'vlm')?.id ??
-      data.models[0]?.id ??
+    enabledVlmCandidates.find((m) => m.id === 'ollama-qwen3-vl')?.id ??
+      enabledVlmCandidates.find((m) => m.type === 'vlm' && m.engine !== 'local_vision')?.id ??
+      enabledVlmCandidates.find((m) => m.id === 'local-vlm')?.id ??
+      enabledVlmCandidates.find((m) => m.type === 'vlm')?.id ??
+      enabledVlmCandidates[0]?.id ??
       'demo',
   )
+  useEffect(() => {
+    if (enabledVlmCandidates.length && !enabledVlmCandidates.some((m) => m.id === vlmModel)) {
+      setVlmModel(enabledVlmCandidates[0].id)
+    }
+  }, [enabledVlmCandidates, vlmModel])
   const [vlmBusy, setVlmBusy] = useState(false)
   const [vlmText, setVlmText] = useState('')
   const [vlmMs, setVlmMs] = useState<number>()
@@ -733,13 +745,11 @@ function VideoInferenceLab() {
                   aria-label="复核模型"
                   style={{ maxWidth: 165 }}
                 >
-                  {data.models
-                    .filter((m) => !m.type || m.type === 'vlm' || m.type === 'llm')
-                    .map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))}
+                  {enabledVlmCandidates.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
                 </select>
                 <button
                   type="button"
@@ -775,12 +785,24 @@ function VisionCascadeLab() {
       'detector',
   )
   const [enableVlm, setEnableVlm] = useState(true)
+  const enabledVlmCandidates = useMemo(
+    () =>
+      data.models.filter((m) => !m.disabled && (!m.type || m.type === 'vlm' || m.type === 'llm')),
+    [data.models],
+  )
   const [vlmModel, setVlmModel] = useState(
-    data.models.find((m) => m.id === 'local-vlm')?.id ??
-      data.models.find((m) => m.type === 'vlm')?.id ??
-      data.models[0]?.id ??
+    enabledVlmCandidates.find((m) => m.id === 'ollama-qwen3-vl')?.id ??
+      enabledVlmCandidates.find((m) => m.type === 'vlm' && m.engine !== 'local_vision')?.id ??
+      enabledVlmCandidates.find((m) => m.id === 'local-vlm')?.id ??
+      enabledVlmCandidates.find((m) => m.type === 'vlm')?.id ??
+      enabledVlmCandidates[0]?.id ??
       'demo',
   )
+  useEffect(() => {
+    if (enabledVlmCandidates.length && !enabledVlmCandidates.some((m) => m.id === vlmModel)) {
+      setVlmModel(enabledVlmCandidates[0].id)
+    }
+  }, [enabledVlmCandidates, vlmModel])
   const [running, setRunning] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [cvResult, setCvResult] = useState<InferResult>()
@@ -982,13 +1004,11 @@ function VisionCascadeLab() {
             aria-label="复核模型"
             style={{ maxWidth: 220 }}
           >
-            {data.models
-              .filter((m) => !m.type || m.type === 'vlm' || m.type === 'llm')
-              .map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name} · {ENGINE_LABEL[m.engine] ?? m.engine}
-                </option>
-              ))}
+            {enabledVlmCandidates.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name} · {ENGINE_LABEL[m.engine] ?? m.engine}
+              </option>
+            ))}
           </select>
         )}
 
@@ -1154,16 +1174,26 @@ function VisionCascadeLab() {
 
 function ChatLab() {
   const { data, refresh, notice } = useConsole()
-  const chatModels = data.models.filter((m) => !m.type || ['llm', 'vlm'].includes(m.type))
+  const chatModels = useMemo(
+    () => data.models.filter((m) => !m.disabled && (!m.type || ['llm', 'vlm'].includes(m.type))),
+    [data.models],
+  )
   const hashModel = location.hash.split('/')[1]
   const initialModel =
     chatModels.find((m) => m.id === hashModel)?.id ??
+    chatModels.find((m) => m.id === 'ollama-qwen3-vl')?.id ??
+    chatModels.find((m) => m.id === 'ollama-qwen25-14b')?.id ??
     chatModels.find((m) => m.id === 'local-vlm')?.id ??
     chatModels.find((m) => m.engine !== 'mock')?.id ??
     chatModels[0]?.id ??
     'demo'
 
   const [model, setModel] = useState(initialModel)
+  useEffect(() => {
+    if (chatModels.length && !chatModels.some((m) => m.id === model)) {
+      setModel(chatModels[0].id)
+    }
+  }, [chatModels, model])
   const [protocol, setProtocol] = useState<'openai' | 'anthropic'>('openai')
   const [showParams, setShowParams] = useState(false)
   const [systemPrompt, setSystemPrompt] = useState(

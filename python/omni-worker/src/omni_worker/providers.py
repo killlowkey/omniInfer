@@ -39,7 +39,7 @@ OPENAI_COMPAT_DEFAULTS: dict[str, tuple[str | None, str, bool]] = {
     "openai": (None, "OPENAI_API_KEY", False),
     "vllm": ("http://127.0.0.1:8000/v1", "VLLM_API_KEY", True),
     "sglang": ("http://127.0.0.1:30000/v1", "SGLANG_API_KEY", True),
-    "ollama": ("http://127.0.0.1:11434/v1", "OLLAMA_API_KEY", True),
+    "ollama": ("http://172.16.19.79:11434/v1", "OLLAMA_API_KEY", True),
     "lmdeploy": ("http://127.0.0.1:23333/v1", "LMDEPLOY_API_KEY", True),
     "xinference": ("http://127.0.0.1:9997/v1", "XINFERENCE_API_KEY", True),
     "mindie": ("http://127.0.0.1:1025/v1", "MINDIE_API_KEY", True),
@@ -534,6 +534,8 @@ class MockAdapter(LlmProviderAdapter):
 
 
 def adapter(spec: ModelSpec) -> LlmProviderAdapter:
+    if spec.disabled:
+        raise ValueError(f"model '{spec.id}' is disabled")
     if spec.engine in OPENAI_COMPAT_DEFAULTS:
         return OpenAIAdapter(spec)
     if spec.engine == "anthropic":

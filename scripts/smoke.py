@@ -177,7 +177,15 @@ def run(env, sink, children):
     assert call("/open/v1/kb/" + kb + "/search", query, key)[0]["title"] == "SOP"
     answer = call(kb_path + "/ask", query)
     assert "ZB771" in answer["answer"] and answer["citations"]
-    job = call("/open/v1/jobs", {"pipeline_id": "qa", "input": {"query": "烟火"}}, key)
+    qa_p = next(p for p in call(prefix + "pipelines") if p["id"] == "qa")
+    qa_p["id"] = "smoke-qa"
+    for node in qa_p["nodes"]:
+        if node["type"] in ("vlm_analyze", "llm_reason"):
+            node["model"] = "demo"
+    call(prefix + "pipelines", qa_p)
+    job = call(
+        "/open/v1/jobs", {"pipeline_id": "smoke-qa", "input": {"query": "烟火"}}, key
+    )
     wait(lambda: call("/open/v1/jobs/" + job["id"], key=key)["status"] == "completed")
     wait(lambda: any(e["event"] == "job.completed" for e in received))
     print("RAG, async job and callback passed")
@@ -188,6 +196,9 @@ def run(env, sink, children):
     p = next(p for p in call(prefix + "pipelines") if p["id"] == "security")
     p["id"] = "smoke"
     p["nodes"][1]["algorithm_id"] = alg["id"]
+    for node in p["nodes"]:
+        if node["type"] in ("vlm_analyze", "llm_reason"):
+            node["model"] = "demo"
     p["nodes"].append({"type": "webhook_push", "id": "sink", "webhook_id": hook["id"]})
     p["edges"].append({"source": "7", "target": "sink"})
     call(prefix + "pipelines", p)

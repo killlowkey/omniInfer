@@ -163,3 +163,14 @@ def test_provider_no_openai_key_leak_and_key_env_allowlist(monkeypatch):
     )
     with pytest.raises(ValueError, match="disallowed key_env"):
         OpenAIAdapter(bad_spec)
+
+
+def test_disabled_model_rejected():
+    spec = ModelSpec(
+        id="qwen-vlm",
+        name="Aliyun VLM",
+        engine="dashscope",
+        disabled=True,
+    )
+    with pytest.raises(ValueError, match="disabled"):
+        adapter(spec)

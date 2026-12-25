@@ -5,7 +5,15 @@ use omni_core::{UnifiedChatRequest, UnifiedChatResponse};
 use std::convert::Infallible;
 
 pub async fn models(State(app): State<App>) -> Api {
-    let list=app.db.list("models")?.into_iter().map(|m|json!({"id":m["id"],"object":"model","created":m["created"].as_u64().unwrap_or_default(),"owned_by":"omni"})).collect::<Vec<_>>();
+    let list = app
+        .db
+        .list("models")?
+        .into_iter()
+        .filter(|m| !app.is_model_disabled(m))
+        .map(|m| {
+            json!({"id":m["id"],"object":"model","created":m["created"].as_u64().unwrap_or_default(),"owned_by":"omni"})
+        })
+        .collect::<Vec<_>>();
     Ok(Json(json!({"object":"list","data":list})))
 }
 pub async fn embed(State(app): State<App>, Json(v): Json<Value>) -> Api {

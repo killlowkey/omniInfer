@@ -36,7 +36,7 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       VLLM_API_KEY: ${VLLM_API_KEY:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
-      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      # DASHSCOPE_API_KEY disabled by default (Alibaba Cloud provider disabled)
       ZHIPU_API_KEY: ${ZHIPU_API_KEY:-}
       ARK_API_KEY: ${ARK_API_KEY:-}
       MOONSHOT_API_KEY: ${MOONSHOT_API_KEY:-}

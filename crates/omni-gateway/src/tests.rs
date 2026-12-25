@@ -1603,3 +1603,154 @@ async fn logging_correlation_aggregation_level_and_diagnostics() {
     assert!(diag["recent_errors"].as_array().unwrap().len() >= 2);
     assert_eq!(diag["cluster"]["online_nodes"], 1);
 }
+
+#[tokio::test]
+async fn model_and_engine_disable_and_ollama_vlm_default() {
+    let app = new_app();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Default seed includes 172.16.19.79 Ollama VLM/LLM and disables dashscope engine
+    let models: Value = client
+        .get(format!("{base}/api/v1/models"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = models.as_array().unwrap();
+    let vlm = arr.iter().find(|m| m["id"] == "ollama-qwen3-vl").unwrap();
+    assert_eq!(vlm["engine"], "ollama");
+    assert_eq!(vlm["model"], "qwen3-vl:2b");
+    assert_eq!(vlm["base_url"], "http://172.16.19.79:11434/v1");
+    assert_eq!(vlm["disabled"], false);
+
+    let eng: Value = client
+        .get(format!("{base}/api/v1/engines"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dash = eng["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "dashscope")
+        .unwrap();
+    assert_eq!(dash["disabled"], true);
+
+    // 2. Active Alibaba Cloud / DashScope models cannot be registered while dashscope is disabled
+    let bad_aliyun = client
+        .post(format!("{base}/api/v1/models"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "id": "aliyun-vlm",
+            "name": "Aliyun VLM",
+            "engine": "openai",
+            "type": "vlm",
+            "model": "qwen3-vl-plus",
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "key_env": "DASHSCOPE_API_KEY"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_aliyun.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Disabling a model hides it from /v1/models and rejects chat/embeddings
+    let dis_resp = client
+        .post(format!("{base}/api/v1/models/demo/status"))
+        .bearer_auth("admin")
+        .json(&json!({"disabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert!(dis_resp.status().is_success());
+    assert_eq!(dis_resp.json::<Value>().await.unwrap()["disabled"], true);
+
+    let v1_models: Value = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !v1_models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "demo")
+    );
+
+    let chat_disabled = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("admin")
+        .json(&json!({"model": "demo", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_disabled.status(), StatusCode::BAD_REQUEST);
+
+    // Re-enabling restores availability in /v1/models
+    assert!(
+        client
+            .post(format!("{base}/api/v1/models/demo/status"))
+            .bearer_auth("admin")
+            .json(&json!({"disabled": false}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+
+    // 4. Disabling an engine cascades to its models
+    let dis_eng: Value = client
+        .post(format!("{base}/api/v1/engines/ollama/status"))
+        .bearer_auth("admin")
+        .json(&json!({"disabled": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dis_eng["disabled"], true);
+    assert!(dis_eng["affected_models"].as_u64().unwrap() >= 2);
+    assert_eq!(
+        app.db.get("models", "ollama-qwen3-vl").unwrap()["disabled"],
+        true
+    );
+
+    // Re-enable engine and model
+    assert!(
+        client
+            .post(format!("{base}/api/v1/engines/ollama/status"))
+            .bearer_auth("admin")
+            .json(&json!({"disabled": false}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        client
+            .post(format!("{base}/api/v1/models/ollama-qwen3-vl/status"))
+            .bearer_auth("admin")
+            .json(&json!({"disabled": false}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+}

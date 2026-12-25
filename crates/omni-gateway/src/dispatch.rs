@@ -275,6 +275,7 @@ impl App {
         self.db.count("chat")?;
         let model_id = field(&body, "model")?.to_owned();
         let model = self.db.get("models", &model_id)?;
+        self.ensure_model_enabled(&model)?;
         let client = if body["stream"].as_bool().unwrap_or(false) {
             &self.stream_client
         } else {
@@ -287,17 +288,19 @@ impl App {
         if let Err(ref primary_err) = result
             && let Some(id) = model["fallback_id"].as_str().filter(|s| !s.is_empty())
         {
-            tracing::warn!(
-                primary_model = %model_id,
-                fallback_model = %id,
-                error = %primary_err,
-                "primary chat model failed, switching to fallback"
-            );
             let fallback = self.db.get("models", id)?;
-            body["model"] = fallback.clone();
-            return self
-                .dispatch_with_client(client, &fallback, "/chat", &body)
-                .await;
+            if self.ensure_model_enabled(&fallback).is_ok() {
+                tracing::warn!(
+                    primary_model = %model_id,
+                    fallback_model = %id,
+                    error = %primary_err,
+                    "primary chat model failed, switching to fallback"
+                );
+                body["model"] = fallback.clone();
+                return self
+                    .dispatch_with_client(client, &fallback, "/chat", &body)
+                    .await;
+            }
         }
         result
     }
@@ -314,6 +317,7 @@ impl App {
         self.db.count("embedding")?;
         if let Some(mid) = model.filter(|s| !s.is_empty()) {
             let spec = self.db.get("models", mid)?;
+            self.ensure_model_enabled(&spec)?;
             let mut out = vec![];
             for batch in texts.chunks(64) {
                 let r = self

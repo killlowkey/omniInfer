@@ -104,7 +104,9 @@ function Documents({ base }: { base: Base }) {
     })
   }, [items, selectedDoc, chunkFilter])
 
-  const chatModels = data.models.filter((m) => !m.type || ['llm', 'vlm'].includes(m.type))
+  const chatModels = data.models.filter(
+    (m) => !m.disabled && (!m.type || ['llm', 'vlm'].includes(m.type)),
+  )
 
   async function confirmRemoveDoc() {
     if (!deletingDoc || deletingPending) return
@@ -481,7 +483,9 @@ export default function Knowledge() {
               <select name="model">
                 <option value="">本地混合检索</option>
                 <Options
-                  items={data.models.filter((m) => m.type === 'embedding' || m.engine === 'mock')}
+                  items={data.models.filter(
+                    (m) => !m.disabled && (m.type === 'embedding' || m.engine === 'mock'),
+                  )}
                 />
               </select>
             </label>

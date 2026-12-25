@@ -205,12 +205,12 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
             Graph::parse(v)?;
         }
         "algorithms" | "models" => {
-            let engine = field(v, "engine")?;
+            let engine = field(v, "engine")?.to_owned();
             ensure!(v.get("api_key").is_none(), "use key_env");
             if kind == "models" {
                 let _: omni_core::ModelSpec = serde_json::from_value(v.clone())?;
                 ensure!(
-                    omni_hal::supported_model_engines().contains(&engine),
+                    omni_hal::supported_model_engines().contains(&engine.as_str()),
                     "unsupported model"
                 );
                 if let Some(s) = v["base_url"].as_str().filter(|s| !s.is_empty()) {
@@ -219,13 +219,24 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
                 if engine == "triton" {
                     validate_url(field(v, "url")?)?;
                 }
+                let disabled = if v["disabled"].is_null() {
+                    false
+                } else {
+                    v["disabled"]
+                        .as_bool()
+                        .context("disabled must be a boolean")?
+                };
+                v["disabled"] = json!(disabled);
+                if !disabled {
+                    app.ensure_engine_enabled_for_model(v)?;
+                }
             } else {
                 let _: omni_core::AlgorithmSpec = serde_json::from_value(v.clone())?;
                 ensure!(
-                    omni_hal::supported_cv_engines().contains(&engine),
+                    omni_hal::supported_cv_engines().contains(&engine.as_str()),
                     "unsupported algorithm engine"
                 );
-                if matches!(engine, "http" | "triton") {
+                if matches!(engine.as_str(), "http" | "triton") {
                     validate_url(field(v, "url")?)?;
                 }
                 if engine == "plugin" {
@@ -256,7 +267,7 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
                     ensure!((1..=128).contains(&n), "invalid batch_size");
                 }
             }
-            if matches!(engine, "onnx" | "ultralytics") {
+            if matches!(engine.as_str(), "onnx" | "ultralytics") {
                 field(v, "path")?;
             }
         }
@@ -322,6 +333,18 @@ pub async fn upsert(
         .unwrap_or_else(id);
     validate_slug(&key)?;
     v["id"] = json!(key);
+    let existing_before = if kind == "models" {
+        app.db.get(&kind, &key).ok()
+    } else {
+        None
+    };
+    if kind == "models"
+        && v.get("disabled").is_none_or(Value::is_null)
+        && let Some(old) = existing_before.as_ref()
+        && !old["disabled"].is_null()
+    {
+        v["disabled"] = old["disabled"].clone();
+    }
     validate(&app, &kind, &mut v)?;
     v["created"] = json!(now());
     let _stream_guard = if kind == "streams" {
@@ -503,6 +526,7 @@ pub async fn test(
     };
     let spec = app.db.get(kind, &key)?;
     if kind == "models" {
+        app.ensure_model_enabled(&spec)?;
         let engine = field(&spec, "engine")?;
         if !omni_hal::supported_cv_engines().contains(&engine) {
             return Err(anyhow::anyhow!(
@@ -515,6 +539,30 @@ pub async fn test(
         app.infer(&spec, &input).await.map_err(Error::upstream)?,
     ))
 }
+pub async fn set_model_status(
+    State(app): State<App>,
+    Path(key): Path<String>,
+    Json(body): Json<Value>,
+) -> Api {
+    let disabled = body["disabled"]
+        .as_bool()
+        .context("disabled boolean required")?;
+    let mut spec = app.db.get("models", &key)?;
+    if disabled {
+        if spec["deployed_on"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(anyhow::anyhow!("unload before disabling").into());
+        }
+    } else {
+        app.ensure_engine_enabled_for_model(&spec)?;
+    }
+    spec["disabled"] = json!(disabled);
+    app.db.put("models", &spec)?;
+    tracing::info!(model_id = %key, disabled, "model status updated");
+    Ok(Json(redact("models", spec)))
+}
 pub async fn deploy(
     State(app): State<App>,
     Path(key): Path<String>,
@@ -523,6 +571,7 @@ pub async fn deploy(
     let mut spec = app.db.get("models", &key)?;
     let load = uri.path().ends_with("/load");
     if load {
+        app.ensure_model_enabled(&spec)?;
         let engine = field(&spec, "engine")?.to_owned();
         if !omni_hal::supported_cv_engines().contains(&engine.as_str()) {
             return Err(

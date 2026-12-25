@@ -200,6 +200,7 @@ function describeStep(step: Step, data: Data): { summary: string; missing: boole
     case 'llm_reason': {
       if (!step.model) return { summary: '未配置模型', missing: true }
       const m = data.models.find((x) => x.id === step.model)
+      if (m?.disabled) return { summary: `${m.name}（已禁用）`, missing: true }
       return { summary: m ? m.name : step.model, missing: false }
     }
     case 'webhook_push': {
@@ -424,8 +425,17 @@ export default function Flows() {
     if (type === 'webhook_push')
       Object.assign(step, { webhook_id: data.webhooks[0]?.id, event: 'pipeline.push' })
     if (type === 'llm_reason' || type === 'vlm_analyze') {
+      const enabled = data.models.filter(
+        (m) => !m.disabled && (!m.type || ['llm', 'vlm'].includes(m.type)),
+      )
       step.model =
-        data.models.find((m) => !m.type || ['llm', 'vlm'].includes(m.type))?.id ?? data.models[0]?.id
+        (type === 'vlm_analyze'
+          ? enabled.find((m) => m.id === 'ollama-qwen3-vl')?.id ??
+            enabled.find((m) => m.type === 'vlm')?.id
+          : enabled.find((m) => m.id === 'ollama-qwen25-14b')?.id ??
+            enabled.find((m) => m.type === 'llm')?.id) ??
+        enabled[0]?.id ??
+        data.models[0]?.id
     }
     return step
   }
@@ -1307,7 +1317,13 @@ export default function Flows() {
                       >
                         <option value="">选择模型</option>
                         <Options
-                          items={data.models.filter((m) => !m.type || ['llm', 'vlm'].includes(m.type))}
+                          items={data.models
+                            .filter(
+                              (m) =>
+                                (!m.type || ['llm', 'vlm'].includes(m.type)) &&
+                                (!m.disabled || m.id === selectedStep.model),
+                            )
+                            .map((m) => (m.disabled ? { ...m, name: `${m.name}（已禁用）` } : m))}
                         />
                       </select>
                     </label>

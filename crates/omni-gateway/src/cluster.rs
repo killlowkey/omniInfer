@@ -129,6 +129,7 @@ pub async fn engines(State(app): State<App>) -> Api {
     }
 
     let has_live_worker = !live_nodes.is_empty();
+    let disabled_engines = app.disabled_engines();
     let catalog = omni_hal::engine_catalog()
         .into_iter()
         .map(|mut item| {
@@ -144,6 +145,7 @@ pub async fn engines(State(app): State<App>) -> Api {
                 "offline"
             };
             item["runtime_status"] = json!(status);
+            item["disabled"] = json!(disabled_engines.contains(&id));
             item
         })
         .collect::<Vec<_>>();
@@ -153,6 +155,45 @@ pub async fn engines(State(app): State<App>) -> Api {
         "devices": detected_devices,
         "ort_providers": ort_providers,
         "live_workers": live_nodes.len(),
+    })))
+}
+
+/// Enables or disables an inference engine; disabling an engine also disables its registered models.
+pub async fn set_engine_status(
+    State(app): State<App>,
+    Path(engine_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Api {
+    let exists = omni_hal::engine_catalog()
+        .iter()
+        .any(|e| e["id"].as_str() == Some(engine_id.as_str()));
+    if !exists {
+        return Err(Error(
+            StatusCode::NOT_FOUND,
+            format!("engine '{engine_id}' not found"),
+        ));
+    }
+    let disabled = body["disabled"]
+        .as_bool()
+        .context("disabled boolean required")?;
+    app.set_engine_disabled(&engine_id, disabled)?;
+    let mut affected = 0usize;
+    if disabled {
+        for mut m in app.db.list("models")? {
+            let matches_engine = m["engine"].as_str() == Some(engine_id.as_str())
+                || (engine_id == "dashscope" && omni_hal::is_aliyun_model(&m));
+            if matches_engine && m["disabled"] != json!(true) {
+                m["disabled"] = json!(true);
+                app.db.put("models", &m)?;
+                affected += 1;
+            }
+        }
+    }
+    tracing::info!(engine_id = %engine_id, disabled, affected_models = affected, "engine status updated");
+    Ok(Json(json!({
+        "id": engine_id,
+        "disabled": disabled,
+        "affected_models": affected,
     })))
 }
 

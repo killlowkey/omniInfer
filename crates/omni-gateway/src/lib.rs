@@ -240,8 +240,160 @@ impl App {
             started_at: now(),
         };
         app.seed()?;
+        app.ensure_vlm_and_disable_aliyun()?;
         app.hydrate_streams()?;
         Ok(app)
+    }
+    pub(crate) fn disabled_engines(&self) -> HashSet<String> {
+        if let Ok(row) = self.db.get("meta", "disabled_engines")
+            && let Some(arr) = row["engines"].as_array()
+        {
+            return arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+        }
+        omni_hal::default_disabled_engines()
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    }
+    pub(crate) fn set_engine_disabled(
+        &self,
+        engine_id: &str,
+        disabled: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        let mut set = self.disabled_engines();
+        if disabled {
+            set.insert(engine_id.to_owned());
+        } else {
+            set.remove(engine_id);
+        }
+        let mut list: Vec<String> = set.iter().cloned().collect();
+        list.sort();
+        self.db
+            .put("meta", &json!({"id": "disabled_engines", "engines": list}))?;
+        Ok(set)
+    }
+    pub(crate) fn ensure_engine_enabled_for_model(&self, model: &Value) -> anyhow::Result<()> {
+        let disabled_engines = self.disabled_engines();
+        let engine = model["engine"].as_str().unwrap_or_default();
+        if disabled_engines.contains(engine) {
+            anyhow::bail!("engine '{engine}' is disabled");
+        }
+        if disabled_engines.contains("dashscope") && omni_hal::is_aliyun_model(model) {
+            anyhow::bail!("Alibaba Cloud (DashScope) provider is disabled");
+        }
+        Ok(())
+    }
+    pub(crate) fn is_model_disabled(&self, model: &Value) -> bool {
+        if model["disabled"].as_bool() == Some(true) {
+            return true;
+        }
+        self.ensure_engine_enabled_for_model(model).is_err()
+    }
+    pub(crate) fn ensure_model_enabled(&self, model: &Value) -> anyhow::Result<()> {
+        let mid = model["id"].as_str().unwrap_or("unknown");
+        if model["disabled"].as_bool() == Some(true) {
+            anyhow::bail!("model '{mid}' is disabled");
+        }
+        self.ensure_engine_enabled_for_model(model)
+    }
+    fn ensure_vlm_and_disable_aliyun(&self) -> anyhow::Result<()> {
+        if self.db.get("meta", "aliyun_disabled_v1").is_ok() {
+            return Ok(());
+        }
+        let mut disabled_engines = self.disabled_engines();
+        disabled_engines.insert("dashscope".to_owned());
+        let mut engine_list: Vec<String> = disabled_engines.into_iter().collect();
+        engine_list.sort();
+        self.db.put(
+            "meta",
+            &json!({"id": "disabled_engines", "engines": engine_list}),
+        )?;
+
+        let mut aliyun_model_ids = HashSet::new();
+        for mut m in self.db.list("models")? {
+            if omni_hal::is_aliyun_model(&m) {
+                if let Some(mid) = m["id"].as_str() {
+                    aliyun_model_ids.insert(mid.to_owned());
+                }
+                if m["disabled"] != json!(true) {
+                    m["disabled"] = json!(true);
+                    self.db.put("models", &m)?;
+                }
+            }
+        }
+
+        if self.db.get("models", "ollama-qwen3-vl").is_err() {
+            self.db.put(
+                "models",
+                &json!({
+                    "id": "ollama-qwen3-vl",
+                    "engine": "ollama",
+                    "type": "vlm",
+                    "model": "qwen3-vl:2b",
+                    "base_url": "http://172.16.19.79:11434/v1",
+                    "name": "Qwen3-VL 2B 视觉大模型 (172.16.19.79)",
+                    "fallback_id": "local-vlm",
+                    "disabled": false,
+                    "created": now()
+                }),
+            )?;
+        }
+        if self.db.get("models", "ollama-qwen25-14b").is_err() {
+            self.db.put(
+                "models",
+                &json!({
+                    "id": "ollama-qwen25-14b",
+                    "engine": "ollama",
+                    "type": "llm",
+                    "model": "qwen2.5:14b-instruct",
+                    "base_url": "http://172.16.19.79:11434/v1",
+                    "name": "Qwen2.5 14B 大模型 (172.16.19.79)",
+                    "fallback_id": "local-vlm",
+                    "disabled": false,
+                    "created": now()
+                }),
+            )?;
+        }
+
+        if !aliyun_model_ids.is_empty() {
+            for mut p in self.db.list("pipelines")? {
+                let mut changed = false;
+                if let Some(nodes) = p["nodes"].as_array_mut() {
+                    for n in nodes {
+                        let ntype = n["type"].as_str().unwrap_or_default();
+                        let cur_model = n["model"].as_str().unwrap_or_default();
+                        if aliyun_model_ids.contains(cur_model) {
+                            if ntype == "vlm_analyze" {
+                                n["model"] = json!("ollama-qwen3-vl");
+                                changed = true;
+                            } else if ntype == "llm_reason" {
+                                n["model"] = json!("ollama-qwen25-14b");
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    self.db.put("pipelines", &p)?;
+                }
+            }
+            for mut kb in self.db.list("knowledge-bases")? {
+                if let Some(emb) = kb["embedding_model"].as_str()
+                    && aliyun_model_ids.contains(emb)
+                {
+                    kb["embedding_model"] = Value::Null;
+                    self.db.put("knowledge-bases", &kb)?;
+                }
+            }
+        }
+
+        self.db.put(
+            "meta",
+            &json!({"id": "aliyun_disabled_v1", "applied_at": now()}),
+        )
     }
     pub fn log_hub(&self) -> &logging::LogHub {
         &self.logs
@@ -301,11 +453,43 @@ impl App {
         }
         self.db.put(
             "models",
-            &json!({"id":"demo","engine":"mock","name":"本地演示模型","type":"llm","created":now()}),
+            &json!({"id":"demo","engine":"mock","name":"本地演示模型","type":"llm","disabled":false,"created":now()}),
         )?;
         self.db.put(
             "models",
-            &json!({"id":"local-vlm","engine":"local_vision","name":"内置工业视觉复核大模型","type":"vlm","created":now()}),
+            &json!({"id":"local-vlm","engine":"local_vision","name":"内置工业视觉复核大模型","type":"vlm","disabled":false,"created":now()}),
+        )?;
+        self.db.put(
+            "models",
+            &json!({
+                "id": "ollama-qwen3-vl",
+                "engine": "ollama",
+                "type": "vlm",
+                "model": "qwen3-vl:2b",
+                "base_url": "http://172.16.19.79:11434/v1",
+                "name": "Qwen3-VL 2B 视觉大模型 (172.16.19.79)",
+                "fallback_id": "local-vlm",
+                "disabled": false,
+                "created": now()
+            }),
+        )?;
+        self.db.put(
+            "models",
+            &json!({
+                "id": "ollama-qwen25-14b",
+                "engine": "ollama",
+                "type": "llm",
+                "model": "qwen2.5:14b-instruct",
+                "base_url": "http://172.16.19.79:11434/v1",
+                "name": "Qwen2.5 14B 大模型 (172.16.19.79)",
+                "fallback_id": "local-vlm",
+                "disabled": false,
+                "created": now()
+            }),
+        )?;
+        self.db.put(
+            "meta",
+            &json!({"id":"disabled_engines","engines":omni_hal::default_disabled_engines()}),
         )?;
         self.db.put(
             "algorithms",
@@ -399,6 +583,10 @@ impl App {
             )
             .route("/api/v1/diagnostics", get(logs_api::diagnostics))
             .route("/api/v1/engines", get(cluster::engines))
+            .route(
+                "/api/v1/engines/{id}/status",
+                post(cluster::set_engine_status),
+            )
             .route("/api/v1/plugins", get(cluster::list_plugins))
             .route(
                 "/api/v1/plugins/{name}",
@@ -448,6 +636,7 @@ impl App {
             .route("/api/v1/algorithms/reload", post(admin::reload))
             .route("/api/v1/algorithms/{id}/test", post(admin::test))
             .route("/api/v1/models/{id}/test", post(admin::test))
+            .route("/api/v1/models/{id}/status", post(admin::set_model_status))
             .route("/api/v1/models/{id}/load", post(admin::deploy))
             .route("/api/v1/models/{id}/unload", post(admin::deploy))
             .route("/api/v1/streams/{id}/start", post(admin::stream_action))

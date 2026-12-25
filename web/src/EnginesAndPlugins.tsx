@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import {
+  Ban,
   CheckCircle2,
   Play,
   Plus,
+  Power,
   RefreshCw,
   Save,
   Search,
@@ -19,6 +21,7 @@ import {
   request,
   save,
   savePlugin,
+  setEngineDisabled,
   type EngineDescriptor,
   type EnginesResponse,
   type InferResult,
@@ -101,7 +104,7 @@ const DEFAULT_MODEL_BY_ENGINE: Record<string, string | undefined> = {
   moonshot: 'moonshot-v1-8k',
   siliconflow: 'Qwen/Qwen2.5-VL-72B-Instruct',
   spark: 'generalv3.5',
-  ollama: 'qwen2.5:7b',
+  ollama: 'qwen3-vl:2b',
   vllm: 'Qwen/Qwen2.5-7B-Instruct',
   sglang: 'Qwen/Qwen2.5-7B-Instruct',
   lmdeploy: 'Qwen/Qwen2.5-7B-Instruct',
@@ -122,14 +125,39 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
   const [tab, setTab] = useState<'all' | 'domestic' | 'cv' | 'llm'>('all')
   const [q, setQ] = useState('')
   const [busyId, setBusyId] = useState('')
+  const [toggleId, setToggleId] = useState('')
+
+  const reloadEngines = useCallback((signal?: AbortSignal) => {
+    getEngines(signal)
+      .then(setInfo)
+      .catch(() => {})
+  }, [])
 
   useEffect(() => {
     const ctrl = new AbortController()
-    getEngines(ctrl.signal)
-      .then(setInfo)
-      .catch(() => {})
+    reloadEngines(ctrl.signal)
     return () => ctrl.abort()
-  }, [])
+  }, [reloadEngines])
+
+  async function toggleEngine(eng: EngineDescriptor) {
+    setToggleId(eng.id)
+    try {
+      const nextDisabled = !eng.disabled
+      const res = await setEngineDisabled(eng.id, nextDisabled)
+      reloadEngines()
+      refresh()
+      notice(
+        nextDisabled
+          ? `已禁用 ${eng.name}${res.affected_models > 0 ? `（联动禁用 ${res.affected_models} 个模型）` : ''}`
+          : `已启用 ${eng.name}`,
+        'success',
+      )
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setToggleId('')
+    }
+  }
 
   const list = (info?.engines ?? []).filter((e) => {
     if (tab === 'domestic' && !e.domestic) return false
@@ -142,6 +170,10 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
   })
 
   async function quickCreate(eng: EngineDescriptor) {
+    if (eng.disabled) {
+      notice(`${eng.name} 已禁用，请先启用引擎`, 'error')
+      return
+    }
     if (onQuickAdd) {
       onQuickAdd(eng)
       return
@@ -153,7 +185,7 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
         await save('models', {
           id: `model-${eng.id}`.replace(/[^a-zA-Z0-9_-]/g, '-'),
           name: `${eng.name}`,
-          type: eng.id === 'local_vision' ? 'vlm' : 'llm',
+          type: eng.id === 'local_vision' || eng.id === 'ollama' ? 'vlm' : 'llm',
           engine: eng.id,
           model: defaultModelForEngine(eng.id),
           base_url: eng.default_base_url || undefined,
@@ -229,16 +261,23 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
         <div className="engine-grid">
           {list.map((eng) => {
             const st = STATUS_LABEL[eng.runtime_status] ?? STATUS_LABEL.sdk_ready
+            const isDisabled = Boolean(eng.disabled)
             return (
-              <div key={eng.id} className="engine-card">
+              <div key={eng.id} className={`engine-card${isDisabled ? ' is-disabled' : ''}`}>
                 <div className="row-between" style={{ alignItems: 'flex-start' }}>
                   <div style={{ minWidth: 0 }}>
                     <strong style={{ fontSize: 13.5, display: 'block' }}>{eng.name}</strong>
                     <small>{eng.vendor}</small>
                   </div>
                   <div className="row" style={{ gap: 4 }}>
-                    {eng.domestic && <Badge tone="warning">国产</Badge>}
-                    <Badge tone={st.tone}>{st.label}</Badge>
+                    {isDisabled ? (
+                      <Badge tone="danger">已禁用</Badge>
+                    ) : (
+                      <>
+                        {eng.domestic && <Badge tone="warning">国产</Badge>}
+                        <Badge tone={st.tone}>{st.label}</Badge>
+                      </>
+                    )}
                   </div>
                 </div>
                 <div className="row-between" style={{ marginTop: 'auto' }}>
@@ -247,15 +286,27 @@ export function EngineMatrix({ onQuickAdd }: { onQuickAdd?: (eng: EngineDescript
                       ? eng.weight_exts.slice(0, 3).join(' ')
                       : eng.default_key_env || '本地'}
                   </span>
-                  <button
-                    type="button"
-                    className="btn-sm"
-                    disabled={busyId === eng.id}
-                    onClick={() => void quickCreate(eng)}
-                  >
-                    <Plus />
-                    {busyId === eng.id ? '接入中' : '接入'}
-                  </button>
+                  <div className="row" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className={isDisabled ? 'btn-sm' : 'btn-sm ghost'}
+                      disabled={toggleId === eng.id}
+                      onClick={() => void toggleEngine(eng)}
+                    >
+                      {isDisabled ? <Power /> : <Ban />}
+                      {toggleId === eng.id ? '处理中' : isDisabled ? '启用' : '禁用'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      disabled={isDisabled || busyId === eng.id}
+                      title={isDisabled ? '引擎已禁用' : '接入'}
+                      onClick={() => void quickCreate(eng)}
+                    >
+                      <Plus />
+                      {busyId === eng.id ? '接入中' : '接入'}
+                    </button>
+                  </div>
                 </div>
               </div>
             )

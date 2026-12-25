@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  Ban,
   Boxes,
   Code2,
   Cpu,
@@ -10,6 +11,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Power,
   RefreshCcw,
   Search,
   Sparkles,
@@ -18,9 +20,11 @@ import {
 } from 'lucide-react'
 import {
   deleteWeight,
+  getEngines,
   listWeights,
   request,
   save,
+  setModelDisabled,
   uploadWeight,
   type Algorithm,
   type Detection,
@@ -243,7 +247,9 @@ function Editor({
   const m = initial as Partial<Model> | undefined
   const a = initial as Partial<Algorithm> | undefined
   const existingAlgo = !isModel ? (item as Algorithm | undefined) : undefined
-  const [engine, setEngine] = useState<string>(initial?.engine ?? (isModel ? 'openai' : 'onnx'))
+  const [engine, setEngine] = useState<string>(initial?.engine ?? (isModel ? 'ollama' : 'onnx'))
+  const [disabledFlag, setDisabledFlag] = useState<boolean>(Boolean(m?.disabled))
+  const [disabledEngines, setDisabledEngines] = useState<Set<string>>(() => new Set(['dashscope']))
   const [weightPath, setWeightPath] = useState<string>(initial?.path ?? '')
   const [weights, setWeights] = useState<WeightFile[]>([])
   const [uploading, setUploading] = useState(false)
@@ -254,6 +260,17 @@ function Editor({
     : [...cvEngines, 'triton', 'plugin', 'http', 'mock']
 
   const availablePlugins = [...new Set(data.nodes.flatMap((n) => n.plugins))]
+
+  useEffect(() => {
+    if (!isModel) return
+    const ctrl = new AbortController()
+    void getEngines(ctrl.signal)
+      .then((res) => {
+        setDisabledEngines(new Set(res.engines.filter((e) => e.disabled).map((e) => e.id)))
+      })
+      .catch(() => {})
+    return () => ctrl.abort()
+  }, [isModel])
 
   useEffect(() => {
     if (!isWeights) return
@@ -311,6 +328,7 @@ function Editor({
               model: str(f, 'model') || undefined,
               key_env: str(f, 'key_env') || undefined,
               fallback_id: str(f, 'fallback_id') || undefined,
+              disabled: disabledFlag,
             })
           } else {
             await save('algorithms', {
@@ -349,11 +367,15 @@ function Editor({
           <label>
             <span>引擎</span>
             <select value={engine} onChange={(e) => setEngine(e.target.value)}>
-              {engines.map((x) => (
-                <option key={x} value={x}>
-                  {ENGINE_LABEL[x] ?? x}
-                </option>
-              ))}
+              {engines.map((x) => {
+                const engDisabled = isModel && disabledEngines.has(x)
+                return (
+                  <option key={x} value={x} disabled={engDisabled && x !== initial?.engine}>
+                    {ENGINE_LABEL[x] ?? x}
+                    {engDisabled ? '（已禁用）' : ''}
+                  </option>
+                )
+              })}
             </select>
           </label>
           {isWeights && (
@@ -379,7 +401,7 @@ function Editor({
           {isModel && !isWeights && (
             <label>
               <span>类型</span>
-              <select name="type" defaultValue={m?.type ?? 'llm'}>
+              <select name="type" defaultValue={m?.type ?? (engine === 'ollama' ? 'vlm' : 'llm')}>
                 <option value="llm">LLM</option>
                 <option value="vlm">VLM</option>
                 <option value="embedding">Embedding</option>
@@ -472,7 +494,12 @@ function Editor({
             <div className="pair">
               <label>
                 <span>Base URL</span>
-                <input name="base_url" type="url" defaultValue={m?.base_url} placeholder="可选" />
+                <input
+                  name="base_url"
+                  type="url"
+                  defaultValue={m?.base_url}
+                  placeholder={engine === 'ollama' ? 'http://172.16.19.79:11434/v1' : '可选'}
+                />
               </label>
               <label>
                 <span>密钥环境变量</span>
@@ -480,7 +507,13 @@ function Editor({
                   name="key_env"
                   pattern="[A-Za-z_][A-Za-z0-9_]*"
                   defaultValue={m?.key_env}
-                  placeholder={engine === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY'}
+                  placeholder={
+                    engine === 'ollama'
+                      ? '可选（本地无需密钥）'
+                      : engine === 'anthropic'
+                        ? 'ANTHROPIC_API_KEY'
+                        : 'OPENAI_API_KEY'
+                  }
                 />
               </label>
             </div>
@@ -492,8 +525,23 @@ function Editor({
             <span>备用模型</span>
             <select name="fallback_id" defaultValue={m?.fallback_id ?? ''}>
               <option value="">无</option>
-              <Options items={data.models.filter((x) => x.id !== item?.id)} />
+              <Options items={data.models.filter((x) => x.id !== item?.id && !x.disabled)} />
             </select>
+          </label>
+        )}
+
+        {isModel && (
+          <label
+            className="row"
+            style={{ gap: 8, cursor: 'pointer', flexDirection: 'row', alignItems: 'center' }}
+          >
+            <input
+              type="checkbox"
+              checked={disabledFlag}
+              onChange={(e) => setDisabledFlag(e.target.checked)}
+              style={{ width: 'auto' }}
+            />
+            <span>禁用此模型（禁用后不参与对话、流程推理与 API 调度）</span>
           </label>
         )}
 
@@ -696,13 +744,17 @@ export default function Catalog({ kind }: { kind: Kind }) {
   }
 
   function handleEngineQuickAdd(eng: EngineDescriptor) {
+    if (eng.disabled) {
+      notice(`${eng.name} 已禁用，请先启用引擎`, 'error')
+      return
+    }
     const isLlm = eng.category.startsWith('llm_')
     const targetKind: Kind = isLlm || cvEngines.includes(eng.id) ? 'models' : 'algorithms'
     const prefill: Prefill = isLlm
       ? {
           id: uniqueId('models', `model-${eng.id}`),
           name: eng.name,
-          type: eng.id === 'local_vision' ? 'vlm' : 'llm',
+          type: eng.id === 'local_vision' || eng.id === 'ollama' ? 'vlm' : 'llm',
           engine: eng.id,
           model: defaultModelForEngine(eng.id),
           base_url: eng.default_base_url || undefined,
@@ -736,6 +788,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
         ['chat', 'LLM / VLM'],
         ['embedding', 'Embedding'],
         ['cv', '视觉'],
+        ['disabled', '已禁用'],
       ]
     : [
         ['all', '全部'],
@@ -750,6 +803,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
     const m = i as Model
     if (tab !== 'all') {
       if (isModel) {
+        if (tab === 'disabled' && !m.disabled) return false
         if (tab === 'chat' && !(!m.type || m.type === 'llm' || m.type === 'vlm')) return false
         if (tab === 'embedding' && m.type !== 'embedding') return false
         if (tab === 'cv' && !(m.type === 'cv' || cvEngines.includes(m.engine))) return false
@@ -857,8 +911,9 @@ export default function Catalog({ kind }: { kind: Kind }) {
                 const deployable = isModel && (m.type === 'cv' || cvEngines.includes(m.engine))
                 const isChatModel = isModel && (!m.type || m.type === 'llm' || m.type === 'vlm')
                 const locked = Boolean(isModel && m.deployed_on)
+                const isDisabled = Boolean(isModel && m.disabled)
                 return (
-                  <div className="list-row" key={i.id}>
+                  <div className={`list-row${isDisabled ? ' is-disabled' : ''}`} key={i.id}>
                     <span className="glyph">
                       <Icon />
                     </span>
@@ -870,6 +925,7 @@ export default function Catalog({ kind }: { kind: Kind }) {
                         {isModel && m.type && (
                           <Badge tone="neutral">{MODEL_TYPE_LABEL[m.type] ?? m.type.toUpperCase()}</Badge>
                         )}
+                        {isDisabled && <Badge tone="danger">已禁用</Badge>}
                         {locked && <Badge tone="success">{m.deployed_on}</Badge>}
                       </div>
                       <div className="list-meta">
@@ -893,9 +949,27 @@ export default function Catalog({ kind }: { kind: Kind }) {
                     </div>
 
                     <div className="row">
+                      {isModel && (
+                        <Action
+                          size="sm"
+                          variant={isDisabled ? 'default' : 'ghost'}
+                          disabled={locked && !isDisabled}
+                          title={locked && !isDisabled ? '需先卸载' : isDisabled ? '启用模型' : '禁用模型'}
+                          run={async () => {
+                            await setModelDisabled(i.id, !isDisabled)
+                            refresh()
+                            notice(isDisabled ? `已启用 ${i.name}` : `已禁用 ${i.name}`, 'success')
+                          }}
+                        >
+                          {isDisabled ? <Power /> : <Ban />}
+                          {isDisabled ? '启用' : '禁用'}
+                        </Action>
+                      )}
                       {deployable && (
                         <Action
                           size="sm"
+                          disabled={isDisabled && !m.deployed_on}
+                          title={isDisabled && !m.deployed_on ? '模型已禁用' : undefined}
                           run={async () => {
                             await request('models/' + i.id + (m.deployed_on ? '/unload' : '/load'), {})
                             refresh()
@@ -906,13 +980,25 @@ export default function Catalog({ kind }: { kind: Kind }) {
                           {m.deployed_on ? '卸载' : '部署'}
                         </Action>
                       )}
-                      {isChatModel && (
-                        <a className="button btn-sm" href={'#playground/' + i.id}>
-                          <Sparkles />
-                          对话
-                        </a>
-                      )}
-                      <button type="button" className="btn-sm ghost" onClick={() => setTest(i)}>
+                      {isChatModel &&
+                        (isDisabled ? (
+                          <button type="button" className="btn-sm" disabled title="模型已禁用">
+                            <Sparkles />
+                            对话
+                          </button>
+                        ) : (
+                          <a className="button btn-sm" href={'#playground/' + i.id}>
+                            <Sparkles />
+                            对话
+                          </a>
+                        ))}
+                      <button
+                        type="button"
+                        className="btn-sm ghost"
+                        disabled={isDisabled}
+                        title={isDisabled ? '模型已禁用' : '测试'}
+                        onClick={() => setTest(i)}
+                      >
                         <FlaskConical />
                         测试
                       </button>

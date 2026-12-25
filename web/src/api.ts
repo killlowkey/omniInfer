@@ -28,6 +28,7 @@ export type Model = Entity &
     key_env?: string
     fallback_id?: string
     deployed_on?: string
+    disabled?: boolean
     created?: number
   }
 
@@ -348,6 +349,7 @@ export type EngineDescriptor = {
   default_base_url?: string
   default_key_env?: string
   description: string
+  disabled?: boolean
   runtime_status: 'native' | 'onnx_compat' | 'remote_ready' | 'sdk_ready' | 'unavailable' | 'offline'
 }
 
@@ -563,6 +565,17 @@ export function getStreamSnapshot(id: string, signal?: AbortSignal, raw = false)
 
 export function getEngines(signal?: AbortSignal) {
   return request<EnginesResponse>('engines', undefined, signal)
+}
+
+export function setEngineDisabled(id: string, disabled: boolean) {
+  return request<{ id: string; disabled: boolean; affected_models: number }>(
+    `engines/${encodeURIComponent(id)}/status`,
+    { disabled },
+  )
+}
+
+export function setModelDisabled(id: string, disabled: boolean) {
+  return request<Model>(`models/${encodeURIComponent(id)}/status`, { disabled })
 }
 
 export async function listPlugins(signal?: AbortSignal): Promise<PluginInfo[]> {

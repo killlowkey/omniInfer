@@ -56,6 +56,7 @@ class ModelSpec(Spec):
     model: str | None = None
     base_url: str | None = None
     key_env: str | None = None
+    disabled: bool = False
 
 
 class AlgorithmSpec(Spec):

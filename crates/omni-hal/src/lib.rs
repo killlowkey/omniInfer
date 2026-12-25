@@ -80,6 +80,29 @@ pub fn supported_model_engines() -> &'static [&'static str] {
     ]
 }
 
+pub fn default_disabled_engines() -> &'static [&'static str] {
+    &["dashscope"]
+}
+
+pub fn is_aliyun_model(spec: &Value) -> bool {
+    if spec["engine"].as_str() == Some("dashscope") {
+        return true;
+    }
+    if spec["key_env"]
+        .as_str()
+        .is_some_and(|k| k.eq_ignore_ascii_case("DASHSCOPE_API_KEY"))
+    {
+        return true;
+    }
+    if let Some(url) = spec["base_url"].as_str() {
+        let lower = url.to_ascii_lowercase();
+        if lower.contains("aliyuncs.com") || lower.contains("dashscope") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn engine_catalog() -> Vec<Value> {
     vec![
         // General CV & Small Model Engines
@@ -227,8 +250,8 @@ pub fn engine_catalog() -> Vec<Value> {
         json!({
             "id": "ollama", "name": "Ollama 本地引擎", "category": "llm_local", "vendor": "Ollama",
             "domestic": false, "device_kinds": ["cpu", "cuda"],
-            "default_base_url": "http://127.0.0.1:11434/v1", "default_key_env": "OLLAMA_API_KEY",
-            "description": "一键本地运行 Qwen2.5-VL / DeepSeek-R1 / Llama / BGE 向量模型"
+            "default_base_url": "http://172.16.19.79:11434/v1", "default_key_env": "OLLAMA_API_KEY",
+            "description": "本地 / 局域网运行 Qwen3-VL / Qwen2.5 / DeepSeek-R1 / Llama / BGE 向量模型"
         }),
         json!({
             "id": "xinference", "name": "Xinference 分布式推理", "category": "llm_domestic", "vendor": "Xorbits",
@@ -259,7 +282,8 @@ pub fn engine_catalog() -> Vec<Value> {
             "id": "dashscope", "name": "通义千问 DashScope (Qwen-VL)", "category": "llm_domestic", "vendor": "阿里云",
             "domestic": true, "device_kinds": ["cpu"],
             "default_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "default_key_env": "DASHSCOPE_API_KEY",
-            "description": "Qwen2.5-VL / Qwen-Max 工业视觉复核与中文推理首选"
+            "default_disabled": true,
+            "description": "阿里云 DashScope 云端接口（默认已禁用，请优先使用本地/内网 Ollama 视觉大模型）"
         }),
         json!({
             "id": "zhipu", "name": "智谱清言 GLM-4 / GLM-4V", "category": "llm_domestic", "vendor": "智谱 AI",
