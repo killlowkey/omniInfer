@@ -1,9 +1,11 @@
 """GB/T 28181-2016/2022 SIP signaling server and RTP/PS/H.264 media receiver.
 
 Implements:
-- Asyncio UDP SIP server (REGISTER + Digest MD5 auth, Keepalive, Catalog, DeviceInfo, Alarm, PTZ)
-- Real-time Play session signaling (INVITE + GB28181 SDP `y=<ssrc>`, ACK, BYE)
-- Built-in RTP receiver supporting MPEG-PS (PT 96), H.264 RFC 6184 (PT 98), and direct JPEG frames (PT 26)
+- Simultaneous Asyncio UDP + TCP SIP server on the same port (REGISTER + Digest MD5 auth,
+  Keepalive, Catalog, DeviceInfo, Alarm, PTZ)
+- Real-time Play session signaling (INVITE + GB28181 SDP `y=<ssrc>`, ACK, BYE) over UDP or TCP
+- Built-in RTP receiver supporting UDP and TCP Passive (RFC 4571) for MPEG-PS (PT 96),
+  H.264 RFC 6184 (PT 98), and direct JPEG frames (PT 26)
 - Loopback HTTP stream bridge so OpenCV's bundled FFmpeg decodes live PS/H.264 with zero external binaries
 - Optional external media server (ZLMediaKit / SRS / WVP) RTSP relay template support
 """
@@ -43,7 +45,12 @@ _BRANCH_RE = re.compile(r";\s*branch=([^;\s]+)", re.IGNORECASE)
 _CONTACT_EXPIRES_RE = re.compile(r";\s*expires=(\d+)", re.IGNORECASE)
 _XML_ENC_RE = re.compile(rb'encoding=["\']([^"\']+)["\']', re.IGNORECASE)
 _SAFE_SIP_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_CONTENT_LENGTH_RE = re.compile(
+    rb"^(?:content-length|l)\s*:\s*(\d+)", re.IGNORECASE | re.MULTILINE
+)
 _MAX_H264_FU_BYTES = 4 * 1024 * 1024
+_MAX_SIP_HEADER_BYTES = 64 * 1024
+_MAX_SIP_BODY_BYTES = 2 * 1024 * 1024
 _DIRECT_FRAME_STALE_SEC = 5.0
 
 
@@ -138,6 +145,44 @@ class SipMessage:
 
     def header(self, name: str, default: str = "") -> str:
         return self.headers.get(name.lower(), default)
+
+
+def extract_sip_frame(buf: bytearray) -> bytes | None:
+    """Extracts one complete SIP message from a TCP stream buffer using Content-Length."""
+    # Discard RFC 5626 CRLF keepalive bytes between messages
+    leading = 0
+    buf_len = len(buf)
+    while leading < buf_len and buf[leading] in (10, 13):
+        leading += 1
+    if leading:
+        del buf[:leading]
+    if not buf:
+        return None
+
+    sep = b"\r\n\r\n"
+    idx = buf.find(sep)
+    if idx == -1:
+        sep = b"\n\n"
+        idx = buf.find(sep)
+    if idx == -1:
+        if len(buf) > _MAX_SIP_HEADER_BYTES:
+            raise ValueError("SIP TCP header too large")
+        return None
+    if idx > _MAX_SIP_HEADER_BYTES:
+        raise ValueError("SIP TCP header too large")
+
+    head_bytes = bytes(buf[:idx])
+    m_len = _CONTENT_LENGTH_RE.search(head_bytes)
+    content_length = int(m_len.group(1)) if m_len else 0
+    if content_length > _MAX_SIP_BODY_BYTES:
+        raise ValueError("SIP TCP body too large")
+
+    total = idx + len(sep) + content_length
+    if len(buf) < total:
+        return None
+    frame = bytes(buf[:total])
+    del buf[:total]
+    return frame
 
 
 def parse_sip_message(raw: bytes) -> SipMessage | None:
@@ -366,7 +411,7 @@ class _H264Depacketizer:
 
 
 class RtpStreamReceiver:
-    """Receives GB/T 28181 RTP UDP packets and bridges them into OpenCV-decodable frames.
+    """Receives GB/T 28181 RTP packets (UDP or TCP Passive RFC 4571) and bridges them to frames.
 
     - PT 96 (MPEG-PS) & PT 98 (H.264): streamed over a local loopback HTTP bridge so
       `cv2.VideoCapture` (with bundled FFmpeg) can decode live frames directly.
@@ -374,10 +419,17 @@ class RtpStreamReceiver:
       camera / test ingestion without external muxing overhead.
     """
 
-    def __init__(self, bind_host: str, rtp_port: int, ssrc: str = "") -> None:
+    def __init__(
+        self,
+        bind_host: str,
+        rtp_port: int,
+        ssrc: str = "",
+        transport: str = "udp",
+    ) -> None:
         self.bind_host = bind_host
         self.rtp_port = rtp_port
         self.ssrc = ssrc
+        self.transport = "tcp" if transport.strip().lower() == "tcp" else "udp"
         self._expected_ssrc: int | None = None
         if ssrc:
             try:
@@ -397,20 +449,37 @@ class RtpStreamReceiver:
         self._direct_at = 0.0
         self._direct_seq = 0
         self._h264 = _H264Depacketizer()
-        self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._udp_sock.bind((bind_host, rtp_port))
-        self.rtp_port = int(self._udp_sock.getsockname()[1])
-        self._udp_sock.settimeout(0.25)
+        self._udp_sock: socket.socket | None = None
+        self._tcp_sock: socket.socket | None = None
+        self._tcp_client: socket.socket | None = None
+
+        if self.transport == "tcp":
+            self._tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._tcp_sock.bind((bind_host, rtp_port))
+            self._tcp_sock.listen(2)
+            self.rtp_port = int(self._tcp_sock.getsockname()[1])
+            self._tcp_sock.settimeout(0.25)
+        else:
+            self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._udp_sock.bind((bind_host, rtp_port))
+            self.rtp_port = int(self._udp_sock.getsockname()[1])
+            self._udp_sock.settimeout(0.25)
 
         self._http_server = self._start_http_bridge()
         self.local_stream_url = (
             f"http://127.0.0.1:{self._http_server.server_address[1]}/live.ps"
         )
-        self._udp_thread = threading.Thread(
-            target=self._recv_loop, name=f"gb-rtp-{self.rtp_port}", daemon=True
+        recv_target = (
+            self._recv_loop_tcp if self.transport == "tcp" else self._recv_loop_udp
         )
-        self._udp_thread.start()
+        self._recv_thread = threading.Thread(
+            target=recv_target,
+            name=f"gb-rtp-{self.transport}-{self.rtp_port}",
+            daemon=True,
+        )
+        self._recv_thread.start()
 
     def _start_http_bridge(self) -> ThreadingHTTPServer:
         receiver = self
@@ -477,7 +546,46 @@ class RtpStreamReceiver:
                 except queue.Full:
                     pass
 
-    def _recv_loop(self) -> None:
+    def _handle_rtp_packet(self, packet: bytes) -> None:
+        parsed = parse_rtp_packet(packet)
+        if parsed is None:
+            return
+        pt, _seq, _ts, pkt_ssrc, payload = parsed
+        if self._expected_ssrc is not None and pkt_ssrc != self._expected_ssrc:
+            return
+        self.packets += 1
+        self.bytes_received += len(payload)
+        self.payload_type = pt
+        now_ts = time.time()
+        self.last_packet_at = now_ts
+
+        if pt == 26:
+            # Direct JPEG payload (used by lightweight MJPEG/test devices)
+            if not payload:
+                return
+            arr = np.frombuffer(payload, np.uint8)
+            try:
+                frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            except cv2.error:
+                return
+            if frame is not None:
+                with self._direct_lock:
+                    self._direct_frame = frame
+                    self._direct_at = now_ts
+                    self._direct_seq += 1
+                self._media_ready.set()
+        elif pt == 98:
+            self._media_ready.set()
+            annexb = self._h264.push(payload)
+            if annexb:
+                self._enqueue_stream_bytes(annexb)
+        else:
+            # PT 96 MPEG-PS (GB/T 28181 mandatory default) or raw stream
+            self._media_ready.set()
+            self._enqueue_stream_bytes(payload)
+
+    def _recv_loop_udp(self) -> None:
+        assert self._udp_sock is not None
         while not self._closed.is_set():
             try:
                 packet, _ = self._udp_sock.recvfrom(65535)
@@ -485,42 +593,51 @@ class RtpStreamReceiver:
                 continue
             except OSError:
                 break
-            parsed = parse_rtp_packet(packet)
-            if parsed is None:
-                continue
-            pt, _seq, _ts, pkt_ssrc, payload = parsed
-            if self._expected_ssrc is not None and pkt_ssrc != self._expected_ssrc:
-                continue
-            self.packets += 1
-            self.bytes_received += len(payload)
-            self.payload_type = pt
-            now_ts = time.time()
-            self.last_packet_at = now_ts
+            self._handle_rtp_packet(packet)
 
-            if pt == 26:
-                # Direct JPEG payload (used by lightweight MJPEG/test devices)
-                if not payload:
-                    continue
-                arr = np.frombuffer(payload, np.uint8)
+    def _recv_exact(self, conn: socket.socket, size: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < size and not self._closed.is_set():
+            try:
+                chunk = conn.recv(size - len(buf))
+            except TimeoutError:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf) if len(buf) == size else None
+
+    def _recv_loop_tcp(self) -> None:
+        assert self._tcp_sock is not None
+        while not self._closed.is_set():
+            try:
+                conn, _ = self._tcp_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            self._tcp_client = conn
+            conn.settimeout(0.25)
+            try:
+                while not self._closed.is_set():
+                    hdr = self._recv_exact(conn, 2)
+                    if hdr is None:
+                        break
+                    pkt_len = struct.unpack("!H", hdr)[0]
+                    if pkt_len == 0:
+                        continue
+                    packet = self._recv_exact(conn, pkt_len)
+                    if packet is None:
+                        break
+                    self._handle_rtp_packet(packet)
+            finally:
+                self._tcp_client = None
                 try:
-                    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                except cv2.error:
-                    continue
-                if frame is not None:
-                    with self._direct_lock:
-                        self._direct_frame = frame
-                        self._direct_at = now_ts
-                        self._direct_seq += 1
-                    self._media_ready.set()
-            elif pt == 98:
-                self._media_ready.set()
-                annexb = self._h264.push(payload)
-                if annexb:
-                    self._enqueue_stream_bytes(annexb)
-            else:
-                # PT 96 MPEG-PS (GB/T 28181 mandatory default) or raw stream
-                self._media_ready.set()
-                self._enqueue_stream_bytes(payload)
+                    conn.close()
+                except OSError:
+                    pass
 
     def wait_for_media(self, timeout: float = 1.5) -> bool:
         return self._media_ready.wait(timeout=max(0.0, timeout))
@@ -547,10 +664,12 @@ class RtpStreamReceiver:
                 q.put_nowait(None)
             except queue.Full:
                 pass
-        try:
-            self._udp_sock.close()
-        except OSError:
-            pass
+        for sock in (self._tcp_client, self._tcp_sock, self._udp_sock):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
         try:
             self._http_server.shutdown()
             self._http_server.server_close()
@@ -658,6 +777,8 @@ class Gb28181PlaySession:
     cseq: int = 1
     remote_ip: str = ""
     remote_port: int = 0
+    sip_transport: str = "UDP"
+    media_transport: str = "udp"
     stream_url: str = ""
     receiver: RtpStreamReceiver | None = None
     established: bool = False
@@ -671,6 +792,7 @@ class Gb28181PlaySession:
             "channel_id": self.channel_id,
             "ssrc": self.ssrc,
             "rtp_port": self.rtp_port,
+            "transport": self.media_transport,
             "established": self.established,
             "packets": self.receiver.packets if self.receiver else 0,
             "bytes_received": self.receiver.bytes_received if self.receiver else 0,
@@ -688,7 +810,7 @@ class _SipUdpProtocol(asyncio.DatagramProtocol):
 
 
 class Gb28181Server:
-    """Built-in GB/T 28181 SIP signaling server + RTP media session manager."""
+    """Built-in GB/T 28181 SIP signaling server (UDP+TCP) + RTP media session manager."""
 
     def __init__(
         self,
@@ -697,12 +819,16 @@ class Gb28181Server:
         self.config = Gb28181Config.from_env()
         self.emit_event = emit_event
         self.transport: asyncio.DatagramTransport | None = None
+        self.tcp_server: asyncio.Server | None = None
         self.actual_port: int = 0
         self.devices: dict[str, Gb28181Device] = {}
         self.sessions: dict[str, Gb28181PlaySession] = {}
         self._channel_sessions: dict[tuple[str, str], str] = {}
         self._nonces: dict[str, float] = {}
         self._pending_invites: dict[str, asyncio.Future[SipMessage]] = {}
+        self._tcp_writers: set[asyncio.StreamWriter] = set()
+        self._tcp_addr_writers: dict[tuple[str, int], asyncio.StreamWriter] = {}
+        self._device_tcp_writers: dict[str, asyncio.StreamWriter] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._sn = 1
         self._cseq = 1
@@ -724,9 +850,15 @@ class Gb28181Server:
         self._cseq = (self._cseq % 999999) + 1
         return self._cseq
 
+    @staticmethod
+    def _sip_proto(transport: str) -> str:
+        return "TCP" if transport.strip().upper() == "TCP" else "UDP"
+
     @property
     def running(self) -> bool:
-        return self.transport is not None and not self.transport.is_closing()
+        udp_ok = self.transport is not None and not self.transport.is_closing()
+        tcp_ok = self.tcp_server is not None and self.tcp_server.is_serving()
+        return udp_ok and tcp_ok
 
     def advertised_ip(self) -> str:
         if self.config.public_ip:
@@ -741,16 +873,39 @@ class Gb28181Server:
             if not self.config.enabled:
                 return
             loop = asyncio.get_running_loop()
-            transport, _ = await loop.create_datagram_endpoint(
-                lambda: _SipUdpProtocol(self),
-                local_addr=(self.config.listen_host, self.config.listen_port),
-            )
-            self.transport = transport
-            sockname = transport.get_extra_info("sockname")
-            self.actual_port = int(sockname[1]) if sockname else self.config.listen_port
+            host = self.config.listen_host
+            req_port = self.config.listen_port
+            attempts = 5 if req_port == 0 else 1
+            last_err: OSError | None = None
+            for _ in range(attempts):
+                udp_transport: asyncio.DatagramTransport | None = None
+                try:
+                    udp_transport, _ = await loop.create_datagram_endpoint(
+                        lambda: _SipUdpProtocol(self),
+                        local_addr=(host, req_port),
+                    )
+                    sockname = udp_transport.get_extra_info("sockname")
+                    bound_port = int(sockname[1]) if sockname else req_port
+                    tcp_server = await asyncio.start_server(
+                        self._handle_tcp_client,
+                        host=host,
+                        port=bound_port,
+                        reuse_address=True,
+                    )
+                    self.transport = udp_transport
+                    self.tcp_server = tcp_server
+                    self.actual_port = bound_port
+                    last_err = None
+                    break
+                except OSError as exc:
+                    if udp_transport is not None:
+                        udp_transport.close()
+                    last_err = exc
+            if last_err is not None:
+                raise last_err
             self._reaper_task = asyncio.create_task(self._reaper_loop())
             logger.info(
-                "GB28181 SIP server listening on %s:%d (SIP ID: %s)",
+                "GB28181 SIP server listening on %s:%d (UDP+TCP, SIP ID: %s)",
                 self.config.listen_host,
                 self.actual_port,
                 self.config.sip_id,
@@ -796,16 +951,29 @@ class Gb28181Server:
             if not fut.done():
                 fut.cancel()
         self._pending_invites.clear()
+        for writer in list(self._tcp_writers):
+            try:
+                writer.close()
+            except OSError:
+                pass
+        self._tcp_writers.clear()
+        self._tcp_addr_writers.clear()
+        self._device_tcp_writers.clear()
+        if self.tcp_server is not None:
+            self.tcp_server.close()
+            await self.tcp_server.wait_closed()
+            self.tcp_server = None
         if self.transport is not None:
             self.transport.close()
             self.transport = None
-            self.actual_port = 0
+        self.actual_port = 0
 
     def status(self) -> Data:
         online = sum(1 for d in self.devices.values() if d.status == "online")
         return {
             "enabled": self.config.enabled,
             "running": self.running,
+            "transports": ["udp", "tcp"],
             "sip_id": self.config.sip_id,
             "sip_domain": self.config.sip_domain,
             "listen_host": self.config.listen_host,
@@ -854,9 +1022,127 @@ class Gb28181Server:
         except Exception as exc:  # noqa: BLE001
             logger.debug("GB28181 event push skipped (%s)", type(exc).__name__)
 
-    def _send_raw(self, payload: bytes, addr: tuple[str, int]) -> None:
+    def _send_raw(
+        self,
+        payload: bytes,
+        addr: tuple[str, int],
+        *,
+        writer: asyncio.StreamWriter | None = None,
+    ) -> None:
+        if writer is not None:
+            if not writer.is_closing():
+                try:
+                    writer.write(payload)
+                except OSError:
+                    pass
+            return
         if self.transport is not None and not self.transport.is_closing():
             self.transport.sendto(payload, addr)
+
+    def _find_tcp_writer(
+        self, addr: tuple[str, int], device_id: str = ""
+    ) -> asyncio.StreamWriter | None:
+        if device_id:
+            w = self._device_tcp_writers.get(device_id)
+            if w is not None and not w.is_closing():
+                return w
+        w = self._tcp_addr_writers.get(addr)
+        if w is not None and not w.is_closing():
+            return w
+        return None
+
+    async def _ensure_tcp_writer(
+        self, addr: tuple[str, int], device_id: str = ""
+    ) -> asyncio.StreamWriter | None:
+        existing = self._find_tcp_writer(addr, device_id)
+        if existing is not None:
+            return existing
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(addr[0], addr[1]), timeout=3.0
+            )
+        except (OSError, TimeoutError):
+            return None
+        self._tcp_writers.add(writer)
+        self._tcp_addr_writers[addr] = writer
+        if device_id:
+            self._device_tcp_writers[device_id] = writer
+        self._spawn_bg(self._handle_tcp_client(reader, writer, registered=True))
+        return writer
+
+    def _send_to_peer(
+        self,
+        payload: bytes,
+        addr: tuple[str, int],
+        *,
+        proto: str = "UDP",
+        device_id: str = "",
+        writer: asyncio.StreamWriter | None = None,
+    ) -> None:
+        if self._sip_proto(proto) == "TCP":
+            target = writer or self._find_tcp_writer(addr, device_id)
+            if target is not None:
+                self._send_raw(payload, addr, writer=target)
+            return
+        self._send_raw(payload, addr)
+
+    async def _send_to_peer_async(
+        self,
+        payload: bytes,
+        addr: tuple[str, int],
+        *,
+        proto: str = "UDP",
+        device_id: str = "",
+    ) -> None:
+        if self._sip_proto(proto) == "TCP":
+            writer = await self._ensure_tcp_writer(addr, device_id)
+            if writer is None:
+                raise ValueError(
+                    f"GB28181 TCP signaling connection unavailable for {device_id or addr}"
+                )
+            self._send_raw(payload, addr, writer=writer)
+            return
+        self._send_raw(payload, addr)
+
+    async def _handle_tcp_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        registered: bool = False,
+    ) -> None:
+        peer = writer.get_extra_info("peername")
+        addr = (str(peer[0]), int(peer[1])) if peer else ("0.0.0.0", 0)
+        if not registered:
+            self._tcp_writers.add(writer)
+            self._tcp_addr_writers[addr] = writer
+        buf = bytearray()
+        try:
+            while True:
+                chunk = await reader.read(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    frame = extract_sip_frame(buf)
+                    if frame is None:
+                        break
+                    await self._handle_sip_packet(
+                        frame, addr, proto="TCP", writer=writer
+                    )
+        except (OSError, ValueError, asyncio.CancelledError):
+            pass
+        finally:
+            self._tcp_writers.discard(writer)
+            if self._tcp_addr_writers.get(addr) is writer:
+                self._tcp_addr_writers.pop(addr, None)
+            for did, dev_writer in list(self._device_tcp_writers.items()):
+                if dev_writer is writer:
+                    self._device_tcp_writers.pop(did, None)
+            try:
+                writer.close()
+            except OSError:
+                pass
 
     def _build_response(
         self,
@@ -886,6 +1172,16 @@ class Gb28181Server:
         return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
 
     async def _handle_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        await self._handle_sip_packet(data, addr, proto="UDP")
+
+    async def _handle_sip_packet(
+        self,
+        data: bytes,
+        addr: tuple[str, int],
+        *,
+        proto: str = "UDP",
+        writer: asyncio.StreamWriter | None = None,
+    ) -> None:
         msg = parse_sip_message(data)
         if msg is None:
             return
@@ -893,21 +1189,30 @@ class Gb28181Server:
             await self._handle_response(msg)
             return
         if msg.method == "REGISTER":
-            await self._handle_register(msg, addr)
+            await self._handle_register(msg, addr, proto=proto, writer=writer)
         elif msg.method == "MESSAGE":
-            await self._handle_message(msg, addr)
+            await self._handle_message(msg, addr, proto=proto, writer=writer)
         elif msg.method == "BYE":
             call_id = msg.header("call-id")
-            self._send_raw(self._build_response(msg, 200, "OK"), addr)
+            self._send_raw(self._build_response(msg, 200, "OK"), addr, writer=writer)
             if call_id in self.sessions:
                 await self._close_session(call_id, send_bye=False)
         else:
-            self._send_raw(self._build_response(msg, 200, "OK"), addr)
+            self._send_raw(self._build_response(msg, 200, "OK"), addr, writer=writer)
 
-    async def _handle_register(self, msg: SipMessage, addr: tuple[str, int]) -> None:
+    async def _handle_register(
+        self,
+        msg: SipMessage,
+        addr: tuple[str, int],
+        *,
+        proto: str = "UDP",
+        writer: asyncio.StreamWriter | None = None,
+    ) -> None:
         device_id, _ = extract_sip_user(msg.header("from"))
         if not device_id:
-            self._send_raw(self._build_response(msg, 400, "Bad Request"), addr)
+            self._send_raw(
+                self._build_response(msg, 400, "Bad Request"), addr, writer=writer
+            )
             return
         if self.config.password:
             auth_hdr = msg.header("authorization")
@@ -928,6 +1233,7 @@ class Gb28181Server:
                 self._send_raw(
                     self._build_response(msg, 401, "Unauthorized", [challenge]),
                     addr,
+                    writer=writer,
                 )
                 return
 
@@ -947,11 +1253,13 @@ class Gb28181Server:
         ]
         if msg.header("contact"):
             extra.append(f"Contact: {msg.header('contact')}")
-        self._send_raw(self._build_response(msg, 200, "OK", extra), addr)
+        self._send_raw(self._build_response(msg, 200, "OK", extra), addr, writer=writer)
 
         now = time.time()
+        sip_proto = self._sip_proto(proto)
         existing = self.devices.get(device_id)
         if expires == 0:
+            self._device_tcp_writers.pop(device_id, None)
             if existing is not None:
                 existing.status = "offline"
                 existing.last_seen = now
@@ -961,12 +1269,18 @@ class Gb28181Server:
                 )
             return
 
+        if sip_proto == "TCP" and writer is not None:
+            self._device_tcp_writers[device_id] = writer
+        else:
+            self._device_tcp_writers.pop(device_id, None)
+
         is_new_or_reonline = existing is None or existing.status != "online"
         if existing is None:
             dev = Gb28181Device(
                 device_id=device_id,
                 ip=addr[0],
                 port=addr[1],
+                transport=sip_proto,
                 expires=expires,
                 registered_at=now,
                 last_seen=now,
@@ -976,6 +1290,7 @@ class Gb28181Server:
         else:
             existing.ip = addr[0]
             existing.port = addr[1]
+            existing.transport = sip_proto
             existing.expires = expires
             existing.last_seen = now
             existing.status = "online"
@@ -989,7 +1304,14 @@ class Gb28181Server:
             self._spawn_bg(self.query_catalog(device_id))
             self._spawn_bg(self.query_device_info(device_id))
 
-    async def _handle_message(self, msg: SipMessage, addr: tuple[str, int]) -> None:
+    async def _handle_message(
+        self,
+        msg: SipMessage,
+        addr: tuple[str, int],
+        *,
+        proto: str = "UDP",
+        writer: asyncio.StreamWriter | None = None,
+    ) -> None:
         sip_user = extract_sip_user(msg.header("from"))[0]
         xml_text = _strip_xml_decl(_decode_gb_xml(msg.body))
         root: ET.Element | None = None
@@ -1001,18 +1323,25 @@ class Gb28181Server:
         xml_dev_id = _xml_text(root, "DeviceID") if root is not None else ""
         device_id = sip_user or xml_dev_id
         if not device_id:
-            self._send_raw(self._build_response(msg, 400, "Bad Request"), addr)
+            self._send_raw(
+                self._build_response(msg, 400, "Bad Request"), addr, writer=writer
+            )
             return
 
         dev = self.devices.get(device_id)
         if dev is None and xml_dev_id and xml_dev_id in self.devices:
             dev = self.devices[xml_dev_id]
             device_id = xml_dev_id
-        if dev is None or dev.status != "online" or (dev.ip, dev.port) != addr:
-            self._send_raw(self._build_response(msg, 401, "Unauthorized"), addr)
+        same_peer = dev is not None and (dev.ip, dev.port) == addr
+        if not same_peer and dev is not None and writer is not None:
+            same_peer = self._device_tcp_writers.get(device_id) is writer
+        if dev is None or dev.status != "online" or not same_peer:
+            self._send_raw(
+                self._build_response(msg, 401, "Unauthorized"), addr, writer=writer
+            )
             return
 
-        self._send_raw(self._build_response(msg, 200, "OK"), addr)
+        self._send_raw(self._build_response(msg, 200, "OK"), addr, writer=writer)
         if root is None:
             return
         cmd_type = _xml_text(root, "CmdType")
@@ -1080,6 +1409,7 @@ class Gb28181Server:
     def _send_ack(self, session: Gb28181PlaySession) -> None:
         media_ip = self.advertised_ip()
         sip_port = self.actual_port or self.config.listen_port
+        sip_proto = self._sip_proto(session.sip_transport)
         ack_branch = f"z9hG4bK{secrets.token_hex(8)}"
         to_hdr = (
             f"<sip:{session.channel_id}@{self.config.sip_domain}>;tag={session.to_tag}"
@@ -1088,7 +1418,7 @@ class Gb28181Server:
         )
         ack_lines = [
             f"ACK sip:{session.channel_id}@{session.remote_ip}:{session.remote_port} SIP/2.0",
-            f"Via: SIP/2.0/UDP {media_ip}:{sip_port};rport;branch={ack_branch}",
+            f"Via: SIP/2.0/{sip_proto} {media_ip}:{sip_port};rport;branch={ack_branch}",
             f"From: <sip:{self.config.sip_id}@{self.config.sip_domain}>;tag={session.from_tag}",
             f"To: {to_hdr}",
             f"Call-ID: {session.call_id}",
@@ -1096,9 +1426,11 @@ class Gb28181Server:
             "Max-Forwards: 70",
             "Content-Length: 0",
         ]
-        self._send_raw(
+        self._send_to_peer(
             ("\r\n".join(ack_lines) + "\r\n\r\n").encode("utf-8"),
             (session.remote_ip, session.remote_port),
+            proto=sip_proto,
+            device_id=session.device_id,
         )
 
     async def _handle_response(self, msg: SipMessage) -> None:
@@ -1114,16 +1446,17 @@ class Gb28181Server:
         if msg.status_code == 200 and call_id in self.sessions:
             self._send_ack(self.sessions[call_id])
 
-    def _send_sip_message_xml(self, dev: Gb28181Device, xml_body: str) -> None:
+    async def _send_sip_message_xml(self, dev: Gb28181Device, xml_body: str) -> None:
         body_bytes = xml_body.encode("utf-8")
         branch = f"z9hG4bK{secrets.token_hex(8)}"
         call_id = f"{secrets.token_hex(12)}@{self.advertised_ip()}"
         from_tag = secrets.token_hex(6)
         cseq = self._next_cseq()
         sip_port = self.actual_port or self.config.listen_port
+        sip_proto = self._sip_proto(dev.transport)
         lines = [
             f"MESSAGE sip:{dev.device_id}@{dev.ip}:{dev.port} SIP/2.0",
-            f"Via: SIP/2.0/UDP {self.advertised_ip()}:{sip_port};rport;branch={branch}",
+            f"Via: SIP/2.0/{sip_proto} {self.advertised_ip()}:{sip_port};rport;branch={branch}",
             f"From: <sip:{self.config.sip_id}@{self.config.sip_domain}>;tag={from_tag}",
             f"To: <sip:{dev.device_id}@{self.config.sip_domain}>",
             f"Call-ID: {call_id}",
@@ -1133,7 +1466,9 @@ class Gb28181Server:
             f"Content-Length: {len(body_bytes)}",
         ]
         raw = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body_bytes
-        self._send_raw(raw, (dev.ip, dev.port))
+        await self._send_to_peer_async(
+            raw, (dev.ip, dev.port), proto=sip_proto, device_id=dev.device_id
+        )
 
     async def query_catalog(self, device_id: str) -> Data:
         device_id = _validate_sip_token(device_id, "device_id")
@@ -1148,7 +1483,7 @@ class Gb28181Server:
             f"<DeviceID>{xml_escape(device_id)}</DeviceID>\r\n"
             "</Query>\r\n"
         )
-        self._send_sip_message_xml(dev, xml)
+        await self._send_sip_message_xml(dev, xml)
         return {"ok": True, "device_id": device_id, "sent": "Catalog"}
 
     async def query_device_info(self, device_id: str) -> Data:
@@ -1164,7 +1499,7 @@ class Gb28181Server:
             f"<DeviceID>{xml_escape(device_id)}</DeviceID>\r\n"
             "</Query>\r\n"
         )
-        self._send_sip_message_xml(dev, xml)
+        await self._send_sip_message_xml(dev, xml)
         return {"ok": True, "device_id": device_id, "sent": "DeviceInfo"}
 
     async def ptz_control(
@@ -1191,7 +1526,7 @@ class Gb28181Server:
             f"<PTZCmd>{ptz_hex}</PTZCmd>\r\n"
             "</Control>\r\n"
         )
-        self._send_sip_message_xml(dev, xml)
+        await self._send_sip_message_xml(dev, xml)
         return {
             "ok": True,
             "device_id": device_id,
@@ -1200,7 +1535,9 @@ class Gb28181Server:
             "ptz_cmd": ptz_hex,
         }
 
-    def _allocate_rtp_receiver(self, ssrc: str) -> RtpStreamReceiver:
+    def _allocate_rtp_receiver(
+        self, ssrc: str, transport: str = "udp"
+    ) -> RtpStreamReceiver:
         used = {s.rtp_port for s in self.sessions.values()}
         bind_host = (
             self.config.listen_host
@@ -1213,17 +1550,20 @@ class Gb28181Server:
             if port in used:
                 continue
             try:
-                return RtpStreamReceiver(bind_host, port, ssrc=ssrc)
+                return RtpStreamReceiver(
+                    bind_host, port, ssrc=ssrc, transport=transport
+                )
             except OSError:
                 continue
-        # Fallback to OS ephemeral UDP port if configured range is exhausted
-        return RtpStreamReceiver(bind_host, 0, ssrc=ssrc)
+        # Fallback to OS ephemeral port if configured range is exhausted
+        return RtpStreamReceiver(bind_host, 0, ssrc=ssrc, transport=transport)
 
     async def start_play(
         self,
         device_id: str,
         channel_id: str,
         *,
+        transport: str = "",
         timeout: float = 8.0,
     ) -> Gb28181PlaySession:
         device_id = _validate_sip_token(device_id, "device_id")
@@ -1243,8 +1583,14 @@ class Gb28181Server:
             if not self.running:
                 raise ValueError("GB28181 SIP server is not running")
 
+            req_tr = transport.strip().lower()
+            media_transport = req_tr if req_tr in ("udp", "tcp") else "udp"
+            sip_proto = self._sip_proto(dev.transport)
+
             ssrc = "0" + f"{secrets.randbelow(900_000_000) + 100_000_000:09d}"
-            receiver = await asyncio.to_thread(self._allocate_rtp_receiver, ssrc)
+            receiver = await asyncio.to_thread(
+                self._allocate_rtp_receiver, ssrc, media_transport
+            )
             call_id = f"play-{secrets.token_hex(10)}@{self.advertised_ip()}"
             from_tag = secrets.token_hex(6)
             cseq = self._next_cseq()
@@ -1252,30 +1598,50 @@ class Gb28181Server:
             sip_port = self.actual_port or self.config.listen_port
 
             try:
-                sdp = (
-                    "v=0\r\n"
-                    f"o={channel_id} 0 0 IN IP4 {media_ip}\r\n"
-                    "s=Play\r\n"
-                    f"c=IN IP4 {media_ip}\r\n"
-                    "t=0 0\r\n"
-                    f"m=video {receiver.rtp_port} RTP/AVP 96 98 97 26\r\n"
-                    "a=recvonly\r\n"
-                    "a=rtpmap:96 PS/90000\r\n"
-                    "a=rtpmap:98 H264/90000\r\n"
-                    "a=rtpmap:97 MPEG4/90000\r\n"
-                    "a=rtpmap:26 JPEG/90000\r\n"
-                    f"y={ssrc}\r\n"
-                ).encode()
+                if media_transport == "tcp":
+                    sdp_lines = [
+                        "v=0",
+                        f"o={channel_id} 0 0 IN IP4 {media_ip}",
+                        "s=Play",
+                        f"c=IN IP4 {media_ip}",
+                        "t=0 0",
+                        f"m=video {receiver.rtp_port} TCP/RTP/AVP 96 98 97 26",
+                        "a=recvonly",
+                        "a=setup:passive",
+                        "a=connection:new",
+                        "a=rtpmap:96 PS/90000",
+                        "a=rtpmap:98 H264/90000",
+                        "a=rtpmap:97 MPEG4/90000",
+                        "a=rtpmap:26 JPEG/90000",
+                        f"y={ssrc}",
+                    ]
+                else:
+                    sdp_lines = [
+                        "v=0",
+                        f"o={channel_id} 0 0 IN IP4 {media_ip}",
+                        "s=Play",
+                        f"c=IN IP4 {media_ip}",
+                        "t=0 0",
+                        f"m=video {receiver.rtp_port} RTP/AVP 96 98 97 26",
+                        "a=recvonly",
+                        "a=rtpmap:96 PS/90000",
+                        "a=rtpmap:98 H264/90000",
+                        "a=rtpmap:97 MPEG4/90000",
+                        "a=rtpmap:26 JPEG/90000",
+                        f"y={ssrc}",
+                    ]
+                sdp = ("\r\n".join(sdp_lines) + "\r\n").encode()
 
                 branch = f"z9hG4bK{secrets.token_hex(8)}"
+                contact_suffix = ";transport=tcp" if sip_proto == "TCP" else ""
                 invite_lines = [
                     f"INVITE sip:{channel_id}@{dev.ip}:{dev.port} SIP/2.0",
-                    f"Via: SIP/2.0/UDP {media_ip}:{sip_port};rport;branch={branch}",
+                    f"Via: SIP/2.0/{sip_proto} {media_ip}:{sip_port};rport;branch={branch}",
                     f"From: <sip:{self.config.sip_id}@{self.config.sip_domain}>;tag={from_tag}",
                     f"To: <sip:{channel_id}@{self.config.sip_domain}>",
                     f"Call-ID: {call_id}",
                     f"CSeq: {cseq} INVITE",
-                    f"Contact: <sip:{self.config.sip_id}@{media_ip}:{sip_port}>",
+                    f"Contact: <sip:{self.config.sip_id}@{media_ip}:{sip_port}{contact_suffix}>",
                     "Max-Forwards: 70",
                     f"Subject: {channel_id}:{ssrc},{self.config.sip_id}:0",
                     "Content-Type: APPLICATION/SDP",
@@ -1288,9 +1654,13 @@ class Gb28181Server:
                 loop = asyncio.get_running_loop()
                 fut: asyncio.Future[SipMessage] = loop.create_future()
                 self._pending_invites[call_id] = fut
-                self._send_raw(invite_raw, (dev.ip, dev.port))
-
                 try:
+                    await self._send_to_peer_async(
+                        invite_raw,
+                        (dev.ip, dev.port),
+                        proto=sip_proto,
+                        device_id=dev.device_id,
+                    )
                     resp = await asyncio.wait_for(fut, timeout=timeout)
                 except TimeoutError as exc:
                     raise ValueError(
@@ -1332,6 +1702,8 @@ class Gb28181Server:
                     cseq=cseq,
                     remote_ip=dev.ip,
                     remote_port=dev.port,
+                    sip_transport=sip_proto,
+                    media_transport=media_transport,
                     stream_url=stream_url,
                     receiver=receiver,
                     established=True,
@@ -1368,6 +1740,7 @@ class Gb28181Server:
         if send_bye and session.remote_ip and session.remote_port:
             media_ip = self.advertised_ip()
             sip_port = self.actual_port or self.config.listen_port
+            sip_proto = self._sip_proto(session.sip_transport)
             branch = f"z9hG4bK{secrets.token_hex(8)}"
             to_hdr = (
                 f"<sip:{session.channel_id}@{self.config.sip_domain}>;tag={session.to_tag}"
@@ -1376,7 +1749,7 @@ class Gb28181Server:
             )
             bye_lines = [
                 f"BYE sip:{session.channel_id}@{session.remote_ip}:{session.remote_port} SIP/2.0",
-                f"Via: SIP/2.0/UDP {media_ip}:{sip_port};rport;branch={branch}",
+                f"Via: SIP/2.0/{sip_proto} {media_ip}:{sip_port};rport;branch={branch}",
                 f"From: <sip:{self.config.sip_id}@{self.config.sip_domain}>;tag={session.from_tag}",
                 f"To: {to_hdr}",
                 f"Call-ID: {session.call_id}",
@@ -1384,7 +1757,9 @@ class Gb28181Server:
                 "Max-Forwards: 70",
                 "Content-Length: 0",
             ]
-            self._send_raw(
+            self._send_to_peer(
                 ("\r\n".join(bye_lines) + "\r\n\r\n").encode("utf-8"),
                 (session.remote_ip, session.remote_port),
+                proto=sip_proto,
+                device_id=session.device_id,
             )

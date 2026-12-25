@@ -617,7 +617,6 @@ function Editor({
               type="checkbox"
               checked={disabledFlag}
               onChange={(e) => setDisabledFlag(e.target.checked)}
-              style={{ width: 'auto' }}
             />
             <span>禁用此模型（禁用后不参与对话、流程推理与 API 调度）</span>
           </label>

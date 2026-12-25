@@ -184,6 +184,7 @@ export type Gb28181Config = {
 export type Gb28181Runtime = {
   enabled: boolean
   running: boolean
+  transports?: string[]
   sip_id: string
   sip_domain: string
   listen_host: string
@@ -203,6 +204,7 @@ export type Gb28181ConfigResponse = {
     channel_id: string
     ssrc: string
     rtp_port: number
+    transport?: string
     established: boolean
     packets: number
     bytes_received: number

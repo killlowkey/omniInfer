@@ -358,17 +358,14 @@ def _is_realtime_gb28181(s: Stream) -> bool:
 
 
 def _stream_protocol(s: Stream) -> str:
-    return (
-        s.protocol
-        or (
-            "onvif"
-            if s.url.lower().startswith("onvif://")
-            else "gb28181"
-            if s.url.lower().startswith("gb28181://")
-            else "rtsp"
-            if s.url.lower().startswith(("rtsp://", "rtsps://"))
-            else "media"
-        )
+    return s.protocol or (
+        "onvif"
+        if s.url.lower().startswith("onvif://")
+        else "gb28181"
+        if s.url.lower().startswith("gb28181://")
+        else "rtsp"
+        if s.url.lower().startswith(("rtsp://", "rtsps://"))
+        else "media"
     )
 
 
@@ -531,13 +528,10 @@ class Streams:
             while not state.stopped and self.states.get(key) is state:
                 ev.clear()
                 now_mono = time.monotonic()
-                has_new = (
-                    state.latest_frame is not None
-                    and (
-                        last_sent_ver is None
-                        or state.frame_seq != last_sent_ver[0]
-                        or (annotated and state.meta_seq != last_sent_ver[1])
-                    )
+                has_new = state.latest_frame is not None and (
+                    last_sent_ver is None
+                    or state.frame_seq != last_sent_ver[0]
+                    or (annotated and state.meta_seq != last_sent_ver[1])
                 )
                 keepalive_due = (
                     state.latest_frame is not None and (now_mono - last_emit_at) >= 10.0
@@ -874,7 +868,12 @@ class Streams:
                                     "GB28181 SIP server is not running; enable it in device settings"
                                 )
                             gb_dev, gb_ch = parse_gb28181_url(s.url, s.source_config)
-                            gb_session = await self.gb28181.start_play(gb_dev, gb_ch)
+                            gb_transport = str(
+                                (s.source_config or {}).get("transport") or ""
+                            )
+                            gb_session = await self.gb28181.start_play(
+                                gb_dev, gb_ch, transport=gb_transport
+                            )
                         sampler = await asyncio.to_thread(Sampler, s, gb_session)
                     frame = await asyncio.to_thread(
                         sampler.read_frame, apply_diff=False
@@ -1029,9 +1028,7 @@ class Streams:
                         if s.algorithm.tracker is not False
                         else filtered
                     )
-                    det_score = max(
-                        (float(d["score"]) for d in tracked), default=0.0
-                    )
+                    det_score = max((float(d["score"]) for d in tracked), default=0.0)
                     raw_score = result.get("score")
                     if (
                         len(filtered) == len(raw_dets)
@@ -1078,7 +1075,11 @@ class Streams:
                         }
                         if s.annotate:
                             annotated = await asyncio.to_thread(
-                                annotate_frame, frame, tracked, roi_eff, state.hud_text()
+                                annotate_frame,
+                                frame,
+                                tracked,
+                                roi_eff,
+                                state.hud_text(),
                             )
                             trigger_input["annotated_image"] = await asyncio.to_thread(
                                 encode, annotated, 82

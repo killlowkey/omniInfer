@@ -22,6 +22,7 @@ from omni_worker.gb28181 import (
     compute_digest_response,
     encode_gb_ptz_cmd,
     extract_ps_video_es,
+    extract_sip_frame,
     parse_digest_auth,
     parse_rtp_packet,
     parse_sip_message,
@@ -315,6 +316,16 @@ def test_gb28181_ps_h264_ptz_helpers():
     parsed = parse_rtp_packet(rtp)
     assert parsed == (96, 12, 90000, 0x12345678, b"payload")
 
+    # SIP-over-TCP stream framing (CRLF keepalive + pipelined + split bodies)
+    msg1 = b"SIP/2.0 200 OK\r\nContent-Length: 4\r\n\r\nabcd"
+    msg2 = b"MESSAGE sip:a@b SIP/2.0\r\nl: 2\r\n\r\nxy"
+    buf = bytearray(b"\r\n\r\n" + msg1 + msg2[:-1])
+    assert extract_sip_frame(buf) == msg1
+    assert extract_sip_frame(buf) is None
+    buf.extend(msg2[-1:])
+    assert extract_sip_frame(buf) == msg2
+    assert buf == bytearray()
+
 
 def test_gb28181_full_sip_register_catalog_ptz_invite_rtp_and_bye(client):
     # 1. Start built-in GB/T 28181 SIP server on ephemeral loopback UDP port
@@ -589,3 +600,317 @@ def test_gb28181_full_sip_register_catalog_ptz_invite_rtp_and_bye(client):
         state["stop"] = True
         ipc_sock.close()
         ipc_thread.join(timeout=2)
+
+
+def test_gb28181_simultaneous_tcp_and_udp_with_tcp_passive_rtp(client):
+    cfg_resp = client.put(
+        "/devices/gb28181/config",
+        json={
+            "enabled": True,
+            "sip_id": "34020000002000000001",
+            "sip_domain": "3402000000",
+            "listen_host": "127.0.0.1",
+            "listen_port": 0,
+            "public_ip": "127.0.0.1",
+            "password": "tcp-password-77",
+            "rtp_port_start": 31200,
+            "rtp_port_end": 31300,
+        },
+    )
+    assert cfg_resp.status_code == 200
+    status = cfg_resp.json()["status"]
+    assert status["running"] is True
+    assert status["transports"] == ["udp", "tcp"]
+    sip_port = int(status["listen_port"])
+    assert sip_port > 0
+    server_addr = ("127.0.0.1", sip_port)
+
+    tcp_dev_id = "34020000001110000002"
+    tcp_ch_id = "34020000001320000002"
+    udp_dev_id = "34020000001110000003"
+
+    tcp_sock = socket.create_connection(server_addr, timeout=3.0)
+    tcp_local_port = tcp_sock.getsockname()[1]
+    tcp_sock.settimeout(0.2)
+
+    state = {
+        "ptz_cmds": [],
+        "invite_via": "",
+        "invite_sdp": "",
+        "ack_received": False,
+        "bye_received": False,
+        "stop": False,
+    }
+    frame = np.full((160, 240, 3), (120, 70, 210), np.uint8)
+    ok, enc = cv2.imencode(".jpg", frame)
+    assert ok
+    jpg_bytes = enc.tobytes()
+
+    def build_tcp_register(cseq: int, auth_line: str = "") -> bytes:
+        lines = [
+            "REGISTER sip:34020000002000000001@3402000000 SIP/2.0",
+            f"Via: SIP/2.0/TCP 127.0.0.1:{tcp_local_port};rport;branch=z9hG4bKtcpreg{cseq}",
+            f"From: <sip:{tcp_dev_id}@3402000000>;tag=tcptag1",
+            f"To: <sip:{tcp_dev_id}@3402000000>",
+            "Call-ID: tcp-reg-01@127.0.0.1",
+            f"CSeq: {cseq} REGISTER",
+            f"Contact: <sip:{tcp_dev_id}@127.0.0.1:{tcp_local_port};transport=tcp>",
+            "Expires: 3600",
+        ]
+        if auth_line:
+            lines.append(auth_line)
+        lines.append("Content-Length: 0")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+    def reply_ok(req, body: bytes = b"", content_type: str = "") -> bytes:
+        lines = [
+            "SIP/2.0 200 OK",
+            f"Via: {req.header('via')}",
+            f"From: {req.header('from')}",
+            f"To: {req.header('to')};tag=tcpipc9",
+            f"Call-ID: {req.header('call-id')}",
+            f"CSeq: {req.header('cseq')}",
+        ]
+        if content_type:
+            lines.append(f"Content-Type: {content_type}")
+        lines.append(f"Content-Length: {len(body)}")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body
+
+    def rtp_tcp_sender(target_port: int, ssrc_num: int):
+        rs = socket.create_connection(("127.0.0.1", target_port), timeout=3.0)
+        seq = 1
+        try:
+            while not state["stop"] and not state["bye_received"]:
+                pkt = (
+                    struct.pack("!BBHII", 0x80, 26, seq & 0xFFFF, seq * 3000, ssrc_num)
+                    + jpg_bytes
+                )
+                rs.sendall(struct.pack("!H", len(pkt)) + pkt)
+                seq += 1
+                time.sleep(0.05)
+        except OSError:
+            pass
+        finally:
+            rs.close()
+
+    def tcp_ipc_loop():
+        tcp_sock.sendall(build_tcp_register(1))
+        buf = bytearray()
+        while not state["stop"]:
+            try:
+                chunk = tcp_sock.recv(65535)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                raw_frame = extract_sip_frame(buf)
+                if raw_frame is None:
+                    break
+                msg = parse_sip_message(raw_frame)
+                if msg is None:
+                    continue
+                if not msg.is_request and msg.status_code == 401:
+                    ch = parse_digest_auth(msg.header("www-authenticate"))
+                    uri = "sip:34020000002000000001@3402000000"
+                    resp_hash = compute_digest_response(
+                        "REGISTER",
+                        tcp_dev_id,
+                        ch["realm"],
+                        "tcp-password-77",
+                        ch["nonce"],
+                        uri,
+                    )
+                    auth_hdr = (
+                        f'Authorization: Digest username="{tcp_dev_id}", realm="{ch["realm"]}", '
+                        f'nonce="{ch["nonce"]}", uri="{uri}", response="{resp_hash}", algorithm=MD5'
+                    )
+                    tcp_sock.sendall(build_tcp_register(2, auth_hdr))
+                elif msg.is_request and msg.method == "MESSAGE":
+                    tcp_sock.sendall(reply_ok(msg))
+                    text = msg.body.decode("utf-8", errors="replace")
+                    if "<CmdType>Catalog</CmdType>" in text:
+                        cat_xml = (
+                            '<?xml version="1.0" encoding="UTF-8"?>'
+                            "<Response><CmdType>Catalog</CmdType><SN>1</SN>"
+                            f"<DeviceID>{tcp_dev_id}</DeviceID><SumNum>1</SumNum>"
+                            '<DeviceList Num="1"><Item>'
+                            f"<DeviceID>{tcp_ch_id}</DeviceID>"
+                            "<Name>西门TCP球机</Name>"
+                            "<Manufacturer>Hikvision</Manufacturer>"
+                            "<Status>ON</Status>"
+                            "<Info><PTZType>1</PTZType></Info>"
+                            "</Item></DeviceList></Response>"
+                        ).encode()
+                        cat_req = (
+                            "MESSAGE sip:34020000002000000001@3402000000 SIP/2.0\r\n"
+                            f"Via: SIP/2.0/TCP 127.0.0.1:{tcp_local_port};branch=z9hG4bKtcpcat1\r\n"
+                            f"From: <sip:{tcp_dev_id}@3402000000>;tag=tcpctag\r\n"
+                            "To: <sip:34020000002000000001@3402000000>\r\n"
+                            "Call-ID: tcp-cat-01@127.0.0.1\r\n"
+                            "CSeq: 3 MESSAGE\r\n"
+                            "Content-Type: Application/MANSCDP+xml\r\n"
+                            f"Content-Length: {len(cat_xml)}\r\n\r\n"
+                        ).encode() + cat_xml
+                        tcp_sock.sendall(cat_req)
+                    elif "<CmdType>DeviceControl</CmdType>" in text:
+                        m = re.search(r"<PTZCmd>([0-9A-Fa-f]+)</PTZCmd>", text)
+                        if m:
+                            state["ptz_cmds"].append(m.group(1))
+                elif msg.is_request and msg.method == "INVITE":
+                    state["invite_via"] = msg.header("via")
+                    sdp_text = msg.body.decode("utf-8", errors="replace")
+                    state["invite_sdp"] = sdp_text
+                    m_port = re.search(r"m=video\s+(\d+)\s+TCP/RTP/AVP", sdp_text)
+                    m_ssrc = re.search(r"y=(\d+)", sdp_text)
+                    assert m_port and m_ssrc
+                    rtp_port = int(m_port.group(1))
+                    ssrc_val = int(m_ssrc.group(1))
+                    sdp_ans = (
+                        "v=0\r\n"
+                        f"o={tcp_ch_id} 0 0 IN IP4 127.0.0.1\r\n"
+                        "s=Play\r\n"
+                        "c=IN IP4 127.0.0.1\r\n"
+                        "t=0 0\r\n"
+                        "m=video 25002 TCP/RTP/AVP 26\r\n"
+                        "a=sendonly\r\n"
+                        "a=setup:active\r\n"
+                        f"y={m_ssrc.group(1)}\r\n"
+                    ).encode()
+                    tcp_sock.sendall(reply_ok(msg, sdp_ans, "application/sdp"))
+                    threading.Thread(
+                        target=rtp_tcp_sender, args=(rtp_port, ssrc_val), daemon=True
+                    ).start()
+                elif msg.is_request and msg.method == "ACK":
+                    state["ack_received"] = True
+                elif msg.is_request and msg.method == "BYE":
+                    state["bye_received"] = True
+                    tcp_sock.sendall(reply_ok(msg))
+
+    tcp_thread = threading.Thread(target=tcp_ipc_loop, daemon=True)
+    tcp_thread.start()
+
+    # Simultaneously register a second camera over UDP on the exact same SIP port
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.bind(("127.0.0.1", 0))
+    udp_port = udp_sock.getsockname()[1]
+    udp_sock.settimeout(2.0)
+
+    try:
+
+        def build_udp_reg(cseq: int, auth_line: str = "") -> bytes:
+            lines = [
+                "REGISTER sip:34020000002000000001@3402000000 SIP/2.0",
+                f"Via: SIP/2.0/UDP 127.0.0.1:{udp_port};rport;branch=z9hG4bKudpreg{cseq}",
+                f"From: <sip:{udp_dev_id}@3402000000>;tag=udptag1",
+                f"To: <sip:{udp_dev_id}@3402000000>",
+                "Call-ID: udp-reg-01@127.0.0.1",
+                f"CSeq: {cseq} REGISTER",
+                f"Contact: <sip:{udp_dev_id}@127.0.0.1:{udp_port}>",
+                "Expires: 3600",
+            ]
+            if auth_line:
+                lines.append(auth_line)
+            lines.append("Content-Length: 0")
+            return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+        udp_sock.sendto(build_udp_reg(1), server_addr)
+        raw_401, _ = udp_sock.recvfrom(4096)
+        msg_401 = parse_sip_message(raw_401)
+        assert msg_401 is not None and msg_401.status_code == 401
+        ch = parse_digest_auth(msg_401.header("www-authenticate"))
+        uri = "sip:34020000002000000001@3402000000"
+        resp_hash = compute_digest_response(
+            "REGISTER", udp_dev_id, ch["realm"], "tcp-password-77", ch["nonce"], uri
+        )
+        udp_sock.sendto(
+            build_udp_reg(
+                2,
+                f'Authorization: Digest username="{udp_dev_id}", realm="{ch["realm"]}", '
+                f'nonce="{ch["nonce"]}", uri="{uri}", response="{resp_hash}", algorithm=MD5',
+            ),
+            server_addr,
+        )
+        raw_200, _ = udp_sock.recvfrom(4096)
+        msg_200 = parse_sip_message(raw_200)
+        assert msg_200 is not None and msg_200.status_code == 200
+
+        # Wait until TCP device has registered + synced catalog, and UDP device is also online
+        deadline = time.monotonic() + 5.0
+        by_id: dict[str, dict] = {}
+        while time.monotonic() < deadline:
+            devs = client.get("/devices/gb28181/status").json()["devices"]
+            by_id = {d["gb_device_id"]: d for d in devs}
+            if (
+                tcp_dev_id in by_id
+                and udp_dev_id in by_id
+                and by_id[tcp_dev_id]["channels"]
+            ):
+                break
+            time.sleep(0.1)
+        assert by_id[tcp_dev_id]["transport"] == "tcp"
+        assert by_id[tcp_dev_id]["channels"][0]["name"] == "西门TCP球机"
+        assert by_id[udp_dev_id]["transport"] == "udp"
+
+        # PTZ over TCP
+        ptz_res = client.post(
+            "/devices/gb28181/ptz",
+            json={
+                "device_id": tcp_dev_id,
+                "channel_id": tcp_ch_id,
+                "action": "left",
+                "speed": 0.5,
+            },
+        )
+        assert ptz_res.status_code == 200
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not state["ptz_cmds"]:
+            time.sleep(0.05)
+        assert state["ptz_cmds"] and state["ptz_cmds"][0].startswith("A50F0102")
+
+        # Start stream using TCP Passive RTP over TCP SIP signaling
+        st_res = client.post(
+            "/streams/start",
+            json={
+                "id": "gb-west-tcp",
+                "name": "西门TCP球机",
+                "url": f"gb28181://{tcp_dev_id}/{tcp_ch_id}",
+                "protocol": "gb28181",
+                "fps": 10,
+                "threshold": 0.5,
+                "cooldown": 30,
+                "algorithm": MOCK,
+                "pipeline_id": "security",
+                "source_config": {
+                    "gb_device_id": tcp_dev_id,
+                    "channel_id": tcp_ch_id,
+                    "transport": "tcp",
+                },
+            },
+        )
+        assert st_res.status_code == 200
+        assert client.trigger_event.wait(5)
+        assert "SIP/2.0/TCP" in state["invite_via"]
+        assert "TCP/RTP/AVP" in state["invite_sdp"]
+        assert "a=setup:passive" in state["invite_sdp"]
+        assert state["ack_received"] is True
+        snap = client.get("/streams/gb-west-tcp/snapshot").json()
+        assert snap["frames_sampled"] >= 1
+        assert snap["image"]
+
+        # Stop stream -> verifies SIP BYE over TCP
+        assert (
+            client.post("/streams/stop", json={"id": "gb-west-tcp"}).status_code == 200
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not state["bye_received"]:
+            time.sleep(0.05)
+        assert state["bye_received"] is True
+    finally:
+        state["stop"] = True
+        tcp_sock.close()
+        udp_sock.close()
+        tcp_thread.join(timeout=2)

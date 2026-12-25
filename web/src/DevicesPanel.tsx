@@ -179,7 +179,7 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
               </div>
               <small className="mono">
                 {gbInfo?.config
-                  ? `SIP ID ${gbInfo.config.sip_id} · 域 ${gbInfo.config.sip_domain} · UDP ${gbInfo.config.listen_host}:${gbRuntime?.listen_port ?? gbInfo.config.listen_port}${gbRuntime?.running ? ` · 在线 ${gbRuntime.online_devices} 台 · 推流 ${gbRuntime.active_sessions} 路` : ''}`
+                  ? `SIP ID ${gbInfo.config.sip_id} · 域 ${gbInfo.config.sip_domain} · UDP/TCP ${gbInfo.config.listen_host}:${gbRuntime?.listen_port ?? gbInfo.config.listen_port}${gbRuntime?.running ? ` · 在线 ${gbRuntime.online_devices} 台 · 推流 ${gbRuntime.active_sessions} 路` : ''}`
                   : '加载信令服务状态…'}
               </small>
             </div>
@@ -638,7 +638,7 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
                     <span>传输协议</span>
                     <select name="transport" defaultValue={editModal.device?.transport ?? 'udp'}>
                       <option value="udp">UDP (内置 SIP+RTP/PS)</option>
-                      <option value="tcp">TCP Passive</option>
+                      <option value="tcp">TCP Passive (内置 SIP+RTP/PS)</option>
                     </select>
                   </label>
                 </div>
@@ -667,7 +667,7 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
       {gbModalOpen && gbInfo && (
         <Modal
           title="GB/T 28181 国标信令服务配置"
-          subtitle="开启后摄像头或 NVR 可直接向本服务 UDP 端口发起 SIP 注册并自动同步目录"
+          subtitle="开启后摄像头或 NVR 可同时通过本服务 UDP / TCP 端口发起 SIP 注册并自动同步目录"
           close={() => setGbModalOpen(false)}
         >
           <Form
@@ -697,7 +697,6 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
                 type="checkbox"
                 name="enabled"
                 defaultChecked={gbInfo.config.enabled}
-                style={{ width: 'auto' }}
               />
               <span>启用内置 GB/T 28181 SIP 信令服务器</span>
             </label>
@@ -715,7 +714,7 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
                 <input name="listen_host" required defaultValue={gbInfo.config.listen_host} />
               </label>
               <label>
-                <span>SIP UDP 端口</span>
+                <span>SIP 监听端口（UDP + TCP）</span>
                 <input
                   name="listen_port"
                   type="number"
@@ -823,7 +822,6 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
                         <input
                           type="checkbox"
                           checked={checked}
-                          style={{ width: 'auto' }}
                           onChange={(e) => {
                             const next = e.target.checked
                               ? [...bindModal.selectedChannels, cid]
@@ -877,7 +875,7 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
               </label>
             </div>
             <label className="row" style={{ gap: 8 }}>
-              <input type="checkbox" name="auto_start" defaultChecked style={{ width: 'auto' }} />
+              <input type="checkbox" name="auto_start" defaultChecked />
               <span>创建后立即启动实时分析</span>
             </label>
           </Form>
