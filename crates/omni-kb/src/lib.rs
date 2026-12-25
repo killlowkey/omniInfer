@@ -3,6 +3,30 @@ use omni_storage::Sqlite;
 use rusqlite::{params, types::ValueRef};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Process-wide index generation bumped on every write so cached decoded vectors stay fresh.
+static KB_INDEX_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct CachedVector {
+    id: i64,
+    values: Vec<f32>,
+    norm: f32,
+}
+
+type VectorCacheKey = (u64, String);
+type VectorCacheMap = std::collections::HashMap<VectorCacheKey, (u64, Arc<Vec<CachedVector>>)>;
+
+fn vector_cache() -> &'static Mutex<VectorCacheMap> {
+    static CACHE: OnceLock<Mutex<VectorCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VectorCacheMap::new()))
+}
+
+fn bump_index_gen() {
+    KB_INDEX_GEN.fetch_add(1, Ordering::Release);
+}
 
 pub trait Chunker {
     fn split(&self, text: &str) -> Result<Vec<String>>;
@@ -191,7 +215,21 @@ impl VectorStore for SqliteHybridVectorStore {
                     )? == 1,
                 "missing knowledge base"
             );
+            // Upsert per (kb, document) so re-indexing never leaves duplicate chunks behind.
             {
+                let old_ids: Vec<i64> = {
+                    let mut stmt =
+                        tx.prepare("SELECT id FROM kb_chunks WHERE kb=? AND document=?")?;
+                    let rows = stmt.query_map(params![kb, doc], |r| r.get::<_, i64>(0))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                for id in &old_ids {
+                    tx.execute("DELETE FROM kb_fts WHERE rowid=?", [id])?;
+                }
+                tx.execute(
+                    "DELETE FROM kb_chunks WHERE kb=? AND document=?",
+                    params![kb, doc],
+                )?;
                 let mut ins_chunk = tx.prepare(
                     "INSERT INTO kb_chunks(kb,document,title,ordinal,content,vector) VALUES(?,?,?,?,?,?)",
                 )?;
@@ -202,6 +240,7 @@ impl VectorStore for SqliteHybridVectorStore {
                 }
             }
             tx.commit()?;
+            bump_index_gen();
             Ok(())
         })
     }
@@ -219,43 +258,69 @@ impl VectorStore for SqliteHybridVectorStore {
 
     fn documents(&self, kb: &str) -> Result<Vec<Value>> {
         self.0.with_read(|db| {
+            // Aggregate chunk counts and character totals in SQL, then fetch only the 120-char
+            // preview of each document's first chunk (never load every chunk body).
             let mut stmt = db.prepare(
-                "SELECT document,title,content FROM kb_chunks WHERE kb=? ORDER BY id ASC",
+                "SELECT document, COUNT(*), SUM(length(CAST(content AS BLOB))), MIN(id) FROM kb_chunks WHERE kb=? GROUP BY document ORDER BY MIN(id) ASC",
             )?;
             let mut order = Vec::<String>::new();
-            let mut map =
-                std::collections::HashMap::<String, (String, usize, usize, String)>::new();
+            let mut stats =
+                std::collections::HashMap::<String, (usize, usize, i64)>::new();
             for row in stmt.query_map([kb], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })? {
+                let (doc, chunks, chars, first_id) = row?;
+                order.push(doc.clone());
+                stats.insert(
+                    doc,
+                    (chunks.max(0) as usize, chars.max(0) as usize, first_id),
+                );
+            }
+            if order.is_empty() {
+                return Ok(vec![]);
+            }
+            let first_ids: Vec<i64> = order
+                .iter()
+                .filter_map(|doc| stats.get(doc).map(|(_, _, id)| *id))
+                .collect();
+            let placeholders = first_ids
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, title, substr(content, 1, 120) FROM kb_chunks WHERE id IN ({placeholders})"
+            );
+            let mut preview_stmt = db.prepare(&sql)?;
+            let mut previews = std::collections::HashMap::<i64, (String, String)>::new();
+            for row in preview_stmt.query_map(rusqlite::params_from_iter(first_ids.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                 ))
             })? {
-                let (doc, title, content) = row?;
-                let chars = content.chars().count();
-                if let Some(entry) = map.get_mut(&doc) {
-                    entry.1 += 1;
-                    entry.2 += chars;
-                } else {
-                    order.push(doc.clone());
-                    let preview: String = content.chars().take(120).collect();
-                    map.insert(doc, (title, 1, chars, preview));
-                }
+                let (id, title, preview) = row?;
+                previews.insert(id, (title, preview));
             }
             order.reverse();
             Ok(order
                 .into_iter()
                 .filter_map(|doc| {
-                    map.remove(&doc).map(|(title, chunks, chars, preview)| {
-                        json!({
-                            "id": doc,
-                            "title": title,
-                            "chunks": chunks,
-                            "chars": chars,
-                            "preview": preview,
-                        })
-                    })
+                    let (chunks, chars, first_id) = stats.remove(&doc)?;
+                    let (title, preview) = previews.remove(&first_id)?;
+                    Some(json!({
+                        "id": doc,
+                        "title": title,
+                        "chunks": chunks,
+                        "chars": chars,
+                        "preview": preview,
+                    }))
                 })
                 .collect())
         })
@@ -263,10 +328,22 @@ impl VectorStore for SqliteHybridVectorStore {
 
     fn delete_document(&self, kb: &str, doc: &str) -> Result<usize> {
         self.0.with(|db| {
-            let removed = db.execute(
+            let tx = db.transaction()?;
+            // Explicitly purge FTS rows as well (legacy databases may lack the delete trigger).
+            let ids: Vec<i64> = {
+                let mut stmt = tx.prepare("SELECT id FROM kb_chunks WHERE kb=? AND document=?")?;
+                let rows = stmt.query_map(params![kb, doc], |r| r.get::<_, i64>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for id in &ids {
+                tx.execute("DELETE FROM kb_fts WHERE rowid=?", [id])?;
+            }
+            let removed = tx.execute(
                 "DELETE FROM kb_chunks WHERE kb=? AND document=?",
                 params![kb, doc],
             )?;
+            tx.commit()?;
+            bump_index_gen();
             Ok(removed)
         })
     }
@@ -282,6 +359,18 @@ impl VectorStore for SqliteHybridVectorStore {
             .join(" OR ");
 
         // Phase 1: fast read-only scan using pooled WAL reader, then immediately release the DB lock.
+        // Only fetch vector rows when a query vector is supplied; otherwise FTS alone answers.
+        let has_query_vector = vector.iter().any(|v| *v != 0.0);
+        let cache_gen = KB_INDEX_GEN.load(Ordering::Acquire);
+        let cache_key = (self.0.instance_id(), kb.to_owned());
+        let mut cached_vectors: Option<Arc<Vec<CachedVector>>> = None;
+        if has_query_vector
+            && let Ok(cache) = vector_cache().lock()
+            && let Some((cached_gen, list)) = cache.get(&cache_key)
+            && *cached_gen == cache_gen
+        {
+            cached_vectors = Some(list.clone());
+        }
         let (fts_ids, raw_vectors) = self.0.with_read(|db| {
             let mut fts_ids = Vec::<i64>::new();
             if !expr.is_empty() {
@@ -292,13 +381,15 @@ impl VectorStore for SqliteHybridVectorStore {
                     fts_ids.push(r?);
                 }
             }
-            let mut stmt = db.prepare("SELECT id, vector FROM kb_chunks WHERE kb=?")?;
             let mut vecs = Vec::<(i64, Vec<f32>)>::new();
-            let mut rows = stmt.query([kb])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let v = decode_vector_value(row.get_ref(1)?)?;
-                vecs.push((id, v));
+            if has_query_vector && cached_vectors.is_none() {
+                let mut stmt = db.prepare("SELECT id, vector FROM kb_chunks WHERE kb=?")?;
+                let mut rows = stmt.query([kb])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    let v = decode_vector_value(row.get_ref(1)?)?;
+                    vecs.push((id, v));
+                }
             }
             Ok((fts_ids, vecs))
         })?;
@@ -310,21 +401,50 @@ impl VectorStore for SqliteHybridVectorStore {
             fts_set.insert(id);
             ranks.insert(id, 1. / (61. + i as f64));
         }
-        let mut sims = Vec::with_capacity(raw_vectors.len());
         let mut cos_map = BTreeMap::<i64, f32>::new();
-        for (id, v) in &raw_vectors {
-            ensure!(vector.len() == v.len(), "embedding dimensions changed");
-            let sim = cosine_similarity(v, vector);
-            if sim > 0. {
-                cos_map.insert(*id, sim);
-                if fts_set.contains(id) || sim >= 0.05 {
-                    sims.push((*id, sim));
+        if has_query_vector {
+            let q_norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let cached: Arc<Vec<CachedVector>> = if let Some(existing) = cached_vectors.clone() {
+                existing
+            } else {
+                // Decode + precompute L2 norms once and cache per (db instance, kb, index generation).
+                let list: Vec<CachedVector> = raw_vectors
+                    .iter()
+                    .map(|(id, v)| CachedVector {
+                        id: *id,
+                        norm: v.iter().map(|x| x * x).sum::<f32>().sqrt(),
+                        values: v.clone(),
+                    })
+                    .collect();
+                let shared = Arc::new(list);
+                if let Ok(mut cache) = vector_cache().lock() {
+                    if cache.len() > 32 {
+                        cache.retain(|k, _| k.0 == self.0.instance_id());
+                    }
+                    cache.insert(cache_key, (cache_gen, shared.clone()));
+                }
+                shared
+            };
+            let mut sims = Vec::with_capacity(cached.len());
+            for item in cached.iter() {
+                ensure!(vector.len() == item.values.len(), "embedding dimensions changed");
+                // Vectors are sparse frequency histograms: skip full cosine when dot product is zero.
+                let dot: f32 = vector.iter().zip(item.values.iter()).map(|(a, b)| a * b).sum();
+                if dot <= 0.0 {
+                    continue;
+                }
+                let sim = dot / (q_norm * item.norm).max(f32::EPSILON);
+                if sim > 0. {
+                    cos_map.insert(item.id, sim);
+                    if fts_set.contains(&item.id) || sim >= 0.05 {
+                        sims.push((item.id, sim));
+                    }
                 }
             }
-        }
-        sims.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (i, (id, _)) in sims.into_iter().take(100).enumerate() {
-            *ranks.entry(id).or_default() += 1. / (61. + i as f64);
+            sims.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (i, (id, _)) in sims.into_iter().take(100).enumerate() {
+                *ranks.entry(id).or_default() += 1. / (61. + i as f64);
+            }
         }
         let mut hits: Vec<_> = ranks.into_iter().collect();
         hits.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -333,19 +453,36 @@ impl VectorStore for SqliteHybridVectorStore {
             return Ok(vec![]);
         }
 
-        // Phase 3: fetch only the top-K chunk bodies via pooled reader.
+        // Phase 3: fetch only the top-K chunk bodies in one IN query via pooled reader.
+        let ids: Vec<i64> = hits.iter().map(|(id, _)| *id).collect();
+        let placeholders = ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id,document,title,ordinal,content FROM kb_chunks WHERE id IN ({placeholders})"
+        );
         self.0.with_read(|db| {
-            let mut stmt =
-                db.prepare("SELECT id,document,title,ordinal,content FROM kb_chunks WHERE id=?")?;
-            hits.into_iter()
-                .map(|(id, score)| {
-                    let mut hit = stmt.query_row([id], item)?;
+            let mut stmt = db.prepare(&sql)?;
+            let mut by_id = BTreeMap::<i64, Value>::new();
+            let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), item)?;
+            for row in rows {
+                let hit = row?;
+                if let Some(id) = hit["id"].as_i64() {
+                    by_id.insert(id, hit);
+                }
+            }
+            Ok(hits
+                .into_iter()
+                .filter_map(|(id, score)| {
+                    let mut hit = by_id.remove(&id)?;
                     hit["score"] = json!(score);
                     hit["cosine"] = json!(cos_map.get(&id).copied().unwrap_or(0.0));
                     hit["fts_matched"] = json!(fts_set.contains(&id));
-                    Ok(hit)
+                    Some(hit)
                 })
-                .collect()
+                .collect())
         })
     }
 }

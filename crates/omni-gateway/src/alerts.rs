@@ -1,6 +1,7 @@
 use super::*;
 use axum::extract::Query;
 use omni_kb::{SqliteHybridVectorStore, VectorStore};
+use omni_storage::JsonFilter;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const ALERTS_KB_ID: &str = "__alerts__";
@@ -132,7 +133,7 @@ impl App {
             .unwrap_or("告警事件");
         let vec = omni_kb::local_vector(&normalized);
         let store = SqliteHybridVectorStore(self.db.clone());
-        let _ = store.delete_document(ALERTS_KB_ID, alert_id);
+        // `add` replaces any previous chunks for the same document atomically in one transaction.
         store.add(ALERTS_KB_ID, alert_id, title, &[normalized], &[vec])?;
         Ok(())
     }
@@ -500,6 +501,63 @@ pub async fn list_alerts(State(app): State<App>, Query(q): Query<HashMap<String,
         .unwrap_or(24)
         .clamp(1, 200);
 
+    // Fast path: push all structured filters into indexed SQL and paginate in the database,
+    // avoiding loading thousands of alert JSON bodies on every page change.
+    if keyword.is_none() {
+        let mut filters: Vec<JsonFilter<'_>> = Vec::new();
+        if let Some(st) = status {
+            filters.push(JsonFilter::Eq {
+                field: "status",
+                value: st,
+            });
+        }
+        if let Some(tr) = triage {
+            filters.push(JsonFilter::Eq {
+                field: "triage_result",
+                value: tr,
+            });
+        }
+        if let Some(sid) = stream_id {
+            filters.push(JsonFilter::Eq {
+                field: "stream_id",
+                value: sid,
+            });
+        }
+        if let Some(pid) = pipeline_id {
+            filters.push(JsonFilter::Eq {
+                field: "pipeline_id",
+                value: pid,
+            });
+        }
+        if let Some(rl) = risk_level {
+            filters.push(JsonFilter::Eq {
+                field: "risk_level",
+                value: rl,
+            });
+        }
+        if let Some(tid) = tenant_id {
+            filters.push(JsonFilter::Eq {
+                field: "tenant_id",
+                value: tid,
+            });
+        }
+        let ext_pairs = external_id.map(|eid| [("external_id", eid), ("stream_external_id", eid)]);
+        if let Some(ref pairs) = ext_pairs {
+            filters.push(JsonFilter::OrEq { pairs });
+        }
+        let offset = (page - 1).saturating_mul(page_size);
+        let (mut items, total) = app.db.query_page("alerts", &filters, page_size, offset)?;
+        for item in &mut items {
+            app.enrich_alert_evidence(item, None);
+        }
+        return Ok(Json(json!({
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        })));
+    }
+
     let all = app.db.list_limit("alerts", 5000)?;
     let filtered: Vec<Value> = all
         .into_iter()
@@ -576,12 +634,20 @@ pub async fn alert_stats(State(app): State<App>) -> Api {
 }
 
 pub(crate) fn alert_stats_for_tenant(app: &App, tenant_id: Option<&str>) -> Api {
-    let alerts: Vec<Value> = app
-        .db
-        .list_limit("alerts", 5000)?
-        .into_iter()
-        .filter(|a| tenant_id.is_none_or(|t| a["tenant_id"].as_str() == Some(t)))
-        .collect();
+    // Only project the small scalar fields needed for aggregation; alert bodies contain
+    // evidence maps and VLM payloads that are costly to deserialize on every dashboard refresh.
+    const FIELDS: &[&str] = &[
+        "triage_result",
+        "status",
+        "stream_name",
+        "stream_id",
+        "risk_level",
+        "vlm_review.latency_ms",
+        "vlm_review.input_tokens",
+        "vlm_review.output_tokens",
+    ];
+    let filter = tenant_id.map(|tid| ("tenant_id", tid));
+    let rows = app.db.project_rows("alerts", FIELDS, filter, 5000)?;
     let metrics = if tenant_id.is_none() {
         app.db.metrics()?
     } else {
@@ -603,9 +669,9 @@ pub(crate) fn alert_stats_for_tenant(app: &App, tenant_id: Option<&str>) -> Api 
     let mut by_stream: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_risk: BTreeMap<String, u64> = BTreeMap::new();
 
-    for a in &alerts {
+    for row in &rows {
         screened += 1;
-        let tr = a["triage_result"].as_str().unwrap_or("");
+        let tr = row[0].as_str().unwrap_or("");
         match tr {
             "confirmed" => {
                 vlm_reviewed += 1;
@@ -624,29 +690,23 @@ pub(crate) fn alert_stats_for_tenant(app: &App, tenant_id: Option<&str>) -> Api 
             }
             _ => {}
         }
-        match a["status"].as_str().unwrap_or("") {
+        match row[1].as_str().unwrap_or("") {
             "pending" => pending += 1,
             "confirmed" => human_confirmed += 1,
             "false_positive" => human_fp += 1,
             "ignored" => human_ignored += 1,
             _ => {}
         }
-        if let Some(vlm) = a["vlm_review"].as_object() {
-            total_vlm_latency += vlm.get("latency_ms").and_then(Value::as_u64).unwrap_or(0);
-            total_vlm_tokens += vlm.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
-                + vlm
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-        }
-        if let Some(sname) = a["stream_name"]
+        total_vlm_latency += row[5].as_u64().unwrap_or(0);
+        total_vlm_tokens += row[6].as_u64().unwrap_or(0) + row[7].as_u64().unwrap_or(0);
+        if let Some(sname) = row[2]
             .as_str()
-            .or_else(|| a["stream_id"].as_str())
-            && !sname.is_empty()
+            .or_else(|| row[3].as_str())
+            .filter(|s| !s.is_empty())
         {
             *by_stream.entry(sname.to_owned()).or_default() += 1;
         }
-        let risk = a["risk_level"].as_str().unwrap_or("medium");
+        let risk = row[4].as_str().unwrap_or("medium");
         *by_risk.entry(risk.to_owned()).or_default() += 1;
     }
 
@@ -812,7 +872,7 @@ pub async fn batch_triage(State(app): State<App>, Json(body): Json<BatchTriageBo
     Ok(Json(json!({"ok": true, "updated": updated})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct SearchAlertsBody {
     pub query: String,
     #[serde(default)]
@@ -1138,38 +1198,6 @@ fn analyze_target_polarity(norm_text: &str, target: &str) -> (bool, bool) {
     (has_neg, has_aff)
 }
 
-fn check_polarity_compatibility(norm_q: &str, norm_text: &str) -> bool {
-    for target in extract_negated_targets(norm_q) {
-        let (has_neg, _) = analyze_target_polarity(norm_text, &target);
-        if !has_neg {
-            return false;
-        }
-    }
-    for target in extract_affirmative_wearable_targets(norm_q) {
-        let (_, has_aff) = analyze_target_polarity(norm_text, &target);
-        if !has_aff {
-            return false;
-        }
-    }
-    true
-}
-
-fn has_explicit_polarity_contradiction(norm_q: &str, norm_text: &str) -> bool {
-    for target in extract_negated_targets(norm_q) {
-        let (has_neg, has_aff) = analyze_target_polarity(norm_text, &target);
-        if has_aff && !has_neg {
-            return true;
-        }
-    }
-    for target in extract_affirmative_wearable_targets(norm_q) {
-        let (has_neg, has_aff) = analyze_target_polarity(norm_text, &target);
-        if has_neg && !has_aff {
-            return true;
-        }
-    }
-    false
-}
-
 fn extract_search_tokens(norm_s: &str) -> (Vec<String>, Vec<String>) {
     let mut bigrams_and_words: Vec<String> = Vec::new();
     let mut unigrams: Vec<String> = Vec::new();
@@ -1210,30 +1238,87 @@ fn extract_search_tokens(norm_s: &str) -> (Vec<String>, Vec<String>) {
     (bigrams_and_words, unigrams)
 }
 
-fn compute_lexical_relevance(query: &str, scene_text: &str, full_text: &str) -> f64 {
-    let norm_q = normalize_semantic_text(query);
-    if norm_q.is_empty() {
+struct LexicalQuery {
+    norm: String,
+    q_vec: Vec<f32>,
+    negated_targets: Vec<String>,
+    affirmative_targets: Vec<String>,
+    tokens: (Vec<String>, Vec<String>),
+}
+
+impl LexicalQuery {
+    fn new(query: &str) -> Self {
+        let norm = normalize_semantic_text(query);
+        let q_vec = omni_kb::local_vector(&norm);
+        let negated_targets = extract_negated_targets(&norm);
+        let affirmative_targets = extract_affirmative_wearable_targets(&norm);
+        let tokens = extract_search_tokens(&norm);
+        Self {
+            norm,
+            q_vec,
+            negated_targets,
+            affirmative_targets,
+            tokens,
+        }
+    }
+
+    fn polarity_compatible(&self, norm_text: &str) -> bool {
+        for target in &self.negated_targets {
+            if !analyze_target_polarity(norm_text, target).0 {
+                return false;
+            }
+        }
+        for target in &self.affirmative_targets {
+            if !analyze_target_polarity(norm_text, target).1 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn has_contradiction(&self, norm_text: &str) -> bool {
+        for target in &self.negated_targets {
+            let (has_neg, has_aff) = analyze_target_polarity(norm_text, target);
+            if has_aff && !has_neg {
+                return true;
+            }
+        }
+        for target in &self.affirmative_targets {
+            let (has_neg, has_aff) = analyze_target_polarity(norm_text, target);
+            if has_neg && !has_aff {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn compute_lexical_relevance_normalized(
+    q: &LexicalQuery,
+    _raw_query: &str,
+    scene_text: &str,
+    full_text: &str,
+) -> f64 {
+    if q.norm.is_empty() {
         return 0.0;
     }
     let norm_scene = normalize_semantic_text(scene_text);
     let norm_full = normalize_semantic_text(full_text);
-
-    if !check_polarity_compatibility(&norm_q, &norm_full) {
+    if !q.polarity_compatible(&norm_full) {
         return 0.0;
     }
 
-    let q_vec = omni_kb::local_vector(&norm_q);
     let s_vec = omni_kb::local_vector(&norm_scene);
-    let vec_cos = f64::from(omni_kb::cosine_similarity(&q_vec, &s_vec)).clamp(0.0, 1.0);
+    let vec_cos = f64::from(omni_kb::cosine_similarity(&q.q_vec, &s_vec)).clamp(0.0, 1.0);
 
-    if norm_scene.contains(&norm_q) {
+    if norm_scene.contains(&q.norm) {
         return (0.86 + 0.12 * vec_cos).clamp(0.86, 0.99);
     }
-    if norm_full.contains(&norm_q) {
+    if norm_full.contains(&q.norm) {
         return (0.78 + 0.14 * vec_cos).clamp(0.78, 0.94);
     }
 
-    let (bigrams, unigrams) = extract_search_tokens(&norm_q);
+    let (bigrams, unigrams) = &q.tokens;
     if !bigrams.is_empty() {
         let hit_full = bigrams
             .iter()
@@ -1531,51 +1616,116 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
 
     // Stage 1b: Load filtered alerts so structured filters never lose matches to premature KB truncation
     // and newly created/unindexed alerts or pure semantic paraphrases are still covered.
-    let all_alerts = app.db.list_limit("alerts", 5000)?;
-    let mut alert_by_id: HashMap<String, Value> = HashMap::new();
-    let mut filtered_order: Vec<String> = Vec::new();
-    for a in all_alerts {
-        if let Some(aid) = a["id"].as_str().map(str::to_owned)
-            && alert_matches_filters(&a, &body)
-        {
-            filtered_order.push(aid.clone());
-            alert_by_id.insert(aid, a);
-        }
-    }
-
-    // Lazily prune ghost alert entries in ALERTS_KB_ID whose records no longer exist
-    let mut kb_candidate_ids: Vec<String> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut stale_ids: Vec<String> = Vec::new();
-    for hit in &kb_hits {
-        let Some(aid) = hit["document"].as_str() else {
-            continue;
-        };
-        if alert_by_id.contains_key(aid) {
-            if seen_ids.insert(aid.to_owned()) {
-                kb_candidate_ids.push(aid.to_owned());
+    // Run the SQLite scan + lexical scoring on the blocking pool so the async runtime stays responsive.
+    let db = app.db.clone();
+    let query_for_blocking = query.clone();
+    let kb_hits_for_blocking = kb_hits;
+    let body_for_blocking = body.clone();
+    let (alert_by_id, filtered_order, lexical_scores, kb_candidate_ids) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut filter_predicates: Vec<JsonFilter<'_>> = Vec::new();
+            if let Some(sid) = body_for_blocking.stream_id.as_deref().filter(|s| !s.is_empty()) {
+                filter_predicates.push(JsonFilter::Eq {
+                    field: "stream_id",
+                    value: sid,
+                });
             }
-        } else if app.db.get("alerts", aid).is_err() {
-            stale_ids.push(aid.to_owned());
-        }
-    }
-    if !stale_ids.is_empty() {
-        let store = SqliteHybridVectorStore(app.db.clone());
-        for stale in stale_ids {
-            let _ = store.delete_document(ALERTS_KB_ID, &stale);
-        }
-    }
+            if let Some(tr) = body_for_blocking.triage_result.as_deref().filter(|s| !s.is_empty()) {
+                filter_predicates.push(JsonFilter::Eq {
+                    field: "triage_result",
+                    value: tr,
+                });
+            }
+            if let Some(st) = body_for_blocking.status.as_deref().filter(|s| !s.is_empty()) {
+                filter_predicates.push(JsonFilter::Eq {
+                    field: "status",
+                    value: st,
+                });
+            }
+            if let Some(tid) = body_for_blocking.tenant_id.as_deref().filter(|s| !s.is_empty()) {
+                filter_predicates.push(JsonFilter::Eq {
+                    field: "tenant_id",
+                    value: tid,
+                });
+            }
+            let ext_pairs: Option<[(&str, &str); 2]> = body_for_blocking
+                .external_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|eid| [("external_id", eid), ("stream_external_id", eid)]);
+            if let Some(ref pairs) = ext_pairs {
+                filter_predicates.push(JsonFilter::OrEq { pairs });
+            }
+            let all_alerts = if filter_predicates.is_empty() {
+                db.list_limit("alerts", 5000)?
+            } else {
+                db.query_list("alerts", &filter_predicates, 5000)?
+            };
+            let mut alert_by_id: HashMap<String, Value> = HashMap::new();
+            let mut filtered_order: Vec<String> = Vec::new();
+            for a in all_alerts {
+                if let Some(aid) = a["id"].as_str().map(str::to_owned)
+                    && alert_matches_filters(&a, &body_for_blocking)
+                {
+                    filtered_order.push(aid.clone());
+                    alert_by_id.insert(aid, a);
+                }
+            }
 
-    // Compute deterministic negation-aware lexical relevance across all filtered alerts
-    let mut lexical_scores: HashMap<String, (f64, String, String)> = HashMap::new();
-    for aid in &filtered_order {
-        if let Some(alert) = alert_by_id.get(aid) {
-            let scene = build_alert_scene_text(alert);
-            let full = build_alert_search_text(alert);
-            let score = compute_lexical_relevance(&query, &scene, &full);
-            lexical_scores.insert(aid.clone(), (score, scene, full));
-        }
-    }
+            // Lazily prune ghost alert entries in ALERTS_KB_ID whose records no longer exist.
+            // Batch existence check into one SQL query instead of N per-hit DB lookups.
+            let kb_hit_ids: Vec<String> = kb_hits_for_blocking
+                .iter()
+                .filter_map(|hit| hit["document"].as_str().map(str::to_owned))
+                .filter(|aid| !alert_by_id.contains_key(aid))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let mut stale_ids: Vec<String> = Vec::new();
+            if !kb_hit_ids.is_empty() {
+                let existing: HashSet<String> = db.existing_ids("alerts", &kb_hit_ids)?;
+                for aid in kb_hit_ids {
+                    if !existing.contains(&aid) {
+                        stale_ids.push(aid);
+                    }
+                }
+            }
+            let mut kb_candidate_ids: Vec<String> = Vec::new();
+            let mut seen_ids: HashSet<String> = HashSet::new();
+            for hit in &kb_hits_for_blocking {
+                let Some(aid) = hit["document"].as_str() else {
+                    continue;
+                };
+                if alert_by_id.contains_key(aid) && seen_ids.insert(aid.to_owned()) {
+                    kb_candidate_ids.push(aid.to_owned());
+                }
+            }
+            if !stale_ids.is_empty() {
+                let store = SqliteHybridVectorStore(db.clone());
+                for stale in stale_ids {
+                    let _ = store.delete_document(ALERTS_KB_ID, &stale);
+                }
+            }
+
+            // Compute deterministic negation-aware lexical relevance across all filtered alerts.
+            // Precompute query-side analysis once instead of per candidate alert.
+            let lex_query = LexicalQuery::new(&query_for_blocking);
+            let mut lexical_scores: HashMap<String, (f64, String, String)> = HashMap::new();
+            for aid in &filtered_order {
+                if let Some(alert) = alert_by_id.get(aid) {
+                    let scene = build_alert_scene_text(alert);
+                    let full = build_alert_search_text(alert);
+                    let score =
+                        compute_lexical_relevance_normalized(&lex_query, &query_for_blocking, &scene, &full);
+                    lexical_scores.insert(aid.clone(), (score, scene, full));
+                }
+            }
+            Ok((alert_by_id, filtered_order, lexical_scores, kb_candidate_ids))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("alert search scan task failed: {e}"))??;
+    let mut alert_by_id = alert_by_id;
+    let lex_query = LexicalQuery::new(&query);
 
     // Stage 2: Optional LLM semantic rerank + polarity verification when a real LLM is available
     let rerank_model = app.pick_semantic_rerank_model();
@@ -1637,7 +1787,7 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
                 }
                 if let Some((_, _, full)) = lexical_scores.get(&aid) {
                     let norm_full = normalize_semantic_text(full);
-                    if has_explicit_polarity_contradiction(&norm_query, &norm_full) {
+                    if lex_query.has_contradiction(&norm_full) {
                         continue;
                     }
                     final_scored.push((aid, dec.score, dec.reason));

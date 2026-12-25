@@ -278,6 +278,7 @@ export function RoiEditorModal({
   // Load live snapshot when stream is running or user clicks refresh/retry
   useEffect(() => {
     let alive = true
+    const ctrl = new AbortController()
     if (!stream.running) {
       setBgLoading(false)
       setBgError('')
@@ -287,6 +288,8 @@ export function RoiEditorModal({
     setBgError('')
     request<StreamSnapshot>(
       `streams/${encodeURIComponent(stream.id)}/snapshot?include_image=1&max_width=960`,
+      undefined,
+      ctrl.signal,
     )
       .then((snap) => {
         if (!alive) return
@@ -311,7 +314,7 @@ export function RoiEditorModal({
         img.src = snap.image.startsWith('data:') ? snap.image : `data:image/jpeg;base64,${snap.image}`
       })
       .catch((err) => {
-        if (!alive) return
+        if (!alive || ctrl.signal.aborted) return
         setBgLoading(false)
         setBgError(
           `抓图失败：${err instanceof Error ? err.message : String(err)}（可重试抓图或上传本地参考帧）`,
@@ -319,6 +322,7 @@ export function RoiEditorModal({
       })
     return () => {
       alive = false
+      ctrl.abort()
     }
   }, [stream.id, stream.running, bgFetchTick])
 

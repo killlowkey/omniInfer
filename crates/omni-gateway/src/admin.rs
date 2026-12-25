@@ -919,7 +919,7 @@ pub async fn upsert(
     validate(&app, &kind, &mut v)?;
     v["created"] = json!(now());
     let _stream_guard = if kind == "streams" {
-        Some(app.stream_lock.lock().await)
+        Some(app.stream_locks.lock_for(&key).await)
     } else {
         None
     };
@@ -1003,7 +1003,7 @@ pub async fn upsert(
 pub async fn remove(State(app): State<App>, Path((kind, key)): Path<(String, String)>) -> Api {
     check_kind(&kind)?;
     let _stream_guard = if kind == "streams" {
-        Some(app.stream_lock.lock().await)
+        Some(app.stream_locks.lock_for(&key).await)
     } else {
         None
     };
@@ -1215,7 +1215,8 @@ pub(crate) async fn start_or_stop_stream(
     key: &str,
     start: bool,
 ) -> Result<Value, Error> {
-    let _guard = app.stream_lock.lock().await;
+    // Serialize per-stream state transitions without holding the global lock across worker RPCs.
+    let _guard = app.stream_locks.lock_for(key).await;
     let mut s = app.db.get("streams", key)?;
     if s["running"] == start {
         return Ok(s);
@@ -1234,9 +1235,16 @@ pub(crate) async fn start_or_stop_stream(
         } else {
             app.worker_for(&sched_spec)?
         };
-        app.post(&node, "/streams/start", &body)
-            .await
-            .map_err(Error::upstream)?;
+        // Worker `/streams/start` is non-blocking (SIP INVITE/decode happen in background), but
+        // guard against a wedged worker so a single stream cannot hang the control plane.
+        let started = tokio::time::timeout(
+            Duration::from_secs(15),
+            app.post(&node, "/streams/start", &body),
+        )
+        .await
+        .map_err(|_| Error::upstream(anyhow::anyhow!("worker stream start timed out")))?
+        .map_err(Error::upstream)?;
+        drop(started);
         s["node_id"] = node["id"].clone();
         tracing::info!(
             stream_id = %key,
@@ -1249,8 +1257,19 @@ pub(crate) async fn start_or_stop_stream(
         if let Some(node_id) = s["node_id"].as_str().filter(|id| !id.is_empty()) {
             match app.db.get("nodes", node_id) {
                 Ok(node) => {
-                    if let Err(e) = app.post(&node, "/streams/stop", &json!({"id": key})).await {
-                        tracing::warn!(stream = %key, node = %node_id, error = %e, "stream stop on node failed, forcing local stop");
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        app.post(&node, "/streams/stop", &json!({"id": key})),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(stream = %key, node = %node_id, error = %e, "stream stop on node failed, forcing local stop");
+                        }
+                        Err(_) => {
+                            tracing::warn!(stream = %key, node = %node_id, "stream stop on node timed out, forcing local stop");
+                        }
                     }
                 }
                 Err(e) => {
@@ -1373,23 +1392,44 @@ pub async fn stream_snapshot(
     let meta_only = matches!(q.get("meta_only").map(String::as_str), Some("1" | "true"));
     let mut params = Vec::new();
     if want_raw {
-        params.push("raw=true");
+        params.push("raw=true".to_owned());
     }
     if meta_only {
-        params.push("meta_only=true");
+        params.push("meta_only=true".to_owned());
+    }
+    // Pass through optional resize/skip-image hints so preview callers never download full frames.
+    if let Some(inc) = q.get("include_image").map(String::as_str) {
+        match inc {
+            "0" | "false" => params.push("include_image=false".to_owned()),
+            "1" | "true" => params.push("include_image=true".to_owned()),
+            _ => {}
+        }
+    }
+    if let Some(mw) = q.get("max_width").and_then(|v| v.parse::<u16>().ok()) {
+        params.push(format!("max_width={}", mw.min(3840)));
     }
     let path = if params.is_empty() {
         format!("/streams/{key}/snapshot")
     } else {
         format!("/streams/{key}/snapshot?{}", params.join("&"))
     };
-    match app.get(&node, &path).await {
-        Ok(resp) => Ok(Json(
-            resp.json::<Value>().await.map_err(anyhow::Error::from)?,
-        )),
-        Err(_) => Ok(Json(
+    // Snapshot must be fast even when a worker is wedged or a camera has no first frame yet.
+    let fallback = || {
+        Ok(Json(
             json!({"id": key, "running": true, "image": null, "detections": []}),
-        )),
+        ))
+    };
+    match tokio::time::timeout(Duration::from_secs(6), app.get(&node, &path)).await {
+        Ok(Ok(resp)) => match tokio::time::timeout(
+            Duration::from_secs(6),
+            resp.json::<Value>(),
+        )
+        .await
+        {
+            Ok(Ok(body)) => Ok(Json(body)),
+            _ => fallback(),
+        },
+        _ => fallback(),
     }
 }
 pub async fn stream_mjpeg(

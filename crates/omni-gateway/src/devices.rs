@@ -806,7 +806,7 @@ pub async fn bind_channels(
         }
         admin::normalize_and_validate_stream(&app, &mut stream_val)?;
         let already_running = {
-            let _guard = app.stream_lock.lock().await;
+            let _guard = app.stream_locks.lock_for(&sid).await;
             if let Ok(old) = app.db.get("streams", &sid)
                 && old["running"] == true
             {

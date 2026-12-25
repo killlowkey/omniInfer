@@ -228,7 +228,7 @@ impl App {
         expected_node: Option<&str>,
         reason: &str,
     ) {
-        let _guard = self.stream_lock.lock().await;
+        let _guard = self.stream_locks.lock_for(sid).await;
         let Ok(mut current) = self.db.get("streams", sid) else {
             return;
         };

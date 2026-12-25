@@ -428,6 +428,50 @@ async fn cluster_100k_streams_engines_and_metrics() {
     assert_eq!(page["items"].as_array().unwrap().len(), 20);
     assert!(page["total"].as_u64().unwrap() >= 100_000);
 
+    // 3b. Real persisted streams remain reachable beyond the first page
+    for idx in 0..12 {
+        app.streams.upsert(omni_scheduler::StreamEntry {
+            id: format!("page-real-{idx:02}"),
+            name: format!("Page Real {idx}"),
+            url: "synthetic".into(),
+            algorithm_id: "detector".into(),
+            pipeline_id: "security".into(),
+            engine: "onnx".into(),
+            region: "default".into(),
+            mode: "realtime".into(),
+            fps: 1.0,
+            threshold: 0.5,
+            cooldown: 10.0,
+            running: false,
+            node_id: None,
+            created: 1000 + idx,
+            persisted: true,
+            tenant_id: None,
+            external_id: None,
+        });
+    }
+    let page2: Value = client
+        .get(format!(
+            "{base}/api/v1/streams/page?page=2&page_size=5&status=stopped"
+        ))
+        .header(header::COOKIE, admin_cookie(&app))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = page2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(ids.len(), 5, "unexpected page2: {page2}");
+    assert!(ids.iter().all(|id| id.starts_with("page-real-")));
+    assert!(ids.contains(&"page-real-06"), "page2 should contain real stream beyond first 5: {ids:?}");
+    assert_eq!(page2["page"], 2);
+
     // 4. Cluster overview & Prometheus metrics
     let ov: Value = client
         .get(format!("{base}/api/v1/cluster/overview"))
@@ -3110,7 +3154,7 @@ async fn alert_semantic_search_respects_negation_and_normalized_scores() {
     assert_eq!(res["items"][0]["id"], "al_no_helmet");
     let score = res["items"][0]["search_score"].as_f64().unwrap();
     assert!(
-        score >= 0.80 && score <= 1.0,
+        (0.80..=1.0).contains(&score),
         "expected normalized 0..1 score, got {score}"
     );
 

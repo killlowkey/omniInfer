@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -47,6 +47,31 @@ use tracing::Instrument;
 
 type Api = Result<Json<Value>, Error>;
 type AppCache = Arc<RwLock<(u64, Option<HashMap<String, Value>>)>>;
+
+/// Per-stream async mutex registry so slow start/stop RPCs for one stream never block others.
+#[derive(Default)]
+pub(crate) struct StreamLocks {
+    inner: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl StreamLocks {
+    pub async fn lock_for(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let arc = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                if guard.len() > 512 {
+                    guard.retain(|_, w| w.strong_count() > 0);
+                }
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                guard.insert(key.to_owned(), Arc::downgrade(&created));
+                created
+            }
+        };
+        arc.lock_owned().await
+    }
+}
 #[derive(Debug)]
 struct Error(StatusCode, String);
 impl Error {
@@ -202,7 +227,7 @@ pub struct App {
     login_buckets: Arc<Mutex<HashMap<String, auth::Bucket>>>,
     usage_buffer: Arc<Mutex<HashMap<(String, String), AppUsageDelta>>>,
     app_cache: AppCache,
-    stream_lock: Arc<tokio::sync::Mutex<()>>,
+    stream_locks: Arc<StreamLocks>,
     bg_semaphore: Arc<Semaphore>,
     vlm_semaphore: Arc<Semaphore>,
     active_stream_pipelines: Arc<Mutex<HashSet<String>>>,
@@ -210,6 +235,7 @@ pub struct App {
     streams: ShardedStreamRegistry,
     sim_streams: ShardedStreamRegistry,
     artifacts: artifacts::ArtifactStore,
+    embed_cache: Arc<Mutex<dispatch::EmbedCache>>,
     logs: logging::LogHub,
     started_at: u64,
 }
@@ -322,7 +348,7 @@ impl App {
             login_buckets: Default::default(),
             usage_buffer: Default::default(),
             app_cache: Arc::new(RwLock::new((0, None))),
-            stream_lock: Default::default(),
+            stream_locks: Default::default(),
             bg_semaphore: Arc::new(Semaphore::new(32)),
             vlm_semaphore: Arc::new(Semaphore::new(vlm_concurrency)),
             active_stream_pipelines: Default::default(),
@@ -330,6 +356,7 @@ impl App {
             streams: ShardedStreamRegistry::new(),
             sim_streams: ShardedStreamRegistry::new(),
             artifacts,
+            embed_cache: Default::default(),
             logs,
             started_at: now(),
         };

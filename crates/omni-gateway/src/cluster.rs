@@ -745,13 +745,12 @@ pub async fn streams_page(State(app): State<App>, Query(q): Query<StreamPageQuer
     let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
     let skip = page_num.saturating_sub(1).saturating_mul(page_size);
 
-    let real_all = app.streams.page(&filter, 1, 200);
-    let real_total = real_all.total;
-
-    let mut items = Vec::with_capacity(page_size);
-    if skip < real_all.items.len() {
-        items.extend(real_all.items.into_iter().skip(skip).take(page_size));
-    }
+    // Fetch the requested real page directly (previously only page 1..200 was read, breaking
+    // pagination beyond the first 200 real streams).
+    let real_page = app.streams.page(&filter, page_num, page_size);
+    let real_total = real_page.total;
+    let real_running = real_page.running_total;
+    let mut items = real_page.items;
 
     let sim_total;
     let sim_running;
@@ -778,7 +777,7 @@ pub async fn streams_page(State(app): State<App>, Query(q): Query<StreamPageQuer
     Ok(Json(json!({
         "items": items,
         "total": real_total + sim_total,
-        "running_total": real_all.running_total + sim_running,
+        "running_total": real_running + sim_running,
         "page": page_num,
         "page_size": page_size,
         "summary": node_distribution_json(&stats),

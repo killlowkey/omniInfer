@@ -905,9 +905,19 @@ export function remove(kind: keyof Resources, id: string) {
   return request(kind + '/' + id, undefined, undefined, 'DELETE')
 }
 
-export function getStreamSnapshot(id: string, signal?: AbortSignal, raw = false) {
-  const suffix = raw ? '?raw=1' : ''
-  return request<StreamSnapshot>(`streams/${id}/snapshot${suffix}`, undefined, signal)
+export function getStreamSnapshot(
+  id: string,
+  signal?: AbortSignal,
+  raw = false,
+  opts?: { includeImage?: boolean; maxWidth?: number; metaOnly?: boolean },
+) {
+  const sp = new URLSearchParams()
+  if (raw) sp.set('raw', '1')
+  if (opts?.includeImage === false) sp.set('include_image', 'false')
+  if (opts?.maxWidth && opts.maxWidth > 0) sp.set('max_width', String(opts.maxWidth))
+  if (opts?.metaOnly) sp.set('meta_only', 'true')
+  const suffix = sp.toString() ? `?${sp.toString()}` : ''
+  return request<StreamSnapshot>(`streams/${encodeURIComponent(id)}/snapshot${suffix}`, undefined, signal)
 }
 
 export function getEngines(signal?: AbortSignal) {
@@ -1787,6 +1797,7 @@ class StreamMuxHub {
   private currentKey = ''
   private debounceTimer: number | undefined
   private retryTimer: number | undefined
+  private retryResolve: (() => void) | null = null
   private connGen = 0
 
   subscribe(opts: Omit<HubSubscriber, 'subId'>): () => void {
@@ -1845,6 +1856,9 @@ class StreamMuxHub {
       clearTimeout(this.retryTimer)
       this.retryTimer = undefined
     }
+    // Resolve any runLoop currently parked on the reconnect backoff so it exits promptly.
+    this.retryResolve?.()
+    this.retryResolve = null
     if (this.ctrl) {
       this.ctrl.abort()
       this.ctrl = null
@@ -1896,7 +1910,12 @@ class StreamMuxHub {
         }
         if (ctrl.signal.aborted || this.connGen !== gen) return
         await new Promise<void>((resolve) => {
-          this.retryTimer = window.setTimeout(resolve, 500)
+          this.retryResolve = resolve
+          this.retryTimer = window.setTimeout(() => {
+            this.retryTimer = undefined
+            this.retryResolve = null
+            resolve()
+          }, 500)
         })
       }
     }
@@ -1932,16 +1951,19 @@ export async function fetchEvidenceUrl(path: string, signal?: AbortSignal): Prom
   return url
 }
 
-export function listAlerts(params?: {
-  status?: string
-  triage_result?: string
-  stream_id?: string
-  pipeline_id?: string
-  risk_level?: string
-  q?: string
-  page?: number
-  page_size?: number
-}) {
+export function listAlerts(
+  params?: {
+    status?: string
+    triage_result?: string
+    stream_id?: string
+    pipeline_id?: string
+    risk_level?: string
+    q?: string
+    page?: number
+    page_size?: number
+  },
+  signal?: AbortSignal,
+) {
   const sp = new URLSearchParams()
   if (params?.status) sp.set('status', params.status)
   if (params?.triage_result) sp.set('triage_result', params.triage_result)
@@ -1954,11 +1976,13 @@ export function listAlerts(params?: {
   const qs = sp.toString()
   return request<{ items: AlertRecord[]; total: number; page: number; page_size: number }>(
     `alerts${qs ? `?${qs}` : ''}`,
+    undefined,
+    signal,
   )
 }
 
-export function getAlertStats() {
-  return request<AlertStats>('alerts/stats')
+export function getAlertStats(signal?: AbortSignal) {
+  return request<AlertStats>('alerts/stats', undefined, signal)
 }
 
 export function triageAlert(
@@ -1981,20 +2005,23 @@ export function batchTriageAlerts(body: {
   return request<{ ok: boolean; updated: number }>('alerts/batch-triage', body)
 }
 
-export function searchAlertsSemantic(body: {
-  query: string
-  top_k?: number
-  stream_id?: string
-  triage_result?: string
-  status?: string
-}) {
+export function searchAlertsSemantic(
+  body: {
+    query: string
+    top_k?: number
+    stream_id?: string
+    triage_result?: string
+    status?: string
+  },
+  signal?: AbortSignal,
+) {
   return request<{
     query: string
     search_mode?: 'llm_rerank' | 'lexical_hybrid'
     rerank_model?: string | null
     total: number
     items: AlertRecord[]
-  }>('alerts/search', body)
+  }>('alerts/search', body, signal)
 }
 
 export function listFeedbackSamples(params?: {

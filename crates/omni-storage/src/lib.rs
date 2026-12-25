@@ -7,7 +7,9 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-const READER_POOL_SIZE: usize = 4;
+const READER_POOL_SIZE: usize = 8;
+
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub trait MetadataStore: Clone + Send + Sync {
     fn get(&self, kind: &str, id: &str) -> Result<Value>;
@@ -16,8 +18,98 @@ pub trait MetadataStore: Clone + Send + Sync {
     fn delete(&self, kind: &str, id: &str) -> Result<bool>;
 }
 
+/// Structured JSON field predicate for indexed resource queries.
+pub enum JsonFilter<'a> {
+    /// `json_extract(body, '$.field') = value`
+    Eq { field: &'a str, value: &'a str },
+    /// OR across multiple field/value pairs (e.g. external_id or stream_external_id).
+    OrEq { pairs: &'a [(&'a str, &'a str)] },
+}
+
+fn validate_json_field(field: &str) -> Result<()> {
+    ensure!(
+        !field.is_empty()
+            && field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "invalid json field name"
+    );
+    Ok(())
+}
+
+fn validate_json_path(path: &str) -> Result<()> {
+    ensure!(
+        !path.is_empty()
+            && path.len() <= 128
+            && path.split('.').all(|seg| {
+                !seg.is_empty()
+                    && seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }),
+        "invalid json path"
+    );
+    Ok(())
+}
+
+fn sqlite_value_to_json(v: rusqlite::types::Value) -> Value {
+    use rusqlite::types::Value as SqlValue;
+    match v {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(i) => Value::from(i),
+        SqlValue::Real(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        SqlValue::Text(s) => Value::String(s),
+        SqlValue::Blob(b) => Value::Array(b.into_iter().map(Value::from).collect::<Vec<_>>()),
+    }
+}
+
+fn sql_string(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn build_where(
+    kind: &str,
+    filters: &[JsonFilter<'_>],
+    params: &mut Vec<String>,
+) -> Result<String> {
+    let mut sql = format!("kind={}", sql_string(kind));
+    for filter in filters {
+        match filter {
+            JsonFilter::Eq { field, value } => {
+                validate_json_field(field)?;
+                params.push((*value).to_owned());
+                sql.push_str(&format!(
+                    " AND json_extract(body, '$.{field}')=?{}",
+                    params.len()
+                ));
+            }
+            JsonFilter::OrEq { pairs } => {
+                if pairs.is_empty() {
+                    continue;
+                }
+                let mut clauses = Vec::with_capacity(pairs.len());
+                for (field, value) in *pairs {
+                    validate_json_field(field)?;
+                    params.push((*value).to_owned());
+                    clauses.push(format!(
+                        "json_extract(body, '$.{field}')=?{}",
+                        params.len()
+                    ));
+                }
+                sql.push_str(" AND (");
+                sql.push_str(&clauses.join(" OR "));
+                sql.push(')');
+            }
+        }
+    }
+    Ok(sql)
+}
+
 #[derive(Clone)]
 pub struct Sqlite {
+    instance_id: u64,
     writer: Arc<Mutex<Connection>>,
     readers: Arc<Vec<Mutex<Connection>>>,
     reader_idx: Arc<AtomicUsize>,
@@ -58,6 +150,14 @@ impl Sqlite {
         if user_version < 2 {
             db.execute_batch(include_str!("../migrations/002.sql"))?;
         }
+        let user_version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version < 3 {
+            db.execute_batch(include_str!("../migrations/003.sql"))?;
+        }
+        // Ensure WAL + relaxed sync for write-heavy pipelines even when the schema already existed.
+        let _ = db.execute_batch(
+            "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;",
+        );
 
         let mut readers = Vec::new();
         if !is_memory_path(path) {
@@ -68,18 +168,26 @@ impl Sqlite {
             for _ in 0..READER_POOL_SIZE {
                 if let Ok(rc) = Connection::open_with_flags(path, flags) {
                     let _ = rc.busy_timeout(std::time::Duration::from_millis(5000));
-                    let _ = rc.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-8000;");
+                    let _ = rc.execute_batch(
+                        "PRAGMA query_only=ON; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;",
+                    );
                     readers.push(Mutex::new(rc));
                 }
             }
         }
 
         Ok(Self {
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             writer: Arc::new(Mutex::new(db)),
             readers: Arc::new(readers),
             reader_idx: Arc::new(AtomicUsize::new(0)),
             counters: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    /// Unique identity for this open database handle (used by upper-layer query caches).
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// Runs a read-only query on a pooled WAL reader connection when backed by disk,
@@ -92,8 +200,16 @@ impl Sqlite {
                 .map_err(|_| anyhow::anyhow!("storage unavailable"))?;
             return f(&db);
         }
-        let idx = self.reader_idx.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        let db = self.readers[idx]
+        let len = self.readers.len();
+        let start = self.reader_idx.fetch_add(1, Ordering::Relaxed) % len;
+        // Prefer an idle reader instead of queueing behind one that is busy with a slow query.
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if let Ok(db) = self.readers[idx].try_lock() {
+                return f(&db);
+            }
+        }
+        let db = self.readers[start]
             .lock()
             .map_err(|_| anyhow::anyhow!("storage reader unavailable"))?;
         f(&db)
@@ -116,23 +232,163 @@ impl Sqlite {
         })
     }
 
+    /// Queries up to `limit` latest resources matching JSON field filters in a single SQL statement.
+    pub fn query_list(
+        &self,
+        kind: &str,
+        filters: &[JsonFilter<'_>],
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let mut params = Vec::new();
+        let where_sql = build_where(kind, filters, &mut params)?;
+        let limit_idx = params.len() + 1;
+        params.push(limit.to_string());
+        let sql = format!(
+            "SELECT body FROM resources WHERE {where_sql} ORDER BY rowid DESC LIMIT ?{limit_idx}"
+        );
+        self.with_read(|db| {
+            let mut stmt = db.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(params.iter()),
+                |r| r.get::<_, String>(0),
+            )?;
+            let mut out = Vec::new();
+            for raw in rows {
+                out.push(serde_json::from_str(&raw?)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Projects only selected JSON paths from the newest `limit` rows of `kind` (optionally
+    /// filtered by an equality field), avoiding parsing large nested payloads such as images.
+    pub fn project_rows(
+        &self,
+        kind: &str,
+        paths: &[&str],
+        filter: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Vec<Value>>> {
+        ensure!(!paths.is_empty(), "at least one projection path is required");
+        for p in paths {
+            validate_json_path(p)?;
+        }
+        let mut cols = Vec::with_capacity(paths.len());
+        for p in paths {
+            cols.push(format!("json_extract(body, '$.{p}')"));
+        }
+        let mut sql = format!(
+            "SELECT {} FROM resources WHERE kind={}",
+            cols.join(", "),
+            sql_string(kind)
+        );
+        let mut params: Vec<String> = Vec::new();
+        if let Some((field, value)) = filter {
+            validate_json_field(field)?;
+            params.push(value.to_owned());
+            sql.push_str(&format!(" AND json_extract(body, '$.{field}')=?1"));
+        }
+        let limit_idx = params.len() + 1;
+        sql.push_str(&format!(" ORDER BY rowid DESC LIMIT ?{limit_idx}"));
+        params.push(limit.to_string());
+        self.with_read(|db| {
+            let mut stmt = db.prepare(&sql)?;
+            let col_count = paths.len();
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(params.iter()),
+                |r| {
+                    let mut row = Vec::with_capacity(col_count);
+                    for i in 0..col_count {
+                        row.push(sqlite_value_to_json(r.get::<_, rusqlite::types::Value>(i)?));
+                    }
+                    Ok(row)
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Paginated indexed query with total count, ordered by newest row first.
+    pub fn query_page(
+        &self,
+        kind: &str,
+        filters: &[JsonFilter<'_>],
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, usize)> {
+        let mut params = Vec::new();
+        let where_sql = build_where(kind, filters, &mut params)?;
+        let count_sql = format!("SELECT COUNT(*) FROM resources WHERE {where_sql}");
+        let limit_idx = params.len() + 1;
+        let offset_idx = params.len() + 2;
+        let page_sql = format!(
+            "SELECT body FROM resources WHERE {where_sql} ORDER BY rowid DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+        self.with_read(|db| {
+            let total: i64 = db.query_row(
+                &count_sql,
+                rusqlite::params_from_iter(params.iter()),
+                |r| r.get(0),
+            )?;
+            let mut page_params: Vec<String> = params.clone();
+            page_params.push(limit.to_string());
+            page_params.push(offset.to_string());
+            let mut stmt = db.prepare(&page_sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(page_params.iter()),
+                |r| r.get::<_, String>(0),
+            )?;
+            let mut out = Vec::new();
+            for raw in rows {
+                out.push(serde_json::from_str(&raw?)?);
+            }
+            Ok((out, total.max(0) as usize))
+        })
+    }
+
     /// Indexed JSON field lookup (e.g. `find_by_json_eq("devices", "gb_device_id", gid)`).
     pub fn find_by_json_eq(&self, kind: &str, field: &str, value: &str) -> Result<Vec<Value>> {
-        ensure!(
-            !field.is_empty()
-                && field
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-            "invalid json field name"
-        );
-        let path = format!("$.{field}");
+        validate_json_field(field)?;
         self.with_read(|db| {
-            let mut stmt = db.prepare(
-                "SELECT body FROM resources WHERE kind=?1 AND json_extract(body, ?2)=?3 ORDER BY rowid DESC",
-            )?;
-            let rows = stmt.query_map(params![kind, path, value], |r| r.get::<_, String>(0))?;
+            // Interpolate the validated field name as a SQL literal so SQLite can use the
+            // partial expression indexes (`json_extract(body, '$.field')`).
+            let sql = format!(
+                "SELECT body FROM resources WHERE kind={} AND json_extract(body, '$.{field}')=?1 ORDER BY rowid DESC",
+                sql_string(kind)
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let rows = stmt.query_map(params![value], |r| r.get::<_, String>(0))?;
             rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
         })
+    }
+
+    /// Returns which of `ids` exist for `kind` in a single indexed query (chunked to stay
+    /// under SQLite's parameter limit).
+    pub fn existing_ids(&self, kind: &str, ids: &[String]) -> Result<std::collections::HashSet<String>> {
+        use std::collections::HashSet;
+        let mut found = HashSet::with_capacity(ids.len());
+        for chunk in ids.chunks(400) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT id FROM resources WHERE kind={} AND id IN ({placeholders})",
+                sql_string(kind)
+            );
+            self.with_read(|db| {
+                let mut stmt = db.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for row in rows {
+                    found.insert(row?);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(found)
     }
 
     pub fn count_kind(&self, kind: &str) -> Result<usize> {
@@ -191,20 +447,13 @@ impl Sqlite {
     }
 
     pub fn count_by_json_eq(&self, kind: &str, field: &str, value: &str) -> Result<usize> {
-        ensure!(
-            !field.is_empty()
-                && field
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-            "invalid json field name"
-        );
-        let path = format!("$.{field}");
+        validate_json_field(field)?;
         self.with_read(|db| {
-            let n: i64 = db.query_row(
-                "SELECT count(*) FROM resources WHERE kind=?1 AND json_extract(body, ?2)=?3",
-                params![kind, path, value],
-                |r| r.get(0),
-            )?;
+            let sql = format!(
+                "SELECT count(*) FROM resources WHERE kind={} AND json_extract(body, '$.{field}')=?1",
+                sql_string(kind)
+            );
+            let n: i64 = db.query_row(&sql, params![value], |r| r.get(0))?;
             Ok(n.max(0) as usize)
         })
     }
@@ -680,6 +929,50 @@ fn restartable_schema_counters_and_json_index() {
         .unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0]["id"], "gb-1");
+
+    // Indexed multi-filter query, pagination, projection, and batch existence check.
+    for i in 0..5 {
+        db.put(
+            "alerts",
+            &serde_json::json!({"id":format!("a{i}"),"status":if i % 2 == 0 {"pending"} else {"confirmed"},"nested":{"score":i}}),
+        )
+        .unwrap();
+    }
+    let pending = db
+        .query_list(
+            "alerts",
+            &[JsonFilter::Eq {
+                field: "status",
+                value: "pending",
+            }],
+            10,
+        )
+        .unwrap();
+    assert_eq!(pending.len(), 3);
+    let (page, total) = db
+        .query_page(
+            "alerts",
+            &[JsonFilter::Eq {
+                field: "status",
+                value: "pending",
+            }],
+            2,
+            1,
+        )
+        .unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0]["id"], "a2");
+    let projected = db
+        .project_rows("alerts", &["status", "nested.score"], None, 10)
+        .unwrap();
+    assert_eq!(projected.len(), 5);
+    assert_eq!(projected[0][1], 4);
+    let existing = db
+        .existing_ids("alerts", &["a0".into(), "missing".into()])
+        .unwrap();
+    assert!(existing.contains("a0"));
+    assert!(!existing.contains("missing"));
 }
 
 #[test]

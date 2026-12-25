@@ -1,6 +1,38 @@
 use super::*;
 use omni_scheduler::{LocalPoolScheduler, SchedulerBackend};
+use std::collections::VecDeque;
 use std::fmt;
+
+/// Bounded FIFO cache for remote embedding vectors keyed by `model\0text`.
+/// Repeated KB queries / alert searches with an embedding model avoid a worker round-trip.
+#[derive(Default)]
+pub(crate) struct EmbedCache {
+    entries: HashMap<String, Vec<f32>>,
+    order: VecDeque<String>,
+}
+
+impl EmbedCache {
+    const MAX_ENTRIES: usize = 512;
+
+    fn get(&self, key: &str) -> Option<Vec<f32>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, vector: Vec<f32>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while self.order.len() >= Self::MAX_ENTRIES {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, vector);
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct WorkerHttpError {
@@ -326,16 +358,62 @@ impl App {
         if let Some(mid) = model.filter(|s| !s.is_empty()) {
             let spec = self.db.get("models", mid)?;
             self.ensure_model_enabled(&spec)?;
-            let mut out = vec![];
-            for batch in texts.chunks(64) {
-                let r = self
-                    .call(&spec, "/embed", json!({"model":spec,"input":batch}))
-                    .await?;
-                let vectors: Vec<Vec<f32>> = serde_json::from_value(r["vectors"].clone())?;
-                ensure!(vectors.len() == batch.len(), "embedding count mismatch");
-                out.extend(vectors);
+            let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+            let mut missing: Vec<(usize, String)> = Vec::new();
+            for (idx, text) in texts.iter().enumerate() {
+                let key = format!("{mid}\0{text}");
+                let cached = self
+                    .embed_cache
+                    .lock()
+                    .ok()
+                    .and_then(|cache| cache.get(&key));
+                if let Some(vec) = cached {
+                    out[idx] = Some(vec);
+                } else {
+                    missing.push((idx, text.clone()));
+                }
             }
-            return Ok(out);
+            if !missing.is_empty() {
+                // Preserve input order for batches while deduplicating identical texts.
+                let mut pending: Vec<String> = Vec::new();
+                let mut seen = HashSet::<String>::new();
+                for (_, text) in &missing {
+                    if seen.insert(text.clone()) {
+                        pending.push(text.clone());
+                    }
+                }
+                let mut fetched: HashMap<String, Vec<f32>> = HashMap::new();
+                for batch in pending.chunks(64) {
+                    let r = self
+                        .call(
+                            &spec,
+                            "/embed",
+                            json!({"model":spec,"input":batch}),
+                        )
+                        .await?;
+                    let vectors: Vec<Vec<f32>> =
+                        serde_json::from_value(r["vectors"].clone())?;
+                    ensure!(vectors.len() == batch.len(), "embedding count mismatch");
+                    for (text, vec) in batch.iter().zip(vectors) {
+                        if let Ok(mut cache) = self.embed_cache.lock() {
+                            cache.insert(format!("{mid}\0{text}"), vec.clone());
+                        }
+                        fetched.insert(text.clone(), vec);
+                    }
+                }
+                for (idx, text) in missing {
+                    out[idx] = Some(
+                        fetched
+                            .get(&text)
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("missing embedding vector"))?,
+                    );
+                }
+            }
+            return out
+                .into_iter()
+                .map(|v| v.ok_or_else(|| anyhow::anyhow!("missing embedding vector")))
+                .collect();
         }
         Ok(texts.iter().map(|t| omni_kb::local_vector(t)).collect())
     }

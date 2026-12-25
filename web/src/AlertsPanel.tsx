@@ -259,6 +259,10 @@ export default function AlertsPanel() {
   const [semanticQuery, setSemanticQuery] = useState('')
   const [semanticActive, setSemanticActive] = useState(false)
   const [semanticMode, setSemanticMode] = useState<'llm_rerank' | 'lexical_hybrid' | null>(null)
+  const semanticActiveRef = useRef(false)
+  const semanticQueryRef = useRef('')
+  semanticActiveRef.current = semanticActive
+  semanticQueryRef.current = semanticQuery
 
   // Detail drawer & triage form
   const [selected, setSelected] = useState<AlertRecord | null>(null)
@@ -286,6 +290,7 @@ export default function AlertsPanel() {
   const listTopRef = useRef<HTMLDivElement>(null)
   const reqSeqRef = useRef(0)
   const statsSeqRef = useRef(0)
+  const statsAbortRef = useRef<AbortController | null>(null)
   const drawerSessionRef = useRef(0)
   const selectedIdRef = useRef<string | null>(null)
   const deepLinkHandledRef = useRef(false)
@@ -348,35 +353,51 @@ export default function AlertsPanel() {
 
   const refreshStatsOnly = useCallback(async () => {
     const seq = ++statsSeqRef.current
+    statsAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    statsAbortRef.current = ctrl
     setStatsLoading(true)
     try {
-      const nextStats = await getAlertStats()
+      const nextStats = await getAlertStats(ctrl.signal)
       if (seq !== statsSeqRef.current) return
       setStats(nextStats)
       setStatsError('')
     } catch (e) {
-      if (seq !== statsSeqRef.current) return
+      if (seq !== statsSeqRef.current || ctrl.signal.aborted) return
       setStatsError(e instanceof Error ? e.message : '加载告警统计失败')
     } finally {
       if (seq === statsSeqRef.current) setStatsLoading(false)
     }
   }, [])
 
+  // Abort list requests when query/filters/page change or the component unmounts.
+  const listAbortRef = useRef<AbortController | null>(null)
+  const abortListRequest = useCallback(() => {
+    listAbortRef.current?.abort()
+    listAbortRef.current = null
+  }, [])
+
   const loadStandardList = useCallback(async () => {
     const queryKey = `standard|${page}|${pageSize}|${statusFilter}|${triageFilter}|${streamFilter}`
     const seq = ++reqSeqRef.current
+    abortListRequest()
+    const ctrl = new AbortController()
+    listAbortRef.current = ctrl
     setCheckedIds(new Set())
     setLoading(true)
     setListError('')
     setResultMeta({ status: 'loading', queryKey, reqSeq: seq })
     try {
-      const listRes = await listAlerts({
-        status: statusFilter || undefined,
-        triage_result: triageFilter || undefined,
-        stream_id: streamFilter || undefined,
-        page,
-        page_size: pageSize,
-      })
+      const listRes = await listAlerts(
+        {
+          status: statusFilter || undefined,
+          triage_result: triageFilter || undefined,
+          stream_id: streamFilter || undefined,
+          page,
+          page_size: pageSize,
+        },
+        ctrl.signal,
+      )
       if (seq !== reqSeqRef.current) return
       setItems(listRes.items)
       setTotal(listRes.total)
@@ -384,7 +405,7 @@ export default function AlertsPanel() {
       setCheckedIds(new Set())
       setResultMeta({ status: 'success', queryKey, reqSeq: seq })
     } catch (e) {
-      if (seq !== reqSeqRef.current) return
+      if (seq !== reqSeqRef.current || ctrl.signal.aborted) return
       const msg = e instanceof Error ? e.message : '加载告警列表失败'
       setItems([])
       setTotal(0)
@@ -395,7 +416,7 @@ export default function AlertsPanel() {
     } finally {
       if (seq === reqSeqRef.current) setLoading(false)
     }
-  }, [statusFilter, triageFilter, streamFilter, page, pageSize, notice])
+  }, [statusFilter, triageFilter, streamFilter, page, pageSize, notice, abortListRequest])
 
   const loadSemanticList = useCallback(
     async (queryText: string) => {
@@ -407,18 +428,24 @@ export default function AlertsPanel() {
       }
       const queryKey = `semantic|${q}|${statusFilter}|${triageFilter}|${streamFilter}`
       const seq = ++reqSeqRef.current
+      abortListRequest()
+      const ctrl = new AbortController()
+      listAbortRef.current = ctrl
       setCheckedIds(new Set())
       setLoading(true)
       setListError('')
       setResultMeta({ status: 'loading', queryKey, reqSeq: seq })
       try {
-        const res = await searchAlertsSemantic({
-          query: q,
-          top_k: 48,
-          stream_id: streamFilter || undefined,
-          triage_result: triageFilter || undefined,
-          status: statusFilter || undefined,
-        })
+        const res = await searchAlertsSemantic(
+          {
+            query: q,
+            top_k: 48,
+            stream_id: streamFilter || undefined,
+            triage_result: triageFilter || undefined,
+            status: statusFilter || undefined,
+          },
+          ctrl.signal,
+        )
         if (seq !== reqSeqRef.current) return
         setItems(res.items)
         setTotal(res.total)
@@ -427,7 +454,7 @@ export default function AlertsPanel() {
         setCheckedIds(new Set())
         setResultMeta({ status: 'success', queryKey, reqSeq: seq })
       } catch (err) {
-        if (seq !== reqSeqRef.current) return
+        if (seq !== reqSeqRef.current || ctrl.signal.aborted) return
         const msg = err instanceof Error ? err.message : '语义检索失败'
         setItems([])
         setTotal(0)
@@ -440,7 +467,15 @@ export default function AlertsPanel() {
         if (seq === reqSeqRef.current) setLoading(false)
       }
     },
-    [streamFilter, triageFilter, statusFilter, notice],
+    [streamFilter, triageFilter, statusFilter, notice, abortListRequest],
+  )
+
+  useEffect(
+    () => () => {
+      abortListRequest()
+      statsAbortRef.current?.abort()
+    },
+    [abortListRequest],
   )
 
   const loadCurrentList = useCallback(() => {
