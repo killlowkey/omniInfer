@@ -112,10 +112,11 @@ impl Sqlite {
 
     pub fn count_kind(&self, kind: &str) -> Result<usize> {
         self.with_read(|db| {
-            let n: i64 =
-                db.query_row("SELECT count(*) FROM resources WHERE kind=?1", [kind], |r| {
-                    r.get(0)
-                })?;
+            let n: i64 = db.query_row(
+                "SELECT count(*) FROM resources WHERE kind=?1",
+                [kind],
+                |r| r.get(0),
+            )?;
             Ok(n.max(0) as usize)
         })
     }

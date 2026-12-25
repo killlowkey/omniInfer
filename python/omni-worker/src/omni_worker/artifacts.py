@@ -6,7 +6,6 @@ import logging
 import secrets
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import httpx
 
@@ -142,6 +141,17 @@ class ArtifactSyncer:
                     await asyncio.to_thread(registry.reload)
 
             self.synced_version = max(self.synced_version, version)
+            if updated_weights or updated_plugins:
+                logging.getLogger(__name__).info(
+                    "artifact sync completed",
+                    extra={
+                        "omni_fields": {
+                            "version": self.synced_version,
+                            "updated_weights": len(updated_weights),
+                            "updated_plugins": len(updated_plugins),
+                        }
+                    },
+                )
             result: Data = {
                 "synced": True,
                 "version": self.synced_version,

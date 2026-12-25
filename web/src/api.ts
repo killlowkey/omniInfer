@@ -496,10 +496,12 @@ export function setToken(key: string) {
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  requestId?: string
+  constructor(status: number, message: string, requestId?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.requestId = requestId
   }
 }
 
@@ -521,14 +523,20 @@ export async function request<T>(
   const text = await response.text()
   if (!response.ok) {
     let error: string | undefined
+    let reqId = response.headers.get('x-request-id') ?? undefined
     try {
-      error = JSON.parse(text).error?.message
+      const parsed = JSON.parse(text)
+      error = parsed.error?.message
+      if (!reqId && typeof parsed.error?.request_id === 'string') {
+        reqId = parsed.error.request_id
+      }
     } catch {
       error = text.slice(0, 240)
     }
     throw new ApiError(
       response.status,
       response.status === 401 ? '认证失败，请检查管理密钥' : error || response.statusText,
+      reqId,
     )
   }
   return JSON.parse(text)
@@ -952,6 +960,120 @@ export async function load(signal: AbortSignal): Promise<Data> {
     'metrics',
   ] as const
   return loadSlice(keys, signal)
+}
+
+export type SystemLogEntry = {
+  seq: number
+  ts_ms: number
+  ts: string
+  level: string
+  service: string
+  target: string
+  request_id?: string
+  message: string
+  fields?: Record<string, unknown>
+}
+
+export type SystemLogsResponse = {
+  entries: SystemLogEntry[]
+  total: number
+  sources: string[]
+  filter: string
+  format: string
+  file?: string | null
+  warnings: string[]
+}
+
+export type LogLevelResponse = {
+  filter: string
+  format: string
+  file?: string | null
+  buffer_size: number
+  workers: {
+    id: string
+    level?: string
+    format?: string
+    file?: string | null
+    error?: string
+  }[]
+}
+
+export function getSystemLogs(
+  params: {
+    source?: string
+    level?: string
+    request_id?: string
+    target?: string
+    q?: string
+    since?: number
+    limit?: number
+  },
+  signal?: AbortSignal,
+) {
+  const qs = new URLSearchParams()
+  if (params.source) qs.set('source', params.source)
+  if (params.level) qs.set('level', params.level)
+  if (params.request_id) qs.set('request_id', params.request_id)
+  if (params.target) qs.set('target', params.target)
+  if (params.q) qs.set('q', params.q)
+  if (params.since !== undefined) qs.set('since', String(params.since))
+  if (params.limit !== undefined) qs.set('limit', String(params.limit))
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return request<SystemLogsResponse>(`logs${suffix}`, undefined, signal)
+}
+
+export function getLogLevel(signal?: AbortSignal) {
+  return request<LogLevelResponse>('logs/level', undefined, signal)
+}
+
+export function setLogLevel(directive: string, apply_workers = true) {
+  return request<{
+    filter: string
+    workers: { id: string; level: string; ok: boolean }[]
+    warnings: string[]
+  }>('logs/level', { directive, apply_workers }, undefined, 'PUT')
+}
+
+export function getDiagnostics(signal?: AbortSignal) {
+  return request<Record<string, unknown>>('diagnostics', undefined, signal)
+}
+
+export async function streamSystemLogs(
+  params: { level?: string; request_id?: string; q?: string },
+  signal: AbortSignal,
+  receive: (entry: SystemLogEntry) => void,
+  opened: () => void,
+) {
+  const qs = new URLSearchParams()
+  if (params.level) qs.set('level', params.level)
+  if (params.request_id) qs.set('request_id', params.request_id)
+  if (params.q) qs.set('q', params.q)
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  const res = await fetch(`/api/v1/logs/stream${suffix}`, {
+    headers: { Authorization: 'Bearer ' + token },
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    throw new ApiError(res.status, res.statusText || 'Log SSE connection failed')
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  opened()
+  let buf = ''
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) return
+    const lines = (buf + value).split('\n')
+    buf = lines.pop()!
+    for (const line of lines) {
+      if (line.startsWith('data:')) {
+        try {
+          receive(JSON.parse(line.slice(5)) as SystemLogEntry)
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      }
+    }
+  }
 }
 
 export async function eventStream(

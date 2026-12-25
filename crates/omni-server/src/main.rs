@@ -1,6 +1,5 @@
 use anyhow::ensure;
-use omni_gateway::App;
-use tracing_subscriber::{EnvFilter, fmt};
+use omni_gateway::{App, logging};
 
 fn config(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
@@ -28,9 +27,7 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info"));
-    fmt().with_env_filter(filter).compact().init();
+    let logs = logging::init_from_env()?;
 
     let bind = config("OMNI_BIND", "127.0.0.1:8080");
     let address: std::net::SocketAddr = bind.parse()?;
@@ -42,12 +39,27 @@ async fn main() -> anyhow::Result<()> {
         address.ip().is_loopback() || (admin.len() >= 24 && worker.len() >= 24),
         "set non-default OMNI_ADMIN_KEY and OMNI_WORKER_TOKEN (24+ characters)"
     );
-    let app = App::new(&config("OMNI_DB", "omni.sqlite"), admin, worker)?;
+    let db_path = config("OMNI_DB", "omni.sqlite");
+    let web_dir = config("OMNI_WEB", "web/dist");
+    let app = App::new_with_logs(&db_path, admin, worker, logs.clone())?;
     let listener = tokio::net::TcpListener::bind(address).await?;
-    tracing::info!(%address, "OmniInfer control plane listening");
-    axum::serve(listener, app.clone().router(&config("OMNI_WEB", "web/dist")))
+    tracing::info!(
+        %address,
+        db = %db_path,
+        log_filter = %logs.current_filter(),
+        log_format = %logs.format().as_str(),
+        log_file = %logs
+            .file_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "stdout-only".into()),
+        "OmniInfer control plane listening"
+    );
+    axum::serve(listener, app.clone().router(&web_dir))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
-    let _ = app.flush_counters();
+    tracing::info!("OmniInfer control plane shutting down");
+    if let Err(e) = app.flush_counters() {
+        tracing::warn!(error = %e, "failed to flush counters during shutdown");
+    }
     Ok(())
 }

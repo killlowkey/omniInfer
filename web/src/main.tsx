@@ -16,6 +16,7 @@ import {
   Monitor,
   Moon,
   RefreshCw,
+  ScrollText,
   Search,
   Server,
   Sparkles,
@@ -52,6 +53,7 @@ import Catalog from './Catalog'
 import Knowledge from './Knowledge'
 import { Nodes, Streams } from './Operations'
 import Platform from './Platform'
+import SystemLogs from './SystemLogs'
 import './style.css'
 
 const Flows = lazy(() => import('./Flows'))
@@ -66,6 +68,7 @@ type PageId =
   | 'knowledge'
   | 'platform'
   | 'nodes'
+  | 'logs'
 
 const PAGE_META: Record<
   PageId,
@@ -80,13 +83,14 @@ const PAGE_META: Record<
   knowledge: { title: '知识库', group: '资产中心', icon: BookOpen },
   platform: { title: '开放平台', group: '平台与算力', icon: Cable },
   nodes: { title: '集群算力', group: '平台与算力', icon: Server },
+  logs: { title: '系统日志', group: '平台与算力', icon: ScrollText },
 }
 
 const NAV_GROUPS: { label: string; items: PageId[] }[] = [
   { label: '工作台', items: ['overview', 'playground'] },
   { label: '编排与视觉', items: ['pipelines', 'streams'] },
   { label: '资产中心', items: ['models', 'algorithms', 'knowledge'] },
-  { label: '平台与算力', items: ['platform', 'nodes'] },
+  { label: '平台与算力', items: ['platform', 'nodes', 'logs'] },
 ]
 
 const PAGE_IDS = Object.keys(PAGE_META) as PageId[]
@@ -149,6 +153,7 @@ function App() {
   const page: PageId = PAGE_IDS.find((id) => id === route.split('/')[0]) ?? 'overview'
   const [data, setData] = useState<Data>()
   const [error, setError] = useState('')
+  const [errorReqId, setErrorReqId] = useState<string>()
   const [authError, setAuthError] = useState(false)
   const [toast, setToast] = useState<Toast | null>(null)
   const [version, setVersion] = useState(0)
@@ -236,6 +241,7 @@ function App() {
         stopPolling()
       }
       setError(e instanceof Error ? e.message : String(e))
+      setErrorReqId(e instanceof ApiError ? e.requestId : undefined)
     }
     const syncFull = async () => {
       try {
@@ -243,6 +249,7 @@ function App() {
         if (!ctrl.signal.aborted) {
           setData(result)
           setError('')
+          setErrorReqId(undefined)
           setAuthError(false)
         }
       } catch (e) {
@@ -609,6 +616,11 @@ function App() {
               <div className="inline-alert" role="alert">
                 <AlertCircle />
                 <span className="grow">{error}</span>
+                {errorReqId && (
+                  <a className="button btn-sm mono" href={`#logs/${encodeURIComponent(errorReqId)}`}>
+                    排查 {errorReqId}
+                  </a>
+                )}
                 <button type="button" className="btn-sm" onClick={refresh}>
                   重试
                 </button>
@@ -643,6 +655,14 @@ function App() {
                       <Knowledge />
                     ) : page === 'platform' ? (
                       <Platform />
+                    ) : page === 'logs' ? (
+                      <SystemLogs
+                        initialRequestId={
+                          route.startsWith('logs/')
+                            ? decodeURIComponent(route.slice('logs/'.length))
+                            : ''
+                        }
+                      />
                     ) : (
                       <Nodes />
                     )}

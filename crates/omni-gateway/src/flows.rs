@@ -157,12 +157,15 @@ impl App {
         let p = self.db.get("pipelines", pipeline)?;
         let graph = Graph::parse(&p)?;
         let run_id = id();
+        let start = Instant::now();
+        let span = tracing::info_span!("pipeline", run_id = %run_id, pipeline_id = %pipeline);
         let executor = Executor {
             app: self,
             precomputed,
             run_id: &run_id,
         };
-        let res = graph.run(&executor, input).await;
+        let res = graph.run(&executor, input).instrument(span.clone()).await;
+        let duration_ms = start.elapsed().as_millis() as u64;
         match res {
             Ok(mut result) => {
                 let obj = result.as_object_mut().context("object")?;
@@ -184,11 +187,24 @@ impl App {
                     self.emit("alert.confirmed", persisted.clone(), None)?;
                 }
                 if persisted["filtered"] != true {
-                    self.emit("pipeline.completed", persisted, None)?;
+                    self.emit("pipeline.completed", persisted.clone(), None)?;
                 }
+                let _enter = span.enter();
+                tracing::info!(
+                    duration_ms,
+                    filtered = persisted["filtered"].as_bool().unwrap_or(false),
+                    confirmed = persisted["confirmed"].as_bool().unwrap_or(false),
+                    "pipeline run completed"
+                );
                 Ok(result)
             }
             Err(e) => {
+                let _enter = span.enter();
+                tracing::error!(
+                    duration_ms,
+                    error = %e,
+                    "pipeline run failed"
+                );
                 let fail = json!({"id":run_id,"pipeline_id":pipeline,"created":now(),"error":format!("{e:#}")});
                 self.db.put("runs", &fail)?;
                 self.emit("pipeline.failed", fail, None)?;
@@ -399,40 +415,50 @@ pub async fn job(
     let pid = field(&v, "pipeline_id")?.to_owned();
     app.db.get("pipelines", &pid)?;
     let permit = app.bg_semaphore.clone().try_acquire_owned().map_err(|_| {
+        tracing::warn!(pipeline_id = %pid, owner = %user.id, "background job rejected: concurrency limit reached");
         Error(
             StatusCode::TOO_MANY_REQUESTS,
             "too many concurrent background pipeline jobs".into(),
         )
     })?;
+    let job_id = id();
     let mut job =
-        json!({"id":id(),"owner":user.id,"status":"pending","created":now(),"pipeline_id":pid});
+        json!({"id":job_id,"owner":user.id,"status":"pending","created":now(),"pipeline_id":pid});
     app.db.put("jobs", &job)?;
     let response = job.clone();
-    tokio::spawn(async move {
-        let _permit = permit;
-        let event_name = match app
-            .run(&pid, v.get("input").cloned().unwrap_or(json!({})), None)
-            .await
-        {
-            Ok(result) => {
-                job["status"] = json!("completed");
-                job["result"] = strip_heavy_images(&result);
-                "job.completed"
-            }
-            Err(e) => {
-                job["status"] = json!("failed");
-                job["error"] = json!(format!("{e:#}"));
-                "job.failed"
-            }
-        };
-        if let Err(e) = app
-            .db
-            .put("jobs", &job)
-            .and_then(|_| app.emit(event_name, job, user.app["callback_id"].as_str()))
-        {
-            tracing::warn!(error = %e, "job audit write failed");
-        }
-    });
+    let rid = logging::current_request_id().unwrap_or_else(logging::new_request_id);
+    let span =
+        tracing::info_span!("bg_job", request_id = %rid, job_id = %job_id, pipeline_id = %pid);
+    tokio::spawn(
+        logging::CURRENT_REQUEST_ID
+            .scope(rid, async move {
+                let _permit = permit;
+                let event_name = match app
+                    .run(&pid, v.get("input").cloned().unwrap_or(json!({})), None)
+                    .await
+                {
+                    Ok(result) => {
+                        job["status"] = json!("completed");
+                        job["result"] = strip_heavy_images(&result);
+                        "job.completed"
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "background pipeline job failed");
+                        job["status"] = json!("failed");
+                        job["error"] = json!(format!("{e:#}"));
+                        "job.failed"
+                    }
+                };
+                if let Err(e) = app
+                    .db
+                    .put("jobs", &job)
+                    .and_then(|_| app.emit(event_name, job, user.app["callback_id"].as_str()))
+                {
+                    tracing::warn!(error = %e, "job audit write failed");
+                }
+            })
+            .instrument(span),
+    );
     Ok(Json(response))
 }
 pub async fn status(
@@ -452,20 +478,28 @@ pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
         return Err(anyhow::anyhow!("stream inactive").into());
     }
     let permit = app.bg_semaphore.clone().try_acquire_owned().map_err(|_| {
+        tracing::warn!(stream_id = %stream["id"], "stream trigger rejected: concurrency limit reached");
         Error(
             StatusCode::TOO_MANY_REQUESTS,
             "too many concurrent stream triggers".into(),
         )
     })?;
+    let sid = field(&stream, "id")?.to_owned();
     let pid = field(&v, "pipeline_id")?.to_owned();
     let aid = field(&stream, "algorithm_id")?.to_owned();
     app.db.count("algorithm")?;
-    app.emit("stream.triggered",json!({"stream_id":stream["id"],"pipeline_id":pid,"score":v["input"]["score"],"detections":v["input"]["detections"]}),None)?;
-    tokio::spawn(async move {
-        let _permit = permit;
-        if let Err(e) = app.run(&pid, v["input"].clone(), Some(aid)).await {
-            tracing::warn!(pipeline = %pid, error = %e, "stream pipeline failed");
-        }
-    });
+    app.emit("stream.triggered",json!({"stream_id":sid,"pipeline_id":pid,"score":v["input"]["score"],"detections":v["input"]["detections"]}),None)?;
+    let rid = logging::current_request_id().unwrap_or_else(logging::new_request_id);
+    let span = tracing::info_span!("stream_trigger", request_id = %rid, stream_id = %sid, pipeline_id = %pid);
+    tokio::spawn(
+        logging::CURRENT_REQUEST_ID
+            .scope(rid, async move {
+                let _permit = permit;
+                if let Err(e) = app.run(&pid, v["input"].clone(), Some(aid)).await {
+                    tracing::warn!(pipeline = %pid, error = %e, "stream pipeline failed");
+                }
+            })
+            .instrument(span),
+    );
     Ok(Json(json!({"ok":true})))
 }

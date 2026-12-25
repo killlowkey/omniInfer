@@ -63,6 +63,7 @@ def _prepare_env(base: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     env.setdefault("OMNI_ALLOW_PLUGIN_EDIT", "1")
     env.setdefault("OMNI_ALLOW_PRIVATE_URLS", "1")
+    env.setdefault("OMNI_LOG_DIR", str(ROOT / "logs"))
     if os.name == "nt" and not env.get("RUSTUP_TOOLCHAIN"):
         try:
             out = subprocess.check_output(
@@ -206,7 +207,12 @@ def _wait_ready(
 
 
 def _print_banner(
-    server_url: str, worker_url: str, admin_key: str, with_vite: bool, worker_ok: bool
+    server_url: str,
+    worker_url: str,
+    admin_key: str,
+    log_dir: str,
+    with_vite: bool,
+    worker_ok: bool,
 ) -> None:
     line = "─" * 58
     print(f"\n{line}", flush=True)
@@ -221,6 +227,8 @@ def _print_banner(
     )
     print(f"  OpenAPI 文档      : {server_url}/openapi.json", flush=True)
     print(f"  本地管理密钥      : {admin_key}", flush=True)
+    if log_dir:
+        print(f"  系统日志目录      : {log_dir}", flush=True)
     print(f"{line}", flush=True)
     print("  按 Ctrl+C 优雅停止全部服务\n", flush=True)
 
@@ -266,7 +274,14 @@ def cmd_run(with_vite: bool = False) -> None:
         with services(env, with_vite=with_vite) as processes:
             server_ok, worker_ok = _wait_ready(server_url, admin_key, processes)
             if server_ok:
-                _print_banner(server_url, worker_url, admin_key, with_vite, worker_ok)
+                _print_banner(
+                    server_url,
+                    worker_url,
+                    admin_key,
+                    env.get("OMNI_LOG_DIR", ""),
+                    with_vite,
+                    worker_ok,
+                )
             while all(p.poll() is None for p in processes):
                 time.sleep(0.8)
             sys.exit("服务进程意外退出，请检查上方日志")

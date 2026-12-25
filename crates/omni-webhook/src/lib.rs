@@ -178,6 +178,9 @@ impl Outbox {
         self.enqueue(field(&prev, "webhook_id")?, &prev["payload"])
     }
     async fn deliver(&self, sink: &impl SinkAdapter, mut d: Value) -> Result<()> {
+        let delivery_id = d["id"].as_str().unwrap_or("unknown").to_owned();
+        let webhook_id = d["webhook_id"].as_str().unwrap_or("unknown").to_owned();
+        let event_name = d["event"].as_str().unwrap_or("unknown").to_owned();
         let result = match self.db.get("webhooks", field(&d, "webhook_id")?) {
             Ok(hook) => sink.send(&hook, &d).await,
             Err(e) => Err(e),
@@ -189,12 +192,39 @@ impl Outbox {
             Ok(()) => {
                 d["status"] = json!("delivered");
                 d["error"] = Value::Null;
+                tracing::debug!(
+                    delivery_id = %delivery_id,
+                    webhook_id = %webhook_id,
+                    event = %event_name,
+                    attempt,
+                    "webhook delivered"
+                );
             }
             Err(e) => {
-                d["error"] = json!(e.to_string());
-                d["next"] = json!(now() + (1 << attempt));
+                let err_str = e.to_string();
+                let backoff = 1u64 << attempt;
+                d["error"] = json!(err_str);
+                d["next"] = json!(now() + backoff);
                 if attempt >= 4 {
                     d["status"] = json!("failed");
+                    tracing::error!(
+                        delivery_id = %delivery_id,
+                        webhook_id = %webhook_id,
+                        event = %event_name,
+                        attempt,
+                        error = %err_str,
+                        "webhook delivery permanently failed"
+                    );
+                } else {
+                    tracing::warn!(
+                        delivery_id = %delivery_id,
+                        webhook_id = %webhook_id,
+                        event = %event_name,
+                        attempt,
+                        next_retry_sec = backoff,
+                        error = %err_str,
+                        "webhook delivery failed, scheduled retry"
+                    );
                 }
             }
         }

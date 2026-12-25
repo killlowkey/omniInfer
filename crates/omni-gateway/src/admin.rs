@@ -421,11 +421,24 @@ pub async fn heartbeat(State(app): State<App>, Json(mut node): Json<Value>) -> A
     validate_slug(&key)?;
     // Internal worker heartbeats are authenticated by OMNI_WORKER_TOKEN and commonly use private/pod IPs.
     validate_url_opts(field(&node, "url")?, &["http", "https"], true)?;
-    if let Ok(old) = app.db.get("nodes", &key) {
-        node["disabled_until"] = old["disabled_until"].clone();
-    }
-    node["seen"] = json!(now());
+    let prev_seen = match app.db.get("nodes", &key) {
+        Ok(old) => {
+            node["disabled_until"] = old["disabled_until"].clone();
+            old["seen"].as_u64()
+        }
+        Err(_) => None,
+    };
+    let ts = now();
+    node["seen"] = json!(ts);
     app.db.put("nodes", &node)?;
+    if prev_seen.is_none_or(|s| ts.saturating_sub(s) > 30) {
+        tracing::info!(
+            node_id = %key,
+            url = %node["url"].as_str().unwrap_or(""),
+            zone = %node["zone"].as_str().unwrap_or("default"),
+            "worker node online"
+        );
+    }
 
     // Passively merge GB28181 live device snapshots carried in heartbeat (if any).
     if let Some(live_devs) = node["gb28181"]["devices"].as_array() {
@@ -510,8 +523,8 @@ pub async fn deploy(
     let mut spec = app.db.get("models", &key)?;
     let load = uri.path().ends_with("/load");
     if load {
-        let engine = field(&spec, "engine")?;
-        if !omni_hal::supported_cv_engines().contains(&engine) {
+        let engine = field(&spec, "engine")?.to_owned();
+        if !omni_hal::supported_cv_engines().contains(&engine.as_str()) {
             return Err(
                 anyhow::anyhow!("model engine '{engine}' is not a loadable CV runtime").into(),
             );
@@ -530,6 +543,12 @@ pub async fn deploy(
             .map_err(Error::upstream)?;
         spec["deployed_on"] = node["id"].clone();
         app.db.put("models", &spec)?;
+        tracing::info!(
+            model_id = %key,
+            node_id = %node["id"].as_str().unwrap_or(""),
+            engine = %engine,
+            "model loaded on worker"
+        );
         return Ok(Json(spec));
     }
     if let Some(n) = spec["deployed_on"].as_str() {
@@ -546,6 +565,7 @@ pub async fn deploy(
     }
     spec["deployed_on"] = Value::Null;
     app.db.put("models", &spec)?;
+    tracing::info!(model_id = %key, "model unloaded");
     Ok(Json(spec))
 }
 pub(crate) async fn start_or_stop_stream(
@@ -579,6 +599,12 @@ pub(crate) async fn start_or_stop_stream(
             .await
             .map_err(Error::upstream)?;
         s["node_id"] = node["id"].clone();
+        tracing::info!(
+            stream_id = %key,
+            node_id = %node["id"].as_str().unwrap_or(""),
+            algorithm_id = %s["algorithm_id"].as_str().unwrap_or(""),
+            "stream started"
+        );
     } else {
         if let Some(node_id) = s["node_id"].as_str().filter(|id| !id.is_empty()) {
             match app.db.get("nodes", node_id) {
@@ -593,6 +619,7 @@ pub(crate) async fn start_or_stop_stream(
             }
         }
         s["node_id"] = Value::Null;
+        tracing::info!(stream_id = %key, "stream stopped");
     }
     s["running"] = json!(start);
     app.db.put("streams", &s)?;

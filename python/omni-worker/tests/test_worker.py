@@ -622,6 +622,7 @@ def test_bugfix_regressions(client, tmp_path, monkeypatch):
 def test_zero_copy_frame_inference_and_artifact_sync(tmp_path, monkeypatch):
     import asyncio
     import hashlib
+
     from omni_worker.artifacts import ArtifactSyncer
     from omni_worker.engines import Registry
     from omni_worker.schemas import AlgorithmSpec

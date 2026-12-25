@@ -65,6 +65,10 @@ spec:
               value: "0"
             - name: OMNI_ALLOW_PLUGIN_EDIT
               value: "0"
+            - name: OMNI_LOG_LEVEL
+              value: "info,tower_http=warn"
+            - name: OMNI_LOG_FORMAT
+              value: "json"
           resources:
             requests:
               cpu: "250m"
@@ -131,6 +135,10 @@ spec:
               value: "0"
             - name: OMNI_ALLOW_PLUGIN_EDIT
               value: "0"
+            - name: OMNI_LOG_LEVEL
+              value: "INFO"
+            - name: OMNI_LOG_FORMAT
+              value: "json"
           resources:
             requests:
               cpu: "500m"

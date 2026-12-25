@@ -1237,7 +1237,10 @@ async fn reconciler_artifacts_bootstrap_and_gb28181_ingress_affinity() {
     app.db.put("nodes", &stale_node).unwrap();
     let rec2 = app.reconcile_streams().await;
     assert_eq!(rec2.stopped_stale, 1);
-    assert_eq!(app.db.get("streams", "real-cam-1").unwrap()["running"], false);
+    assert_eq!(
+        app.db.get("streams", "real-cam-1").unwrap()["running"],
+        false
+    );
 
     // 2. Pull-based artifact store: upload weight -> manifest + internal download match bytes
     let payload = b"ONNX-BINARY-PAYLOAD-1234567890".to_vec();
@@ -1333,4 +1336,184 @@ async fn reconciler_artifacts_bootstrap_and_gb28181_ingress_affinity() {
         .await
         .unwrap();
     assert_eq!(hb_ingress["gb28181_config"]["enabled"], true);
+}
+
+#[tokio::test]
+async fn logging_correlation_aggregation_level_and_diagnostics() {
+    let seen_rid = Arc::new(Mutex::new(String::new()));
+    let seen_rid_chat = seen_rid.clone();
+    let seen_level = Arc::new(Mutex::new("INFO".to_owned()));
+    let seen_level_get = seen_level.clone();
+    let seen_level_put = seen_level.clone();
+
+    let worker =
+        serve(
+            Router::new()
+                .route(
+                    "/chat",
+                    post(move |headers: axum::http::HeaderMap| {
+                        let seen = seen_rid_chat.clone();
+                        async move {
+                            if let Some(v) =
+                                headers.get("x-request-id").and_then(|h| h.to_str().ok())
+                            {
+                                *seen.lock().unwrap() = v.to_owned();
+                            }
+                            Json(json!({"text":"pong"}))
+                        }
+                    }),
+                )
+                .route(
+                    "/logs",
+                    get(|| async {
+                        Json(json!({
+                            "entries": [
+                                {
+                                    "seq": 1,
+                                    "ts_ms": 2_000_000_000_000u64,
+                                    "ts": "2033-05-18T03:33:20.000Z",
+                                    "level": "WARN",
+                                    "service": "worker:w-log",
+                                    "target": "omni_worker.streams",
+                                    "request_id": "req-trace-1",
+                                    "message": "worker stream warning"
+                                }
+                            ],
+                            "total": 1
+                        }))
+                    }),
+                )
+                .route(
+                    "/logs/level",
+                    get(move || {
+                        let lvl = seen_level_get.clone();
+                        async move {
+                            Json(json!({"level": lvl.lock().unwrap().clone(), "format": "text"}))
+                        }
+                    })
+                    .put(move |Json(body): Json<Value>| {
+                        let lvl = seen_level_put.clone();
+                        async move {
+                            if let Some(v) = body["level"].as_str() {
+                                *lvl.lock().unwrap() = v.to_owned();
+                            }
+                            Json(json!({"level": lvl.lock().unwrap().clone(), "ok": true}))
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id":"w-log","seen":now(),"url":worker,"devices":[{"name":"cpu","kind":"cpu","free_mb":0}]}),
+        )
+        .unwrap();
+    app.log_hub().record(logging::LogEntry {
+        seq: 0,
+        ts_ms: 1_900_000_000_000,
+        ts: logging::format_iso8601_utc(1_900_000_000_000),
+        level: "ERROR".into(),
+        service: "server".into(),
+        target: "omni_gateway::dispatch".into(),
+        request_id: Some("req-trace-1".into()),
+        message: "server dispatch error".into(),
+        fields: serde_json::Map::new(),
+    });
+
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Incoming X-Request-Id echoed back and propagated to worker
+    let chat_resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-api-key", "admin")
+        .header("x-request-id", "req-custom-42")
+        .json(&json!({"model":"demo","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok()),
+        Some("req-custom-42")
+    );
+    assert_eq!(seen_rid.lock().unwrap().as_str(), "req-custom-42");
+
+    // 2. Unauthorized error includes X-Request-Id header and error.request_id body field
+    let unauth = client
+        .get(format!("{base}/api/v1/logs"))
+        .header("x-request-id", "req-unauth-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok()),
+        Some("req-unauth-9")
+    );
+    let unauth_body: Value = unauth.json().await.unwrap();
+    assert_eq!(unauth_body["error"]["request_id"], "req-unauth-9");
+
+    // 3. Aggregated /api/v1/logs merges server + worker entries
+    let logs_resp: Value = client
+        .get(format!(
+            "{base}/api/v1/logs?source=all&request_id=req-trace-1"
+        ))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = logs_resp["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["service"], "worker:w-log");
+    assert_eq!(entries[1]["service"], "server");
+
+    // 4. Dynamic log level change applies to server & worker, and rejects invalid directives
+    let set_resp: Value = client
+        .put(format!("{base}/api/v1/logs/level"))
+        .bearer_auth("admin")
+        .json(&json!({"directive": "debug,tower_http=info", "apply_workers": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(set_resp["filter"], "debug,tower_http=info");
+    assert_eq!(seen_level.lock().unwrap().as_str(), "DEBUG");
+
+    let bad_level = client
+        .put(format!("{base}/api/v1/logs/level"))
+        .bearer_auth("admin")
+        .json(&json!({"directive": "   "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_level.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Diagnostics endpoint aggregates cluster state and recent warnings/errors
+    let diag: Value = client
+        .get(format!("{base}/api/v1/diagnostics"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diag["logging"]["filter"], "debug,tower_http=info");
+    assert!(diag["recent_errors"].as_array().unwrap().len() >= 2);
+    assert_eq!(diag["cluster"]["online_nodes"], 1);
 }

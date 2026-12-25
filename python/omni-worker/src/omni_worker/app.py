@@ -4,12 +4,13 @@ import logging
 import os
 import re
 import secrets
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from threading import Lock
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -31,6 +32,15 @@ from .engines import (
     weights_dir,
 )
 from .gb28181 import Gb28181Config, Gb28181Server
+from .logging_utils import (
+    current_request_id,
+    get_log_hub,
+    new_request_id,
+    redact_text,
+    request_id_var,
+    sanitize_request_id,
+    setup_logging,
+)
 from .onvif import OnvifClient, discover_onvif_devices
 from .providers import (
     LLM_ENGINES,
@@ -182,9 +192,10 @@ async def _close_control_client() -> None:
 async def send(path: str, payload: Data) -> Data:
     server = address("OMNI_SERVER_URL", "http://127.0.0.1:8080")
     client = _get_control_client()
-    response = await client.post(
-        server + path, headers={"Authorization": auth()}, json=payload
-    )
+    headers = {"Authorization": auth()}
+    if rid := current_request_id():
+        headers["X-Request-Id"] = rid
+    response = await client.post(server + path, headers=headers, json=payload)
     response.raise_for_status()
     try:
         body = response.json()
@@ -217,6 +228,8 @@ async def heartbeat(
     gb28181: Gb28181Server,
     syncer: ArtifactSyncer,
 ) -> None:
+    log = logging.getLogger(__name__)
+    connected = False
     while True:
         start = asyncio.get_running_loop().time()
         try:
@@ -241,6 +254,19 @@ async def heartbeat(
                     "gb28181": gb_payload,
                 },
             )
+            if not connected:
+                connected = True
+                log.info(
+                    "heartbeat connected to control plane",
+                    extra={
+                        "omni_fields": {
+                            "server_url": address(
+                                "OMNI_SERVER_URL", "http://127.0.0.1:8080"
+                            ),
+                            "plugins": len(registry.plugins),
+                        }
+                    },
+                )
             if isinstance(resp, dict):
                 if isinstance(resp.get("gb28181_config"), dict):
                     desired = Gb28181Config.from_dict(resp["gb28181_config"])
@@ -262,14 +288,19 @@ async def heartbeat(
                         inspect_weight=_inspect_weight,
                     )
         except Exception as exc:  # noqa: BLE001
-            logging.getLogger(__name__).warning(
-                "heartbeat failed (%s)", type(exc).__name__
+            connected = False
+            log.warning(
+                "heartbeat failed (%s): %s",
+                type(exc).__name__,
+                redact_text(str(exc)),
             )
         await asyncio.sleep(max(0, start + 5 - asyncio.get_running_loop().time()))
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    hub = setup_logging()
+    log = logging.getLogger(__name__)
     registry = Registry()
     app.state.registry = registry
     syncer = ArtifactSyncer()
@@ -280,15 +311,26 @@ async def lifespan(app: FastAPI):
         try:
             await gb28181.start()
         except OSError as exc:
-            logging.getLogger(__name__).warning(
-                "GB28181 SIP server failed to start on boot: %s", exc
-            )
+            log.warning("GB28181 SIP server failed to start on boot: %s", exc)
     streams = Streams(registry, _send_void, gb28181=gb28181)
     app.state.streams = streams
+    log.info(
+        "OmniInfer worker started",
+        extra={
+            "omni_fields": {
+                "service": hub.service,
+                "log_level": hub.level_name,
+                "log_format": hub.log_format,
+                "log_file": str(hub.log_file) if hub.log_file else "stdout-only",
+                "plugins": len(registry.plugins),
+            }
+        },
+    )
     task = asyncio.create_task(heartbeat(registry, streams, gb28181, syncer))
     try:
         yield
     finally:
+        log.info("OmniInfer worker shutting down")
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await streams.close_all()
@@ -302,58 +344,166 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
+def _is_quiet_worker_path(path: str) -> bool:
+    return (
+        path == "/health"
+        or path == "/capabilities"
+        or path.startswith("/logs")
+        or path.endswith("/snapshot")
+    )
+
+
 @app.middleware("http")
 async def protect(request: Request, call_next):
-    if not (
-        request.method == "GET" and request.url.path == "/health"
-    ) and not secrets.compare_digest(
-        request.headers.get("authorization", "").encode(), auth().encode()
-    ):
-        return JSONResponse({"detail": "unauthorized"}, status_code=401)
+    rid = sanitize_request_id(request.headers.get("x-request-id")) or new_request_id()
+    tok = request_id_var.set(rid)
+    start = time.monotonic()
+    log = logging.getLogger("omni_worker.http")
+    path = request.url.path
+    method = request.method
     try:
-        return await call_next(request)
-    except ValueError as exc:
-        logging.getLogger(__name__).warning(
-            "request %s invalid (%s)",
-            request.url.path,
-            type(exc).__name__,
-            exc_info=True,
-        )
-        return JSONResponse({"detail": str(exc) or "invalid request"}, status_code=400)
-    except (KeyError, FileNotFoundError) as exc:
-        logging.getLogger(__name__).warning(
-            "request %s not found (%s)",
-            request.url.path,
-            type(exc).__name__,
-            exc_info=True,
-        )
-        return JSONResponse({"detail": "resource not found"}, status_code=404)
-    except NotImplementedError as exc:
-        logging.getLogger(__name__).warning(
-            "request %s not implemented (%s)",
-            request.url.path,
-            type(exc).__name__,
-            exc_info=True,
-        )
-        return JSONResponse({"detail": str(exc) or "not implemented"}, status_code=501)
-    except Exception as exc:
-        logging.getLogger(__name__).warning(
-            "request %s failed (%s)",
-            request.url.path,
-            type(exc).__name__,
-            exc_info=True,
-        )
-        return JSONResponse({"detail": "worker failure"}, status_code=502)
+        if not (method == "GET" and path == "/health") and not secrets.compare_digest(
+            request.headers.get("authorization", "").encode(), auth().encode()
+        ):
+            log.warning(
+                "worker request unauthorized",
+                extra={"omni_fields": {"method": method, "path": path, "status": 401}},
+            )
+            resp: Response = JSONResponse(
+                {"detail": "unauthorized", "request_id": rid}, status_code=401
+            )
+            resp.headers["X-Request-Id"] = rid
+            return resp
+        try:
+            resp = await call_next(request)
+        except ValueError as exc:
+            log.warning(
+                "request %s invalid (%s): %s",
+                path,
+                type(exc).__name__,
+                redact_text(str(exc)),
+                exc_info=True,
+            )
+            resp = JSONResponse(
+                {"detail": str(exc) or "invalid request", "request_id": rid},
+                status_code=400,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            log.warning(
+                "request %s not found (%s)",
+                path,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            resp = JSONResponse(
+                {"detail": "resource not found", "request_id": rid}, status_code=404
+            )
+        except NotImplementedError as exc:
+            log.warning(
+                "request %s not implemented (%s)",
+                path,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            resp = JSONResponse(
+                {"detail": str(exc) or "not implemented", "request_id": rid},
+                status_code=501,
+            )
+        except Exception as exc:
+            log.exception(
+                "request %s failed (%s)",
+                path,
+                type(exc).__name__,
+            )
+            resp = JSONResponse(
+                {"detail": "worker failure", "request_id": rid}, status_code=502
+            )
+
+        resp.headers["X-Request-Id"] = rid
+        latency_ms = round((time.monotonic() - start) * 1000)
+        status = resp.status_code
+        fields = {
+            "method": method,
+            "path": path,
+            "status": status,
+            "latency_ms": latency_ms,
+        }
+        if status >= 500:
+            log.error("worker HTTP request failed", extra={"omni_fields": fields})
+        elif status >= 400:
+            log.warning("worker HTTP request rejected", extra={"omni_fields": fields})
+        elif _is_quiet_worker_path(path) and latency_ms < 1000:
+            log.debug("worker HTTP request completed", extra={"omni_fields": fields})
+        elif latency_ms >= 1000:
+            log.warning(
+                "slow worker HTTP request completed", extra={"omni_fields": fields}
+            )
+        else:
+            log.info("worker HTTP request completed", extra={"omni_fields": fields})
+        return resp
+    finally:
+        request_id_var.reset(tok)
 
 
 @app.exception_handler(RequestValidationError)
 async def invalid(_: Request, exc: RequestValidationError):
-    return JSONResponse({"detail": exc.errors()}, status_code=400)
+    rid = current_request_id()
+    body: dict[str, Any] = {"detail": exc.errors()}
+    if rid:
+        body["request_id"] = rid
+    return JSONResponse(body, status_code=400)
 
 
 @app.get("/health")
 async def health():
     return {"ok": True}
+
+
+@app.get("/logs")
+async def get_logs(
+    level: Annotated[str | None, Query()] = None,
+    target: Annotated[str | None, Query()] = None,
+    request_id: Annotated[str | None, Query()] = None,
+    q: Annotated[str | None, Query()] = None,
+    since: Annotated[int | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+):
+    hub = get_log_hub()
+    entries = hub.query(
+        level=level,
+        target=target,
+        request_id=request_id,
+        q=q,
+        since=since,
+        limit=limit,
+    )
+    return {
+        "entries": entries,
+        "total": len(entries),
+        **hub.status(),
+    }
+
+
+@app.get("/logs/level")
+async def get_log_level():
+    return get_log_hub().status()
+
+
+@app.put("/logs/level")
+async def set_log_level(body: Annotated[Data, Body()]):
+    raw = str(body.get("level") or body.get("directive") or "").strip()
+    if not raw:
+        return JSONResponse({"detail": "level is required"}, status_code=400)
+    hub = get_log_hub()
+    try:
+        updated = hub.set_level(raw)
+    except ValueError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+    logging.getLogger(__name__).info(
+        "worker log level updated dynamically",
+        extra={"omni_fields": {"level": updated}},
+    )
+    return hub.status()
 
 
 @app.get("/capabilities")
@@ -481,7 +631,7 @@ async def delete_plugin(name: str):
 
 
 @app.post("/artifacts/sync")
-async def sync_artifacts(body: Annotated[Data, Body()] = ...):
+async def sync_artifacts(body: Annotated[Data, Body()]):
     version = int(body.get("version") or 0) if isinstance(body, dict) else 0
     requested_weight = (
         str(body.get("weight") or "").strip() or None
@@ -712,6 +862,7 @@ async def gb28181_ptz(req: Gb28181PtzReq):
 
 
 def main() -> None:
+    setup_logging()
     bind = os.getenv("OMNI_WORKER_BIND")
     if bind and ":" in bind:
         host, port_s = bind.rsplit(":", 1)
@@ -720,4 +871,4 @@ def main() -> None:
     else:
         host = os.getenv("OMNI_WORKER_HOST", "127.0.0.1").strip("[]")
         port = int(os.getenv("OMNI_WORKER_PORT", "8090"))
-    uvicorn.run(app, host=host, port=port, access_log=False)
+    uvicorn.run(app, host=host, port=port, access_log=False, log_config=None)

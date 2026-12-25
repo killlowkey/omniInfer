@@ -66,18 +66,27 @@ pub async fn chat(
     let mut err_msg=String::from("upstream stream interrupted");
     let mut output_tokens=0;
     'read: while let Some(bytes)=upstream.next().await{
-    let Ok(bytes)=bytes else{failed=true;break};
+    let Ok(bytes)=bytes else{
+        tracing::warn!(model = %model, mid = %mid, "streaming chat upstream byte stream error");
+        failed=true;
+        break;
+    };
     buf.extend_from_slice(&bytes);
     while let Some(end)=buf.iter().position(|&b|b==b'\n'){
     let line=buf.drain(..=end).collect::<Vec<_>>();
     if line.iter().all(|b|b.is_ascii_whitespace()){continue;}
-    let Ok(v)=serde_json::from_slice::<Value>(&line)else{failed=true;break 'read};
+    let Ok(v)=serde_json::from_slice::<Value>(&line)else{
+        tracing::warn!(model = %model, mid = %mid, "streaming chat received malformed NDJSON chunk");
+        failed=true;
+        break 'read;
+    };
     if let Some(err)=v.get("error"){
         err_msg=err
             .as_str()
             .or_else(||err["message"].as_str())
             .map(str::to_owned)
             .unwrap_or_else(||err.to_string());
+        tracing::warn!(model = %model, mid = %mid, error = %err_msg, "streaming chat worker reported error");
         failed=true;
         break 'read;
     }
@@ -87,7 +96,11 @@ pub async fn chat(
     else{yield Ok(chunk(&model,&mid,json!({"content":text}),Value::Null));}
     }
     }
-    if buf.len()>8_388_608{failed=true;break}
+    if buf.len()>8_388_608{
+        tracing::warn!(model = %model, mid = %mid, buf_bytes = buf.len(), "streaming chat exceeded chunk buffer limit");
+        failed=true;
+        break;
+    }
     }
     if failed||!buf.iter().all(|b|b.is_ascii_whitespace()){
         if anth {

@@ -387,7 +387,10 @@ fn mixed_retrieval_and_isolation() {
 fn supports_legacy_json_and_binary_vectors() {
     use omni_storage::MetadataStore;
     let store = SqliteHybridVectorStore(Sqlite::open(":memory:").unwrap());
-    store.0.put("knowledge-bases", &json!({"id":"legacy"})).unwrap();
+    store
+        .0
+        .put("knowledge-bases", &json!({"id":"legacy"}))
+        .unwrap();
     let vec_json = serde_json::to_string(&local_vector("消防应急")).unwrap();
     store
         .0

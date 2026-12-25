@@ -21,6 +21,7 @@ from .engines import (
     validate_external_url,
 )
 from .gb28181 import Gb28181PlaySession, Gb28181Server
+from .logging_utils import stream_id_var
 from .onvif import (
     build_authenticated_rtsp_url,
     fetch_onvif_snapshot,
@@ -360,7 +361,9 @@ class Streams:
         self.gb28181 = gb28181
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.snapshots: dict[str, Data] = {}
-        self.raw_frames: dict[str, tuple[int, np.ndarray, list[Data], list[Any] | None, str, bool]] = {}
+        self.raw_frames: dict[
+            str, tuple[int, np.ndarray, list[Data], list[Any] | None, str, bool]
+        ] = {}
         self._encoded_cache: dict[tuple[str, bool], tuple[int, str]] = {}
         self.mux_streams: dict[str, Stream] = {}
         self.mux_gen: dict[str, int] = {}
@@ -596,6 +599,21 @@ class Streams:
         frames_sampled = 0
         triggers = 0
         secret_pwd = str((s.source_config or {}).get("password") or "")
+        log = logging.getLogger(__name__)
+        sid_tok = stream_id_var.set(s.id)
+        last_err_msg = ""
+        last_err_logged_at = 0.0
+        had_error = False
+        log.info(
+            "stream sampler started",
+            extra={
+                "omni_fields": {
+                    "stream_id": s.id,
+                    "engine": s.algorithm.engine,
+                    "fps": s.fps,
+                }
+            },
+        )
         try:
             while True:
                 start = asyncio.get_running_loop().time()
@@ -613,6 +631,13 @@ class Streams:
                         sampler = await asyncio.to_thread(Sampler, s, gb_session)
                     frame = await asyncio.to_thread(sampler.read_frame)
                     if frame is not None:
+                        if had_error:
+                            had_error = False
+                            last_err_msg = ""
+                            log.info(
+                                "stream sampler recovered",
+                                extra={"omni_fields": {"stream_id": s.id}},
+                            )
                         frames_sampled += 1
                         self.realtime_frames += 1
                         result = await asyncio.to_thread(
@@ -697,9 +722,9 @@ class Streams:
                                 annotated = await asyncio.to_thread(
                                     annotate_frame, frame, tracked, roi_eff, hud
                                 )
-                                trigger_input["annotated_image"] = await asyncio.to_thread(
-                                    encode, annotated, 82
-                                )
+                                trigger_input[
+                                    "annotated_image"
+                                ] = await asyncio.to_thread(encode, annotated, 82)
                             await self.send(
                                 "/internal/trigger",
                                 {
@@ -720,14 +745,37 @@ class Streams:
                     if s.id in self.snapshots:
                         self.snapshots[s.id]["error"] = err_msg
                         self.snapshots[s.id]["updated_at"] = time.time()
-                    logging.getLogger(__name__).warning(
-                        "stream %s failed (%s)", s.id, type(exc).__name__
-                    )
+                    now_mono = time.monotonic()
+                    if (
+                        err_msg != last_err_msg
+                        or (now_mono - last_err_logged_at) >= 30.0
+                    ):
+                        log.warning(
+                            "stream %s failed (%s): %s",
+                            s.id,
+                            type(exc).__name__,
+                            err_msg,
+                            extra={"omni_fields": {"stream_id": s.id}},
+                        )
+                        last_err_msg = err_msg
+                        last_err_logged_at = now_mono
+                    had_error = True
                     await asyncio.sleep(1)
                 await asyncio.sleep(
                     max(0, start + 1 / s.fps - asyncio.get_running_loop().time())
                 )
         finally:
+            log.info(
+                "stream sampler stopped",
+                extra={
+                    "omni_fields": {
+                        "stream_id": s.id,
+                        "frames_sampled": frames_sampled,
+                        "triggers": triggers,
+                    }
+                },
+            )
+            stream_id_var.reset(sid_tok)
             if sampler is not None:
                 await asyncio.shield(asyncio.to_thread(sampler.close))
             if gb_session is not None and self.gb28181 is not None:

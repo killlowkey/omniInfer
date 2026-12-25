@@ -144,8 +144,8 @@ impl AuthProvider for App {
 }
 pub async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let _ = app.db.count("requests");
-    let path = req.uri().path();
-    let scope = match path {
+    let path = req.uri().path().to_owned();
+    let scope = match path.as_str() {
         s if s.starts_with("/internal/") => "internal",
         "/v1/chat/completions" | "/v1/messages" | "/v1/models" => "chat",
         "/v1/embeddings" => "embed",
@@ -160,14 +160,26 @@ pub async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Resp
         .and_then(|key| app.check(key, scope))
     {
         Ok(principal) => {
+            let pid = principal.id.clone();
             req.extensions_mut().insert(principal);
-            next.run(req).await
+            let mut resp = next.run(req).await;
+            resp.extensions_mut().insert(LoggedPrincipal(pid));
+            resp
         }
-        Err(code) => (
-            code,
-            Json(json!({"type":"error","error":{"message":code.to_string(),"type":error_type(code)}})),
-        )
-            .into_response(),
+        Err(code) => {
+            tracing::warn!(
+                status = code.as_u16(),
+                scope = %scope,
+                path = %path,
+                reason = error_type(code),
+                "request authentication or authorization denied"
+            );
+            let mut err = json!({"message": code.to_string(), "type": error_type(code)});
+            if let Some(rid) = logging::current_request_id() {
+                err["request_id"] = json!(rid);
+            }
+            (code, Json(json!({"type": "error", "error": err}))).into_response()
+        }
     }
 }
 #[test]

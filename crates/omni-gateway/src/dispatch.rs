@@ -80,15 +80,48 @@ impl App {
             .ok_or_else(|| NoWorkerError.into())
     }
     pub(crate) async fn get(&self, node: &Value, path: &str) -> anyhow::Result<reqwest::Response> {
+        let node_id = node["id"].as_str().unwrap_or("unknown");
         let url = format!("{}{path}", field(node, "url")?.trim_end_matches('/'));
-        let response = self
-            .client
-            .get(url)
-            .bearer_auth(&self.worker)
-            .send()
-            .await
-            .map_err(|e| e.without_url())?;
-        check_worker_response(path, response).await
+        let start = Instant::now();
+        let mut req = self.client.get(url).bearer_auth(&self.worker);
+        if let Some(rid) = logging::current_request_id() {
+            req = req.header("x-request-id", rid);
+        }
+        let response = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let err = e.without_url();
+                tracing::warn!(
+                    node_id = %node_id,
+                    path = %path,
+                    latency_ms = start.elapsed().as_millis() as u64,
+                    error = %err,
+                    "worker GET request failed"
+                );
+                return Err(err.into());
+            }
+        };
+        let status = response.status();
+        let res = check_worker_response(path, response).await;
+        let latency_ms = start.elapsed().as_millis() as u64;
+        match &res {
+            Ok(_) => tracing::debug!(
+                node_id = %node_id,
+                path = %path,
+                status = status.as_u16(),
+                latency_ms,
+                "worker GET completed"
+            ),
+            Err(e) => tracing::warn!(
+                node_id = %node_id,
+                path = %path,
+                status = status.as_u16(),
+                latency_ms,
+                error = %e,
+                "worker GET returned error"
+            ),
+        }
+        res
     }
     pub(crate) async fn post_with_client(
         &self,
@@ -97,15 +130,48 @@ impl App {
         path: &str,
         body: &Value,
     ) -> anyhow::Result<reqwest::Response> {
+        let node_id = node["id"].as_str().unwrap_or("unknown");
         let url = format!("{}{path}", field(node, "url")?.trim_end_matches('/'));
-        let response = client
-            .post(url)
-            .bearer_auth(&self.worker)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| e.without_url())?;
-        check_worker_response(path, response).await
+        let start = Instant::now();
+        let mut req = client.post(url).bearer_auth(&self.worker).json(body);
+        if let Some(rid) = logging::current_request_id() {
+            req = req.header("x-request-id", rid);
+        }
+        let response = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let err = e.without_url();
+                tracing::warn!(
+                    node_id = %node_id,
+                    path = %path,
+                    latency_ms = start.elapsed().as_millis() as u64,
+                    error = %err,
+                    "worker POST request failed"
+                );
+                return Err(err.into());
+            }
+        };
+        let status = response.status();
+        let res = check_worker_response(path, response).await;
+        let latency_ms = start.elapsed().as_millis() as u64;
+        match &res {
+            Ok(_) => tracing::debug!(
+                node_id = %node_id,
+                path = %path,
+                status = status.as_u16(),
+                latency_ms,
+                "worker POST completed"
+            ),
+            Err(e) => tracing::warn!(
+                node_id = %node_id,
+                path = %path,
+                status = status.as_u16(),
+                latency_ms,
+                error = %e,
+                "worker POST returned error"
+            ),
+        }
+        res
     }
     pub(crate) async fn post(
         &self,
@@ -123,22 +189,47 @@ impl App {
         body: &Value,
     ) -> anyhow::Result<reqwest::Response> {
         let candidates = LocalPoolScheduler.rank(&self.db.list("nodes")?, spec, now());
+        if candidates.is_empty() {
+            tracing::error!(
+                path = %path,
+                engine = spec["engine"].as_str().unwrap_or("-"),
+                "dispatch failed: no compatible live worker available"
+            );
+            return Err(NoWorkerError.into());
+        }
         let multiple = candidates.len() > 1;
         let mut last: anyhow::Error = NoWorkerError.into();
-        for node in candidates {
+        for (idx, node) in candidates.into_iter().enumerate() {
+            let nid = node["id"].as_str().unwrap_or("unknown").to_owned();
             match self.post_with_client(client, &node, path, body).await {
-                Ok(r) => return Ok(r),
+                Ok(r) => {
+                    if idx > 0 {
+                        tracing::info!(
+                            node_id = %nid,
+                            path = %path,
+                            attempt = idx + 1,
+                            "worker failover succeeded"
+                        );
+                    }
+                    return Ok(r);
+                }
                 Err(e) => {
                     if should_failover(&e) {
-                        if should_disable_node(&e)
-                            && multiple
-                            && let Some(nid) = node["id"].as_str()
-                        {
+                        let disabled = should_disable_node(&e) && multiple;
+                        if disabled {
                             let mut latest =
-                                self.db.get("nodes", nid).unwrap_or_else(|_| node.clone());
+                                self.db.get("nodes", &nid).unwrap_or_else(|_| node.clone());
                             latest["disabled_until"] = json!(now() + 10);
                             let _ = self.db.put("nodes", &latest);
                         }
+                        tracing::warn!(
+                            node_id = %nid,
+                            path = %path,
+                            attempt = idx + 1,
+                            node_disabled = disabled,
+                            error = %e,
+                            "worker dispatch failed, attempting failover"
+                        );
                         last = e;
                     } else {
                         return Err(e);
@@ -146,6 +237,11 @@ impl App {
                 }
             }
         }
+        tracing::error!(
+            path = %path,
+            error = %last,
+            "all candidate workers failed for dispatch"
+        );
         Err(last)
     }
     async fn dispatch(
@@ -162,7 +258,8 @@ impl App {
     }
     pub async fn chat(&self, mut body: Value) -> anyhow::Result<reqwest::Response> {
         self.db.count("chat")?;
-        let model = self.db.get("models", field(&body, "model")?)?;
+        let model_id = field(&body, "model")?.to_owned();
+        let model = self.db.get("models", &model_id)?;
         let client = if body["stream"].as_bool().unwrap_or(false) {
             &self.stream_client
         } else {
@@ -172,9 +269,15 @@ impl App {
         let result = self
             .dispatch_with_client(client, &model, "/chat", &body)
             .await;
-        if result.is_err()
+        if let Err(ref primary_err) = result
             && let Some(id) = model["fallback_id"].as_str().filter(|s| !s.is_empty())
         {
+            tracing::warn!(
+                primary_model = %model_id,
+                fallback_model = %id,
+                error = %primary_err,
+                "primary chat model failed, switching to fallback"
+            );
             let fallback = self.db.get("models", id)?;
             body["model"] = fallback.clone();
             return self

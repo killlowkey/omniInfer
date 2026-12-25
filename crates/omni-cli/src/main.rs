@@ -1,5 +1,5 @@
 use anyhow::{Context, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 fn percent_encode(input: &str) -> String {
@@ -14,6 +14,42 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
+fn usage() -> &'static str {
+    "omni health | list <resource> | run <pipeline> [query] | logs [--source all|server|workers|worker:<id>] [--level trace|debug|info|warn|error] [--request-id <id>] [--q <keyword>] [--limit <n>] [--json] | log-level [directive] | diagnostics"
+}
+
+fn print_log_entries(result: &Value) {
+    if let Some(entries) = result["entries"].as_array() {
+        for e in entries.iter().rev() {
+            let ts = e["ts"].as_str().unwrap_or("");
+            let level = e["level"].as_str().unwrap_or("INFO");
+            let service = e["service"].as_str().unwrap_or("server");
+            let target = e["target"].as_str().unwrap_or("");
+            let msg = e["message"].as_str().unwrap_or("");
+            let rid = e["request_id"]
+                .as_str()
+                .map(|r| format!(" [{r}]"))
+                .unwrap_or_default();
+            let fields = e["fields"]
+                .as_object()
+                .filter(|m| !m.is_empty())
+                .map(|m| {
+                    let parts: Vec<String> = m.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    format!(" {}", parts.join(" "))
+                })
+                .unwrap_or_default();
+            println!("{ts} {level:<5} ({service}){rid} {target}: {msg}{fields}");
+        }
+    }
+    if let Some(warnings) = result["warnings"].as_array() {
+        for w in warnings {
+            if let Some(s) = w.as_str() {
+                eprintln!("warning: {s}");
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -25,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(60))
         .build()?;
+    let mut format_logs_text = false;
     let req = match args.first().map(String::as_str) {
         Some("health") => client.get(format!("{server}/health")),
         Some("list") => client.get(format!(
@@ -36,8 +73,51 @@ async fn main() -> anyhow::Result<()> {
                 "{server}/open/v1/pipelines/{}/run",
                 percent_encode(args.get(1).context("pipeline")?)
             ))
-            .json(&serde_json::json!({"query":args.get(2)})),
-        _ => anyhow::bail!("omni health | list <resource> | run <pipeline> [query]"),
+            .json(&json!({"query": args.get(2)})),
+        Some("logs") => {
+            let mut query: Vec<(&str, String)> = Vec::new();
+            let mut raw_json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        raw_json = true;
+                        i += 1;
+                    }
+                    flag @ ("--source" | "--level" | "--request-id" | "--target" | "--q"
+                    | "--limit") => {
+                        let val = args
+                            .get(i + 1)
+                            .with_context(|| format!("missing value for {flag}"))?;
+                        let key = match flag {
+                            "--source" => "source",
+                            "--level" => "level",
+                            "--request-id" => "request_id",
+                            "--target" => "target",
+                            "--q" => "q",
+                            "--limit" => "limit",
+                            _ => unreachable!(),
+                        };
+                        query.push((key, val.clone()));
+                        i += 2;
+                    }
+                    other => anyhow::bail!("unknown logs flag '{other}'\nusage: {}", usage()),
+                }
+            }
+            format_logs_text = !raw_json;
+            client.get(format!("{server}/api/v1/logs")).query(&query)
+        }
+        Some("log-level") => {
+            if let Some(directive) = args.get(1) {
+                client
+                    .put(format!("{server}/api/v1/logs/level"))
+                    .json(&json!({"directive": directive, "apply_workers": true}))
+            } else {
+                client.get(format!("{server}/api/v1/logs/level"))
+            }
+        }
+        Some("diagnostics") => client.get(format!("{server}/api/v1/diagnostics")),
+        _ => anyhow::bail!("{}", usage()),
     };
     let r = req
         .bearer_auth(std::env::var("OMNI_ADMIN_KEY").unwrap_or_else(|_| "local-admin".into()))
@@ -46,7 +126,13 @@ async fn main() -> anyhow::Result<()> {
     let status = r.status();
     let raw = r.text().await?;
     match serde_json::from_str::<Value>(&raw) {
-        Ok(result) => println!("{}", serde_json::to_string_pretty(&result)?),
+        Ok(result) => {
+            if format_logs_text && status.is_success() {
+                print_log_entries(&result);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+        }
         Err(_) => {
             if status.is_success() {
                 println!("{raw}");

@@ -1768,7 +1768,20 @@ class Registry:
         return chosen
 
     def load(self, spec: AlgorithmSpec) -> InferenceEngine:
-        return self.get(spec)
+        t0 = time.monotonic()
+        eng = self.get(spec)
+        logging.getLogger(__name__).info(
+            "inference engine ready",
+            extra={
+                "omni_fields": {
+                    "algorithm_id": spec.id,
+                    "engine": spec.engine,
+                    "path": spec.path or "-",
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000),
+                }
+            },
+        )
+        return eng
 
     @staticmethod
     def _validate_result(spec: AlgorithmSpec, data: Data, raw: Data) -> Data:
@@ -1818,6 +1831,10 @@ class Registry:
                 old_eng = old[1]
         if old_eng is not None:
             old_eng.close()
+            logging.getLogger(__name__).info(
+                "inference engine unloaded",
+                extra={"omni_fields": {"algorithm_id": key}},
+            )
 
     def clear_cache(self) -> None:
         engines: list[InferenceEngine] = []

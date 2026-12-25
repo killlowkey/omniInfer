@@ -314,7 +314,10 @@ pub async fn download_plugin(
     stream_file_response(path, "text/x-python; charset=utf-8").await
 }
 
-async fn stream_file_response(path: PathBuf, content_type: &'static str) -> Result<Response, Error> {
+async fn stream_file_response(
+    path: PathBuf,
+    content_type: &'static str,
+) -> Result<Response, Error> {
     let mut file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| Error(StatusCode::NOT_FOUND, "artifact not found".into()))?;

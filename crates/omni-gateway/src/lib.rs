@@ -5,6 +5,8 @@ mod cluster;
 mod devices;
 mod dispatch;
 mod flows;
+pub mod logging;
+mod logs_api;
 mod protocol;
 mod reconciler;
 mod spec;
@@ -14,9 +16,9 @@ mod tests;
 use anyhow::{Context, ensure};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
-    http::StatusCode,
-    middleware,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderName, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
@@ -32,9 +34,10 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, broadcast};
+use tracing::Instrument;
 
 type Api = Result<Json<Value>, Error>;
 type AppCache = Arc<RwLock<(u64, Option<HashMap<String, Value>>)>>;
@@ -67,13 +70,110 @@ impl From<anyhow::Error> for Error {
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (
-            self.0,
-            Json(json!({"type":"error","error":{"type":"api_error","message":self.1}})),
-        )
-            .into_response()
+        let mut err = json!({"type": auth::error_type(self.0), "message": self.1});
+        if let Some(rid) = logging::current_request_id() {
+            err["request_id"] = json!(rid);
+        }
+        (self.0, Json(json!({"type": "error", "error": err}))).into_response()
     }
 }
+
+#[derive(Clone)]
+pub(crate) struct LoggedPrincipal(pub String);
+
+fn is_quiet_path(path: &str) -> bool {
+    path == "/health"
+        || path == "/metrics"
+        || path.starts_with("/api/v1/logs")
+        || path.ends_with("/snapshot")
+        || path == "/internal/heartbeat"
+}
+
+async fn request_trace(req: Request, next: Next) -> Response {
+    let incoming = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(logging::sanitize_request_id);
+    let rid = incoming.unwrap_or_else(logging::new_request_id);
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let start = Instant::now();
+    let span = tracing::info_span!(
+        "http",
+        request_id = %rid,
+        method = %method,
+        path = %path,
+    );
+
+    let mut response = logging::CURRENT_REQUEST_ID
+        .scope(rid.clone(), next.run(req).instrument(span.clone()))
+        .await;
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let status = response.status();
+    let principal = response
+        .extensions()
+        .get::<LoggedPrincipal>()
+        .map(|p| p.0.clone())
+        .unwrap_or_else(|| "-".to_owned());
+
+    if let Ok(val) = HeaderValue::from_str(&rid) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), val);
+    }
+
+    let _enter = span.enter();
+    if status.is_server_error() {
+        tracing::error!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            latency_ms = elapsed_ms,
+            principal = %principal,
+            "HTTP request failed"
+        );
+    } else if status.is_client_error() {
+        tracing::warn!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            latency_ms = elapsed_ms,
+            principal = %principal,
+            "HTTP request rejected"
+        );
+    } else if is_quiet_path(&path) && elapsed_ms < 1000 {
+        tracing::debug!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            latency_ms = elapsed_ms,
+            principal = %principal,
+            "HTTP request completed"
+        );
+    } else if elapsed_ms >= 1000 {
+        tracing::warn!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            latency_ms = elapsed_ms,
+            principal = %principal,
+            "slow HTTP request completed"
+        );
+    } else {
+        tracing::info!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            latency_ms = elapsed_ms,
+            principal = %principal,
+            "HTTP request completed"
+        );
+    }
+    response
+}
+
 #[derive(Clone)]
 pub struct App {
     db: Sqlite,
@@ -91,9 +191,19 @@ pub struct App {
     streams: ShardedStreamRegistry,
     sim_streams: ShardedStreamRegistry,
     artifacts: artifacts::ArtifactStore,
+    logs: logging::LogHub,
+    started_at: u64,
 }
 impl App {
     pub fn new(path: &str, admin: String, worker: String) -> anyhow::Result<Self> {
+        Self::new_with_logs(path, admin, worker, logging::LogHub::default())
+    }
+    pub fn new_with_logs(
+        path: &str,
+        admin: String,
+        worker: String,
+        logs: logging::LogHub,
+    ) -> anyhow::Result<Self> {
         ensure!(
             !admin.trim().is_empty() && !worker.trim().is_empty() && admin != worker,
             "distinct credentials required"
@@ -124,10 +234,15 @@ impl App {
             streams: ShardedStreamRegistry::new(),
             sim_streams: ShardedStreamRegistry::new(),
             artifacts,
+            logs,
+            started_at: now(),
         };
         app.seed()?;
         app.hydrate_streams()?;
         Ok(app)
+    }
+    pub fn log_hub(&self) -> &logging::LogHub {
+        &self.logs
     }
     pub fn flush_counters(&self) -> anyhow::Result<()> {
         self.db.flush_counters()
@@ -274,6 +389,13 @@ impl App {
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::guard));
         let protected = Router::new()
             .route("/api/v1/bootstrap", get(cluster::bootstrap))
+            .route("/api/v1/logs", get(logs_api::list_logs))
+            .route("/api/v1/logs/stream", get(logs_api::stream_logs))
+            .route(
+                "/api/v1/logs/level",
+                get(logs_api::get_log_level).put(logs_api::set_log_level),
+            )
+            .route("/api/v1/diagnostics", get(logs_api::diagnostics))
             .route("/api/v1/engines", get(cluster::engines))
             .route("/api/v1/plugins", get(cluster::list_plugins))
             .route(
@@ -374,7 +496,7 @@ impl App {
             .route("/metrics", get(cluster::prometheus_metrics))
             .route("/openapi.json", get(spec::openapi))
             .fallback_service(tower_http::services::ServeDir::new(web))
-            .layer(tower_http::trace::TraceLayer::new_for_http())
+            .layer(middleware::from_fn(request_trace))
             .with_state(self)
     }
 }

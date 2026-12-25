@@ -144,21 +144,38 @@ impl App {
     }
 
     async fn try_recover_stream_on_node(&self, stream: &Value, node: &Value) -> bool {
+        let sid = stream["id"].as_str().unwrap_or("unknown");
+        let nid = node["id"].as_str().unwrap_or("unknown");
         let Ok(aid) = field(stream, "algorithm_id") else {
+            tracing::warn!(stream_id = %sid, node_id = %nid, "stream recovery skipped: missing algorithm_id");
             return false;
         };
         let Ok(algorithm) = self.db.get("algorithms", aid) else {
+            tracing::warn!(stream_id = %sid, node_id = %nid, algorithm_id = %aid, "stream recovery skipped: algorithm not found");
             return false;
         };
-        let Ok((source_config, _)) = devices::resolve_stream_source(self, stream) else {
-            return false;
+        let (source_config, _) = match devices::resolve_stream_source(self, stream) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(stream_id = %sid, node_id = %nid, error = %e, "stream recovery failed: source resolution error");
+                return false;
+            }
         };
         let mut body = stream.clone();
         body["algorithm"] = algorithm;
         if let Some(cfg) = source_config {
             body["source_config"] = cfg;
         }
-        self.post(node, "/streams/start", &body).await.is_ok()
+        match self.post(node, "/streams/start", &body).await {
+            Ok(_) => {
+                tracing::info!(stream_id = %sid, node_id = %nid, "stream recovered on worker after restart");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(stream_id = %sid, node_id = %nid, error = %e, "stream recovery dispatch failed");
+                false
+            }
+        }
     }
 
     async fn mark_stream_reconciled_stopped(
