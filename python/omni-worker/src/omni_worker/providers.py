@@ -3,10 +3,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
+import logging
 import os
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote_to_bytes
@@ -90,6 +94,86 @@ class _PooledAsyncClient(_httpx_pool.AsyncClient):
         await super().aclose()
 
 
+# Per (event loop, base_url, api_key) SDK client cache. Creating a fresh AsyncOpenAI /
+# AsyncAnthropic per request forces a new TLS handshake and drops the keep-alive pool; and
+# OpenAI/Anthropic SDKs bind their own httpx2.AsyncClient (not httpx), so the shared httpx
+# client alone never pooled those connections. Reusing the SDK client reuses its connection
+# pool while keeping `async with client` a harmless no-op (we never close cached clients).
+_SDK_CLIENTS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, OrderedDict[tuple[Any, ...], Any]
+] = WeakKeyDictionary()
+_SDK_CLIENTS_LOCK = Lock()
+_SDK_CLIENT_MAX = 32
+# Remember OpenAI-compatible endpoints/models that reject reasoning_effort or json_schema
+# so subsequent calls skip doomed 400 round-trips.
+_UNSUPPORTED_PARAM_CACHE: OrderedDict[tuple[str, str], set[str]] = OrderedDict()
+_UNSUPPORTED_PARAM_LOCK = Lock()
+_UNSUPPORTED_PARAM_MAX = 128
+
+
+def _get_unsupported_params(endpoint_key: tuple[str, str]) -> set[str]:
+    with _UNSUPPORTED_PARAM_LOCK:
+        vals = _UNSUPPORTED_PARAM_CACHE.get(endpoint_key)
+        if vals is not None:
+            _UNSUPPORTED_PARAM_CACHE.move_to_end(endpoint_key)
+            return set(vals)
+        return set()
+
+
+def _mark_unsupported_param(endpoint_key: tuple[str, str], param: str) -> None:
+    with _UNSUPPORTED_PARAM_LOCK:
+        vals = _UNSUPPORTED_PARAM_CACHE.get(endpoint_key)
+        if vals is None:
+            vals = set()
+            _UNSUPPORTED_PARAM_CACHE[endpoint_key] = vals
+        vals.add(param)
+        _UNSUPPORTED_PARAM_CACHE.move_to_end(endpoint_key)
+        while len(_UNSUPPORTED_PARAM_CACHE) > _UNSUPPORTED_PARAM_MAX:
+            _UNSUPPORTED_PARAM_CACHE.popitem(last=False)
+
+
+def _cached_sdk_client(key: tuple[Any, ...], factory: Any) -> Any:
+    loop = asyncio.get_running_loop()
+    with _SDK_CLIENTS_LOCK:
+        bucket = _SDK_CLIENTS.get(loop)
+        if bucket is None:
+            bucket = OrderedDict()
+            _SDK_CLIENTS[loop] = bucket
+        client = bucket.get(key)
+        if client is not None:
+            bucket.move_to_end(key)
+            return client
+        client = factory()
+        if client is None:
+            # No shared pooled transport available: build an uncached client so the SDK's
+            # own `async with` close never tears down a shared pool we handed out.
+            return None
+        bucket[key] = client
+        while len(bucket) > _SDK_CLIENT_MAX:
+            _, evicted = bucket.popitem(last=False)
+            try:
+                loop.create_task(evicted.close())
+            except RuntimeError:
+                pass
+        return client
+
+
+async def _close_cached_sdk_clients() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    with _SDK_CLIENTS_LOCK:
+        bucket = _SDK_CLIENTS.pop(loop, None)
+    if bucket:
+        log = logging.getLogger(__name__)
+        for client in bucket.values():
+            try:
+                await client.close()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("cached SDK client close failed (%s)", type(exc).__name__)
+
+
 _SHARED_CLIENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, _PooledAsyncClient] = (
     WeakKeyDictionary()
 )
@@ -108,6 +192,7 @@ def _get_shared_httpx_client() -> _PooledAsyncClient | None:
 
 
 async def close_shared_http_clients() -> None:
+    await _close_cached_sdk_clients()
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -243,39 +328,83 @@ class OpenAIAdapter(LlmProviderAdapter):
         if not key and allow_local:
             key = "local"
         url = self.spec.base_url or default_url
-        shared_http = _get_shared_httpx_client()
-        if shared_http is not None:
+
+        def _build() -> openai.AsyncOpenAI:
+            shared_http = _get_shared_httpx_client()
+            if shared_http is None:
+                return None  # type: ignore[return-value]
             return openai.AsyncOpenAI(
                 api_key=key, base_url=url, http_client=shared_http
             )
+
+        cached = _cached_sdk_client(("openai", url, key), _build)
+        if cached is not None:
+            return cached
         return openai.AsyncOpenAI(api_key=key, base_url=url)
+
+    @asynccontextmanager
+    async def _use_client(self) -> AsyncGenerator[openai.AsyncOpenAI]:
+        client = self.client()
+        is_cached = False
+        try:
+            loop = asyncio.get_running_loop()
+            with _SDK_CLIENTS_LOCK:
+                bucket = _SDK_CLIENTS.get(loop)
+                is_cached = bool(bucket and any(v is client for v in bucket.values()))
+        except RuntimeError:
+            pass
+        try:
+            yield client
+        finally:
+            if not is_cached:
+                await client.close()
 
     async def _create_completion(
         self, client: openai.AsyncOpenAI, opts: dict[str, Any], *, stream: bool
     ) -> Any:
         import openai
 
-        candidates: list[dict[str, Any]] = [opts]
-        if "reasoning_effort" in opts:
-            no_effort = {k: v for k, v in opts.items() if k != "reasoning_effort"}
-            candidates.append(no_effort)
-        rf = opts.get("response_format")
-        if isinstance(rf, dict) and rf.get("type") == "json_schema":
-            downgraded = {**candidates[-1], "response_format": {"type": "json_object"}}
-            candidates.append(downgraded)
-        if "response_format" in opts:
+        endpoint_key = (str(self.spec.base_url or self.spec.engine), self.name)
+        unsupported = _get_unsupported_params(endpoint_key)
+        initial = dict(opts)
+        if "reasoning_effort" in unsupported:
+            initial.pop("reasoning_effort", None)
+        rf = initial.get("response_format")
+        if isinstance(rf, dict) and rf.get("type") == "json_schema" and "json_schema" in unsupported:
+            if "response_format" in unsupported:
+                initial.pop("response_format", None)
+            else:
+                initial["response_format"] = {"type": "json_object"}
+        elif "response_format" in unsupported:
+            initial.pop("response_format", None)
+
+        candidates: list[tuple[str | None, dict[str, Any]]] = [(None, initial)]
+        if "reasoning_effort" in initial:
+            no_effort = {k: v for k, v in initial.items() if k != "reasoning_effort"}
+            candidates.append(("reasoning_effort", no_effort))
+        rf_cur = candidates[-1][1].get("response_format")
+        if isinstance(rf_cur, dict) and rf_cur.get("type") == "json_schema":
+            downgraded = {
+                **candidates[-1][1],
+                "response_format": {"type": "json_object"},
+            }
+            candidates.append(("json_schema", downgraded))
+        if "response_format" in initial:
             plain = {
                 k: v
-                for k, v in opts.items()
+                for k, v in initial.items()
                 if k not in ("reasoning_effort", "response_format")
             }
-            if plain not in candidates:
-                candidates.append(plain)
+            if all(c != plain for _, c in candidates):
+                candidates.append(("response_format", plain))
 
         last_err: Exception | None = None
-        for idx, candidate in enumerate(candidates):
+        for idx, (dropped_flag, candidate) in enumerate(candidates):
             try:
-                return await client.chat.completions.create(**candidate, stream=stream)
+                res = await client.chat.completions.create(**candidate, stream=stream)
+                if dropped_flag is not None:
+                    _mark_unsupported_param(endpoint_key, dropped_flag)
+                return res
             except openai.BadRequestError as exc:
                 last_err = exc
                 if idx + 1 >= len(candidates):
@@ -285,22 +414,38 @@ class OpenAIAdapter(LlmProviderAdapter):
 
     async def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]:
         opts = self.options(c)
-        async with self.client() as client:
+        async with self._use_client() as client:
             if c.stream:
                 chunks = await self._create_completion(client, opts, stream=True)
                 saw_content = False
                 reasoning_fallback: list[str] = []
-                async for chunk in chunks:
-                    if not chunk.choices:
-                        continue
-                    delta = chunk.choices[0].delta
-                    if delta.content:
-                        saw_content = True
-                        yield {"text": delta.content}
-                    elif not saw_content:
-                        rc = _extract_reasoning_text(delta)
-                        if rc:
-                            reasoning_fallback.append(rc)
+                try:
+                    async for chunk in chunks:
+                        if not chunk.choices:
+                            continue
+                        delta = chunk.choices[0].delta
+                        if delta.content:
+                            saw_content = True
+                            yield {"text": delta.content}
+                        elif not saw_content:
+                            rc = _extract_reasoning_text(delta)
+                            if rc:
+                                reasoning_fallback.append(rc)
+                finally:
+                    # Release the upstream HTTP stream when the consumer disconnects early
+                    # (e.g. client abort), otherwise the connection leaks until GC.
+                    close = getattr(chunks, "close", None) or getattr(
+                        chunks, "aclose", None
+                    )
+                    if close is not None:
+                        try:
+                            res = close()
+                            if inspect.isawaitable(res):
+                                await res
+                        except Exception as exc:  # noqa: BLE001
+                            logging.getLogger(__name__).debug(
+                                "stream close failed (%s)", type(exc).__name__
+                            )
                 if not saw_content and reasoning_fallback:
                     yield {"text": "".join(reasoning_fallback)}
             else:
@@ -316,7 +461,7 @@ class OpenAIAdapter(LlmProviderAdapter):
                 }
 
     async def embed(self, inputs: list[str]) -> list[list[float]]:
-        async with self.client() as client:
+        async with self._use_client() as client:
             res = await client.embeddings.create(model=self.name, input=inputs)
             return [d.embedding for d in sorted(res.data, key=lambda d: d.index)]
 
@@ -358,12 +503,35 @@ class AnthropicAdapter(LlmProviderAdapter):
             raise ValueError(
                 f"missing API key env: {self.spec.key_env or 'ANTHROPIC_API_KEY'}"
             )
-        shared_http = _get_shared_httpx_client()
-        if shared_http is not None:
+        def _build() -> anthropic.AsyncAnthropic:
+            shared_http = _get_shared_httpx_client()
+            if shared_http is None:
+                return None  # type: ignore[return-value]
             return anthropic.AsyncAnthropic(
                 api_key=key, base_url=self.spec.base_url, http_client=shared_http
             )
+
+        cached = _cached_sdk_client(("anthropic", self.spec.base_url, key), _build)
+        if cached is not None:
+            return cached
         return anthropic.AsyncAnthropic(api_key=key, base_url=self.spec.base_url)
+
+    @asynccontextmanager
+    async def _use_client(self) -> AsyncGenerator[anthropic.AsyncAnthropic]:
+        client = self.client()
+        is_cached = False
+        try:
+            loop = asyncio.get_running_loop()
+            with _SDK_CLIENTS_LOCK:
+                bucket = _SDK_CLIENTS.get(loop)
+                is_cached = bool(bucket and any(v is client for v in bucket.values()))
+        except RuntimeError:
+            pass
+        try:
+            yield client
+        finally:
+            if not is_cached:
+                await client.close()
 
     async def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]:
         opts = self.options(c)
@@ -378,11 +546,16 @@ class AnthropicAdapter(LlmProviderAdapter):
         opts["messages"] = messages
         if system:
             opts["system"] = system
-        async with self.client() as client:
+        async with self._use_client() as client:
             if c.stream:
-                async with client.messages.stream(**opts) as stream:
+                stream_ctx = client.messages.stream(**opts)
+                stream = await stream_ctx.__aenter__()
+                try:
                     async for text in stream.text_stream:
                         yield {"text": text}
+                finally:
+                    # Ensure upstream SSE connection is released on early client abort.
+                    await stream_ctx.__aexit__(None, None, None)
             else:
                 res = await client.messages.create(**opts, stream=False)
                 yield {
@@ -447,7 +620,7 @@ def _analyze_frame_semantics(image_b64: str) -> dict[str, Any]:
     detections: list[dict[str, Any]] = []
     detector = _get_local_detector()
     if detector is not None:
-        res = detector.infer({"image": image_b64})
+        res = detector.infer({"_frame": frame})
         detections = res.get("detections", [])
 
     counts: dict[str, int] = {}

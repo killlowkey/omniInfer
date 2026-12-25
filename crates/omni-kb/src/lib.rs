@@ -28,6 +28,12 @@ fn bump_index_gen() {
     KB_INDEX_GEN.fetch_add(1, Ordering::Release);
 }
 
+/// Invalidates the in-process decoded vector cache (e.g. after deleting a knowledge base
+/// resource whose chunks are purged by SQLite triggers).
+pub fn invalidate_vector_cache() {
+    bump_index_gen();
+}
+
 pub trait Chunker {
     fn split(&self, text: &str) -> Result<Vec<String>>;
 }
@@ -258,71 +264,32 @@ impl VectorStore for SqliteHybridVectorStore {
 
     fn documents(&self, kb: &str) -> Result<Vec<Value>> {
         self.0.with_read(|db| {
-            // Aggregate chunk counts and character totals in SQL, then fetch only the 120-char
-            // preview of each document's first chunk (never load every chunk body).
+            // Aggregate chunk counts and Unicode character totals in SQL and join the first
+            // chunk for title + 120-char preview in one query (no IN-clause parameter cap).
             let mut stmt = db.prepare(
-                "SELECT document, COUNT(*), SUM(length(CAST(content AS BLOB))), MIN(id) FROM kb_chunks WHERE kb=? GROUP BY document ORDER BY MIN(id) ASC",
+                "SELECT g.document, g.cnt, g.chars, c.title, substr(c.content, 1, 120) \
+                 FROM ( \
+                   SELECT document, COUNT(*) AS cnt, SUM(length(content)) AS chars, MIN(id) AS first_id \
+                   FROM kb_chunks WHERE kb=? GROUP BY document \
+                 ) g \
+                 JOIN kb_chunks c ON c.id = g.first_id \
+                 ORDER BY g.first_id DESC",
             )?;
-            let mut order = Vec::<String>::new();
-            let mut stats =
-                std::collections::HashMap::<String, (usize, usize, i64)>::new();
-            for row in stmt.query_map([kb], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })? {
-                let (doc, chunks, chars, first_id) = row?;
-                order.push(doc.clone());
-                stats.insert(
-                    doc,
-                    (chunks.max(0) as usize, chars.max(0) as usize, first_id),
-                );
-            }
-            if order.is_empty() {
-                return Ok(vec![]);
-            }
-            let first_ids: Vec<i64> = order
-                .iter()
-                .filter_map(|doc| stats.get(doc).map(|(_, _, id)| *id))
-                .collect();
-            let placeholders = first_ids
-                .iter()
-                .map(|_| "?")
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT id, title, substr(content, 1, 120) FROM kb_chunks WHERE id IN ({placeholders})"
-            );
-            let mut preview_stmt = db.prepare(&sql)?;
-            let mut previews = std::collections::HashMap::<i64, (String, String)>::new();
-            for row in preview_stmt.query_map(rusqlite::params_from_iter(first_ids.iter()), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                let (id, title, preview) = row?;
-                previews.insert(id, (title, preview));
-            }
-            order.reverse();
-            Ok(order
-                .into_iter()
-                .filter_map(|doc| {
-                    let (chunks, chars, first_id) = stats.remove(&doc)?;
-                    let (title, preview) = previews.remove(&first_id)?;
-                    Some(json!({
-                        "id": doc,
-                        "title": title,
-                        "chunks": chunks,
-                        "chars": chars,
-                        "preview": preview,
-                    }))
-                })
-                .collect())
+            let rows = stmt.query_map([kb], |r| {
+                let doc: String = r.get(0)?;
+                let chunks: i64 = r.get(1)?;
+                let chars: i64 = r.get(2)?;
+                let title: String = r.get(3)?;
+                let preview: String = r.get(4)?;
+                Ok(json!({
+                    "id": doc,
+                    "title": title,
+                    "chunks": chunks.max(0) as usize,
+                    "chars": chars.max(0) as usize,
+                    "preview": preview,
+                }))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 
@@ -553,4 +520,21 @@ fn supports_legacy_json_and_binary_vectors() {
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["document"], "d1");
+    // Chinese character count must measure Unicode chars (6), not UTF-8 bytes (18).
+    let docs = store.documents("legacy").unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0]["chars"], 6);
+    assert_eq!(docs[0]["preview"], "消防应急预案");
+
+    // Deleting the KB via resources trigger + invalidate_vector_cache must not leak stale vectors.
+    store.0.delete("knowledge-bases", "legacy").unwrap();
+    invalidate_vector_cache();
+    store
+        .0
+        .put("knowledge-bases", &json!({"id":"legacy"}))
+        .unwrap();
+    let after = store
+        .search("legacy", "消防", &local_vector("消防"), 3)
+        .unwrap();
+    assert!(after.is_empty());
 }

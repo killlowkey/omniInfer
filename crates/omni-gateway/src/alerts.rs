@@ -1308,14 +1308,16 @@ fn compute_lexical_relevance_normalized(
         return 0.0;
     }
 
-    let s_vec = omni_kb::local_vector(&norm_scene);
-    let vec_cos = f64::from(omni_kb::cosine_similarity(&q.q_vec, &s_vec)).clamp(0.0, 1.0);
+    let calc_vec_cos = || {
+        let s_vec = omni_kb::local_vector(&norm_scene);
+        f64::from(omni_kb::cosine_similarity(&q.q_vec, &s_vec)).clamp(0.0, 1.0)
+    };
 
     if norm_scene.contains(&q.norm) {
-        return (0.86 + 0.12 * vec_cos).clamp(0.86, 0.99);
+        return (0.86 + 0.12 * calc_vec_cos()).clamp(0.86, 0.99);
     }
     if norm_full.contains(&q.norm) {
-        return (0.78 + 0.14 * vec_cos).clamp(0.78, 0.94);
+        return (0.78 + 0.14 * calc_vec_cos()).clamp(0.78, 0.94);
     }
 
     let (bigrams, unigrams) = &q.tokens;
@@ -1324,12 +1326,7 @@ fn compute_lexical_relevance_normalized(
             .iter()
             .filter(|t| norm_full.contains(t.as_str()))
             .count();
-        let hit_scene = bigrams
-            .iter()
-            .filter(|t| norm_scene.contains(t.as_str()))
-            .count();
         let bigram_cov = hit_full as f64 / bigrams.len() as f64;
-        let scene_bigram_cov = hit_scene as f64 / bigrams.len() as f64;
         let unigram_cov = if unigrams.is_empty() {
             0.0
         } else {
@@ -1339,9 +1336,20 @@ fn compute_lexical_relevance_normalized(
                 .count() as f64
                 / unigrams.len() as f64
         };
-        if bigram_cov < 0.34 && !(unigram_cov >= 0.75 && vec_cos >= 0.28) {
+        // Fast reject before computing 512-dim FNV vector when neither bigram nor unigram
+        // coverage can possibly pass the relevance gate.
+        if bigram_cov < 0.34 && unigram_cov < 0.75 {
             return 0.0;
         }
+        let vec_cos = calc_vec_cos();
+        if bigram_cov < 0.34 && vec_cos < 0.28 {
+            return 0.0;
+        }
+        let hit_scene = bigrams
+            .iter()
+            .filter(|t| norm_scene.contains(t.as_str()))
+            .count();
+        let scene_bigram_cov = hit_scene as f64 / bigrams.len() as f64;
         let score =
             0.50 * bigram_cov + 0.15 * scene_bigram_cov + 0.20 * unigram_cov + 0.15 * vec_cos;
         if score < 0.38 {
@@ -1357,7 +1365,7 @@ fn compute_lexical_relevance_normalized(
         if unigram_cov < 1.0 {
             return 0.0;
         }
-        (0.62 + 0.28 * vec_cos).clamp(0.62, 0.90)
+        (0.62 + 0.28 * calc_vec_cos()).clamp(0.62, 0.90)
     } else {
         0.0
     }
@@ -1398,10 +1406,69 @@ fn alert_matches_filters(alert: &Value, body: &SearchAlertsBody) -> bool {
     true
 }
 
+#[derive(Clone)]
 struct RerankDecision {
     matched: bool,
     score: f64,
     reason: Option<String>,
+}
+
+/// Bounded TTL cache + per-model failure circuit-breaker for LLM alert reranking.
+/// Prevents repeated queries or slow/unreachable local LLMs from stalling every search.
+#[derive(Default)]
+pub(crate) struct RerankCache {
+    entries: HashMap<String, (Instant, HashMap<String, RerankDecision>)>,
+    order: std::collections::VecDeque<String>,
+    cooldowns: HashMap<String, Instant>,
+}
+
+impl RerankCache {
+    const MAX_ENTRIES: usize = 256;
+    const TTL: Duration = Duration::from_secs(120);
+    const COOLDOWN: Duration = Duration::from_secs(45);
+
+    fn is_cooling_down(&mut self, model_id: &str) -> bool {
+        if let Some(&until) = self.cooldowns.get(model_id) {
+            if Instant::now() < until {
+                return true;
+            }
+            self.cooldowns.remove(model_id);
+        }
+        false
+    }
+
+    fn mark_failed(&mut self, model_id: &str) {
+        self.cooldowns
+            .insert(model_id.to_owned(), Instant::now() + Self::COOLDOWN);
+    }
+
+    fn get(&mut self, key: &str) -> Option<HashMap<String, RerankDecision>> {
+        if let Some((stored_at, val)) = self.entries.get(key) {
+            if stored_at.elapsed() <= Self::TTL {
+                return Some(val.clone());
+            }
+            self.entries.remove(key);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: String, val: HashMap<String, RerankDecision>) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) =
+            self.entries.entry(key.clone())
+        {
+            e.insert((Instant::now(), val));
+            return;
+        }
+        while self.order.len() >= Self::MAX_ENTRIES {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (Instant::now(), val));
+    }
 }
 
 fn parse_rerank_json(text: &str) -> Option<HashMap<String, RerankDecision>> {
@@ -1519,25 +1586,43 @@ impl App {
         if candidates.is_empty() {
             return Some(HashMap::new());
         }
+        let mut cache_key = format!("{model_id}\0{query}");
+        for (aid, summary) in candidates {
+            cache_key.push('\0');
+            cache_key.push_str(aid);
+            cache_key.push(':');
+            cache_key.push_str(&summary.len().to_string());
+        }
+        if let Ok(mut guard) = self.rerank_cache.lock() {
+            if let Some(hit) = guard.get(&cache_key) {
+                return Some(hit);
+            }
+            if guard.is_cooling_down(model_id) {
+                tracing::debug!(
+                    model = %model_id,
+                    "skipping alert LLM rerank during slow/error cooldown"
+                );
+                return None;
+            }
+        }
         let mut list_text = String::new();
         for (aid, summary) in candidates {
-            let compact: String = summary.chars().take(260).collect();
+            let compact: String = summary.chars().take(160).collect();
             list_text.push_str(&format!("- id={aid} | {compact}\n"));
         }
         let prompt = format!(
-            "你是工业视觉安防告警的语义检索裁判。请根据用户查询「{query}」，逐条判断以下候选告警是否真正符合查询条件。\n\
-            严格规则：\n\
-            1. 必须严格区分肯定与否定语义。例如用户搜「未带安全帽/未戴安全帽/没穿反光衣」，若告警描述明确是「佩戴安全帽/穿着反光背心」，属于语义完全相反，必须判定 match=false, score=0。\n\
-            2. 正确理解中文同义词和口语表达（如「未带」=「未戴/没戴/无」，「头盔」=「安全帽」，「反光背心」=「反光衣」，「着火」=「明火/火焰」，「走动」=「移动」）。\n\
-            3. 只有在候选告警的画面描述、标签、点位或备注中有明确证据支持查询条件时才判 match=true；信息不足或无关一律 match=false。\n\
-            4. score 为 0.0~1.0 的语义匹配度（0.9~1.0 高度吻合，0.6~0.89 较吻合，0.45~0.59 弱相关，<0.45 必须判 match=false）。\n\
-            5. 只输出严格 JSON 对象，不要输出任何额外说明，格式：{{\"results\":[{{\"id\":\"告警id\",\"match\":true,\"score\":0.92,\"reason\":\"15字内简短理由\"}}]}}\n\n\
-            候选告警列表：\n{list_text}"
+            "你是工业视觉安防告警的语义检索裁判。根据查询「{query}」，从候选告警中选出真正符合的条目。\n\
+            规则：\n\
+            1. 严格区分肯定与否定语义（如搜「未戴安全帽」时，「佩戴安全帽」完全相反，不得命中）。\n\
+            2. 理解同义词和口语表达（未带=未戴/没戴/无，头盔=安全帽，反光背心=反光衣，着火=明火/火焰，走动=移动）。\n\
+            3. 仅返回真正匹配且 score>=0.45 的条目（不匹配的条目不要输出，无匹配时返回 {{\"results\":[]}}）。\n\
+            4. 只输出严格 JSON：{{\"results\":[{{\"id\":\"告警id\",\"match\":true,\"score\":0.92,\"reason\":\"12字内理由\"}}]}}\n\n\
+            候选告警：\n{list_text}"
         );
         let payload = json!({
             "model": model_id,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 1024,
+            "max_tokens": 384,
             "temperature": 0.0,
             "stream": false,
             "reasoning_effort": "none",
@@ -1570,29 +1655,54 @@ impl App {
         });
 
         let resp = match tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(4500),
             self.chat(payload),
         )
         .await
         {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
+                if let Ok(mut guard) = self.rerank_cache.lock() {
+                    guard.mark_failed(model_id);
+                }
                 tracing::debug!(model = %model_id, error = %e, "alert semantic LLM rerank failed, falling back to lexical");
                 return None;
             }
             Err(_) => {
+                if let Ok(mut guard) = self.rerank_cache.lock() {
+                    guard.mark_failed(model_id);
+                }
                 tracing::warn!(model = %model_id, "alert semantic LLM rerank timed out, falling back to lexical");
                 return None;
             }
         };
-        let parsed: omni_core::UnifiedChatResponse = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
+        let parsed: omni_core::UnifiedChatResponse = match tokio::time::timeout(
+            std::time::Duration::from_millis(2000),
+            resp.json(),
+        )
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                if let Ok(mut guard) = self.rerank_cache.lock() {
+                    guard.mark_failed(model_id);
+                }
                 tracing::debug!(model = %model_id, error = %e, "alert semantic rerank response decode failed");
                 return None;
             }
+            Err(_) => {
+                if let Ok(mut guard) = self.rerank_cache.lock() {
+                    guard.mark_failed(model_id);
+                }
+                tracing::warn!(model = %model_id, "alert semantic rerank response read timed out");
+                return None;
+            }
         };
-        parse_rerank_json(&parsed.text)
+        let decisions = parse_rerank_json(&parsed.text)?;
+        if let Ok(mut guard) = self.rerank_cache.lock() {
+            guard.insert(cache_key, decisions.clone());
+        }
+        Some(decisions)
     }
 }
 
@@ -1736,8 +1846,9 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
     if let Some(ref model_id) = rerank_model
         && !filtered_order.is_empty()
     {
-        // Prioritize lexical hits, then KB recall hits, then most recent filtered alerts (up to 24)
-        // so paraphrased semantic queries (e.g. "画面里有人走动") are never missed.
+        // Cap LLM rerank candidates at 12 and skip alerts with explicit polarity contradiction
+        // before calling the model, slashing prompt & output token latency.
+        const MAX_RERANK_CANDIDATES: usize = 12;
         let mut rerank_ids: Vec<String> = Vec::new();
         let mut added: HashSet<String> = HashSet::new();
 
@@ -1747,13 +1858,13 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
             .map(|(id, (sc, _, _))| (id, *sc))
             .collect();
         lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (aid, _) in lex_ranked.into_iter().take(24) {
+        for (aid, _) in lex_ranked.into_iter().take(MAX_RERANK_CANDIDATES) {
             if added.insert(aid.clone()) {
                 rerank_ids.push(aid.clone());
             }
         }
         for aid in &kb_candidate_ids {
-            if rerank_ids.len() >= 24 {
+            if rerank_ids.len() >= MAX_RERANK_CANDIDATES {
                 break;
             }
             if added.insert(aid.clone()) {
@@ -1761,7 +1872,7 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
             }
         }
         for aid in &filtered_order {
-            if rerank_ids.len() >= 24 {
+            if rerank_ids.len() >= MAX_RERANK_CANDIDATES {
                 break;
             }
             if added.insert(aid.clone()) {
@@ -1772,9 +1883,12 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
         let candidates: Vec<(String, String)> = rerank_ids
             .iter()
             .filter_map(|aid| {
-                lexical_scores
-                    .get(aid)
-                    .map(|(_, scene, _)| (aid.clone(), scene.clone()))
+                let (_, scene, full) = lexical_scores.get(aid)?;
+                let norm_full = normalize_semantic_text(full);
+                if lex_query.has_contradiction(&norm_full) {
+                    return None;
+                }
+                Some((aid.clone(), scene.clone()))
             })
             .collect();
 

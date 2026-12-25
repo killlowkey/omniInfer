@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 import httpx
 import psutil
@@ -173,21 +174,28 @@ def address(name: str, default: str) -> str:
     return value
 
 
-_CONTROL_CLIENT: httpx.AsyncClient | None = None
+_CONTROL_CLIENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    WeakKeyDictionary()
+)
 
 
 def _get_control_client() -> httpx.AsyncClient:
-    global _CONTROL_CLIENT
-    if _CONTROL_CLIENT is None or _CONTROL_CLIENT.is_closed:
-        _CONTROL_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=4.0))
-    return _CONTROL_CLIENT
+    loop = asyncio.get_running_loop()
+    client = _CONTROL_CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=4.0))
+        _CONTROL_CLIENTS[loop] = client
+    return client
 
 
 async def _close_control_client() -> None:
-    global _CONTROL_CLIENT
-    if _CONTROL_CLIENT is not None and not _CONTROL_CLIENT.is_closed:
-        await _CONTROL_CLIENT.aclose()
-    _CONTROL_CLIENT = None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    client = _CONTROL_CLIENTS.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 async def send(path: str, payload: Data) -> Data:
@@ -795,9 +803,16 @@ async def stream_snapshot(
     key: str,
     raw: Annotated[bool, Query()] = False,
     meta_only: Annotated[bool, Query()] = False,
+    include_image: Annotated[bool, Query()] = True,
+    max_width: Annotated[int, Query(ge=0, le=3840)] = 0,
 ):
+    want_image = include_image and not meta_only
     snap = await asyncio.to_thread(
-        app.state.streams.snapshot, key, raw=raw, include_image=not meta_only
+        app.state.streams.snapshot,
+        key,
+        raw=raw,
+        include_image=want_image,
+        max_width=max_width,
     )
     if snap is None:
         return Response(status_code=404)

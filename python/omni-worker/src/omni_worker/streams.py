@@ -4,7 +4,11 @@ import heapq
 import json
 import logging
 import os
+import queue
+import shutil
 import struct
+import subprocess
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -29,7 +33,7 @@ from .engines import (
     find_default_onnx_weight,
     validate_external_url,
 )
-from .gb28181 import Gb28181PlaySession, Gb28181Server
+from .gb28181 import Gb28181PlaySession, Gb28181Server, RtpStreamReceiver
 from .logging_utils import stream_id_var
 from .onvif import (
     build_authenticated_rtsp_url,
@@ -178,11 +182,256 @@ def validate_stream_url(url: str) -> str:
     raise ValueError("unsupported stream URL scheme")
 
 
+_FFMPEG_BIN: str | None = shutil.which("ffmpeg")
+_GB_NO_PACKET_RECONNECT_SEC = 6.0
+_GB_STALE_PACKET_RECONNECT_SEC = 10.0
+
+# Ensure OpenCV's bundled FFmpeg uses low-latency TCP defaults when not overridden by operator.
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;500000",
+)
+
+
+class _FfmpegStreamDecoder:
+    """Low-latency FFmpeg pipe decoder fed directly from an in-process RtpStreamReceiver.
+
+    Bypasses OpenCV VideoCapture's hard-coded 5 MB / 5 s `avformat_find_stream_info` probe
+    stall on live HTTP MPEG-PS / H.264 streams (especially Hikvision/NVR PS streams that
+    declare silent audio tracks in PSM) and always retains only the newest decoded frame.
+    """
+
+    def __init__(self, receiver: RtpStreamReceiver, ffmpeg_bin: str) -> None:
+        self._receiver = receiver
+        self._closed = threading.Event()
+        self._frame_event = threading.Event()
+        self._frame_lock = threading.Lock()
+        self._latest_frame: np.ndarray | None = None
+        self._frame_seq = 0
+        self._last_delivered_seq = 0
+        self._error: str | None = None
+
+        attached = receiver.subscribe_stream()
+        if attached is None:
+            raise OSError("GB28181 media session closed")
+        preroll, self._q = attached
+
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "+nobuffer+discardcorrupt",
+            "-flags",
+            "+low_delay",
+            "-probesize",
+            "32768",
+            "-analyzeduration",
+            "200000",
+            "-fpsprobesize",
+            "0",
+            "-threads",
+            "1",
+        ]
+        if receiver.payload_type == 98:
+            cmd.extend(["-f", "h264"])
+        elif receiver.payload_type == 96:
+            cmd.extend(["-f", "mpeg"])
+        cmd.extend(
+            [
+                "-i",
+                "pipe:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-vsync",
+                "0",
+                "-vf",
+                "scale='min(1280,iw)':-2",
+                "-threads",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "5",
+                "-flush_packets",
+                "1",
+                "pipe:1",
+            ]
+        )
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+        except OSError:
+            receiver.unsubscribe_stream(self._q)
+            raise
+
+        self._feeder_thread = threading.Thread(
+            target=self._feed_loop,
+            args=(preroll,),
+            name=f"gb-ff-in-{receiver.rtp_port}",
+            daemon=True,
+        )
+        self._reader_thread = threading.Thread(
+            target=self._read_loop,
+            name=f"gb-ff-out-{receiver.rtp_port}",
+            daemon=True,
+        )
+        self._feeder_thread.start()
+        self._reader_thread.start()
+
+    def _feed_loop(self, preroll: list[bytes]) -> None:
+        stdin = self._proc.stdin
+        if stdin is None:
+            return
+        try:
+            for chunk in preroll:
+                if self._closed.is_set() or self._receiver.is_closed:
+                    return
+                if chunk:
+                    stdin.write(chunk)
+                    stdin.flush()
+            while not self._closed.is_set() and not self._receiver.is_closed:
+                try:
+                    chunk = self._q.get(timeout=0.3)
+                except queue.Empty:
+                    if self._proc.poll() is not None:
+                        break
+                    continue
+                if chunk is None:
+                    break
+                if not chunk:
+                    continue
+                stdin.write(chunk)
+                stdin.flush()
+        except OSError:
+            pass
+        finally:
+            self._receiver.unsubscribe_stream(self._q)
+            try:
+                stdin.close()
+            except OSError:
+                pass
+
+    def _read_loop(self) -> None:
+        stdout = self._proc.stdout
+        if stdout is None:
+            return
+        fd = stdout.fileno()
+        buf = bytearray()
+        try:
+            while not self._closed.is_set():
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                # Keep only complete JPEG frames (SOI 0xFFD8 .. EOI 0xFFD9); drop older frames
+                # if multiple arrived in one read so we always deliver the freshest live image.
+                latest_jpg: bytes | None = None
+                while True:
+                    start = buf.find(b"\xff\xd8")
+                    if start == -1:
+                        buf.clear()
+                        break
+                    end = buf.find(b"\xff\xd9", start + 2)
+                    if end == -1:
+                        if start > 0:
+                            del buf[:start]
+                        if len(buf) > 4 * 1024 * 1024:
+                            buf.clear()
+                        break
+                    latest_jpg = bytes(buf[start : end + 2])
+                    del buf[: end + 2]
+                if latest_jpg is not None:
+                    arr = np.frombuffer(latest_jpg, np.uint8)
+                    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if frame is not None:
+                        with self._frame_lock:
+                            self._latest_frame = frame
+                            self._frame_seq += 1
+                        self._frame_event.set()
+        finally:
+            if not self._closed.is_set():
+                self._error = "GB28181 FFmpeg decoder stopped"
+            self._frame_event.set()
+
+    def read(self, timeout: float = 1.5) -> np.ndarray | None:
+        if self._closed.is_set():
+            return None
+        with self._frame_lock:
+            if (
+                self._latest_frame is not None
+                and self._frame_seq > self._last_delivered_seq
+            ):
+                self._last_delivered_seq = self._frame_seq
+                return self._latest_frame
+            self._frame_event.clear()
+        if self._error is not None:
+            raise OSError(self._error)
+        self._frame_event.wait(timeout=max(0.05, timeout))
+        if self._closed.is_set():
+            return None
+        with self._frame_lock:
+            if (
+                self._latest_frame is not None
+                and self._frame_seq > self._last_delivered_seq
+            ):
+                self._last_delivered_seq = self._frame_seq
+                return self._latest_frame
+        if self._error is not None:
+            raise OSError(self._error)
+        return None
+
+    def close(self) -> None:
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        self._frame_event.set()
+        self._receiver.unsubscribe_stream(self._q)
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            pass
+        proc = self._proc
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
 class Sampler:
     def __init__(self, s: Stream, gb_session: Gb28181PlaySession | None = None):
         self.stream = s
         self.count = 0
         self.cap: cv2.VideoCapture | None = None
+        self._ffmpeg_decoder: _FfmpegStreamDecoder | None = None
         self.prev: np.ndarray | None = None
         self._static_frame: np.ndarray | None = None
         self.source_fps: float = 0.0
@@ -296,10 +545,14 @@ class Sampler:
             url = self.resolved_url
             if self.gb_session is not None and self.gb_session.receiver is not None:
                 rec = self.gb_session.receiver
+                if rec.is_closed:
+                    raise OSError("GB28181 media session closed")
                 if rec.packets == 0:
                     rec.wait_for_media(timeout=1.5)
                 if self.closed:
                     return None
+                if rec.is_closed:
+                    raise OSError("GB28181 media session closed")
                 if rec.payload_type == 26:
                     direct = rec.get_direct_frame()
                     if direct is not None:
@@ -309,6 +562,20 @@ class Sampler:
                     return None
                 if rec.packets == 0:
                     return None
+                if _FFMPEG_BIN:
+                    if self._ffmpeg_decoder is None:
+                        self._ffmpeg_decoder = _FfmpegStreamDecoder(rec, _FFMPEG_BIN)
+                    try:
+                        decoded = self._ffmpeg_decoder.read(timeout=1.5)
+                    except OSError:
+                        self._ffmpeg_decoder.close()
+                        self._ffmpeg_decoder = None
+                        raise
+                    if decoded is None:
+                        return None
+                    frame = self._resize_if_needed(decoded)
+                    self.count += 1
+                    return self._finalize_frame(frame) if apply_diff else frame
             if self._use_snapshot and self._snapshot_url:
                 frame = self._read_onvif_snapshot()
                 self.count += 1
@@ -396,6 +663,9 @@ class Sampler:
         with self.lock:
             self.closed = True
             self._static_frame = None
+            if self._ffmpeg_decoder is not None:
+                self._ffmpeg_decoder.close()
+                self._ffmpeg_decoder = None
             if self.cap is not None:
                 self.cap.release()
                 self.cap = None
@@ -605,7 +875,7 @@ class Streams:
         self.raw_frames: dict[
             str, tuple[int, np.ndarray, list[Data], list[Any] | None, str, bool]
         ] = {}
-        self._encoded_cache: dict[tuple[str, bool], tuple[int, str]] = {}
+        self._encoded_cache: dict[tuple[str, bool, int], tuple[int, str]] = {}
         self.mux_streams: dict[str, Stream] = {}
         self.mux_gen: dict[str, int] = {}
         self.mux_heap: list[tuple[float, int, str]] = []
@@ -620,11 +890,18 @@ class Streams:
         io_workers = int(
             os.getenv("OMNI_IO_WORKERS", "") or max(4, min(16, cpu_n * 2))
         )
+        capture_workers = int(
+            os.getenv("OMNI_CAPTURE_WORKERS", "") or max(8, min(32, cpu_n * 4))
+        )
         self._infer_pool = ThreadPoolExecutor(
             max_workers=max(1, infer_workers), thread_name_prefix="omni-infer"
         )
         self._io_pool = ThreadPoolExecutor(
             max_workers=max(2, io_workers), thread_name_prefix="omni-io"
+        )
+        # Dedicated capture pool so slow/offline cameras never starve MJPEG/multiplex encoding.
+        self._capture_pool = ThreadPoolExecutor(
+            max_workers=max(4, capture_workers), thread_name_prefix="omni-cap"
         )
 
     def _run_infer_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Awaitable[Any]:
@@ -636,6 +913,11 @@ class Streams:
         loop = asyncio.get_running_loop()
         call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
         return loop.run_in_executor(self._io_pool, call)
+
+    def _run_capture_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Awaitable[Any]:
+        loop = asyncio.get_running_loop()
+        call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
+        return loop.run_in_executor(self._capture_pool, call)
 
     def active_realtime_ids(self) -> list[str]:
         return sorted(self.tasks.keys())
@@ -755,24 +1037,20 @@ class Streams:
         if not active_items:
             return
 
-        out_q: asyncio.Queue[bytes | None] = asyncio.Queue(
-            maxsize=max(16, len(active_items) * 4)
-        )
+        # Priority queues: kind=2 metadata is never dropped and always drained before frames,
+        # while stale kind=1 frames drop oldest-first if a slow client falls behind.
+        meta_q: deque[bytes] = deque()
+        frame_q: deque[bytes] = deque(maxlen=max(16, len(active_items) * 4))
+        ready = asyncio.Event()
 
         def _enqueue(packet: bytes, *, droppable: bool) -> None:
-            try:
-                out_q.put_nowait(packet)
-            except asyncio.QueueFull:
-                if droppable:
-                    return
-                try:
-                    out_q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-                try:
-                    out_q.put_nowait(packet)
-                except asyncio.QueueFull:
-                    pass
+            if droppable:
+                frame_q.append(packet)
+            else:
+                if len(meta_q) >= max(64, len(active_items) * 8):
+                    meta_q.popleft()
+                meta_q.append(packet)
+            ready.set()
 
         async def _pump_frames(item: StreamMuxItem, state: RealtimeStreamState) -> None:
             ev = asyncio.Event()
@@ -853,15 +1131,21 @@ class Streams:
                 pump_tasks.append(asyncio.create_task(_pump_frames(item, state)))
 
         try:
-            while any(not t.done() for t in pump_tasks):
+            while any(not t.done() for t in pump_tasks) or meta_q or frame_q:
+                if meta_q:
+                    yield meta_q.popleft()
+                    continue
+                if frame_q:
+                    yield frame_q.popleft()
+                    continue
+                ready.clear()
+                if not any(not t.done() for t in pump_tasks):
+                    break
                 try:
-                    pkt = await asyncio.wait_for(out_q.get(), timeout=12.0)
+                    await asyncio.wait_for(ready.wait(), timeout=12.0)
                 except TimeoutError:
                     yield pack_mux_packet(MUX_KIND_KEEPALIVE, "", b"")
                     continue
-                if pkt is None:
-                    break
-                yield pkt
         finally:
             for t in pump_tasks:
                 t.cancel()
@@ -895,8 +1179,14 @@ class Streams:
             state.meta_waiters.discard(ev)
 
     def snapshot(
-        self, key: str, *, raw: bool = False, include_image: bool = True
+        self,
+        key: str,
+        *,
+        raw: bool = False,
+        include_image: bool = True,
+        max_width: int = 0,
     ) -> Data | None:
+        mw = max(0, min(int(max_width or 0), 3840))
         state = self.states.get(key)
         if state is not None:
             snap = state.meta_payload()
@@ -913,7 +1203,7 @@ class Streams:
                     if use_annotated
                     else state.frame_seq
                 )
-                cache_key = (key, use_annotated)
+                cache_key = (key, use_annotated, mw)
                 cached = self._encoded_cache.get(cache_key)
                 if cached is not None and cached[0] == seq_key:
                     img = cached[1]
@@ -922,10 +1212,17 @@ class Streams:
                     annotated = annotate_frame(
                         frame, list(state.detections), roi_eff, state.hud_text()
                     )
+                    if mw > 0:
+                        annotated = _resize_max_side(annotated, mw)
                     img = encode(annotated, 82)
+                    if len(self._encoded_cache) >= 128:
+                        self._encoded_cache.clear()
                     self._encoded_cache[cache_key] = (seq_key, img)
                 else:
-                    img = encode(frame)
+                    work = _resize_max_side(frame, mw) if mw > 0 else frame
+                    img = encode(work)
+                    if len(self._encoded_cache) >= 128:
+                        self._encoded_cache.clear()
                     self._encoded_cache[cache_key] = (seq_key, img)
                 snap["image"] = img
                 snap["annotated"] = use_annotated
@@ -945,16 +1242,19 @@ class Streams:
             if frame_state is not None:
                 seq, frame, tracked, roi, hud, want_annotate = frame_state
                 use_annotated = (not raw) and want_annotate
-                cache_key = (key, use_annotated)
+                cache_key = (key, use_annotated, mw)
                 cached = self._encoded_cache.get(cache_key)
                 if cached is not None and cached[0] == seq:
                     img = cached[1]
                 elif use_annotated:
                     annotated = annotate_frame(frame, tracked, roi, hud)
+                    if mw > 0:
+                        annotated = _resize_max_side(annotated, mw)
                     img = encode(annotated, 82)
                     self._encoded_cache[cache_key] = (seq, img)
                 else:
-                    img = encode(frame)
+                    work = _resize_max_side(frame, mw) if mw > 0 else frame
+                    img = encode(work)
                     self._encoded_cache[cache_key] = (seq, img)
                 snap["image"] = img
                 snap["annotated"] = use_annotated
@@ -1002,8 +1302,8 @@ class Streams:
             state.mark_stopped()
         self.snapshots.pop(key, None)
         self.raw_frames.pop(key, None)
-        self._encoded_cache.pop((key, True), None)
-        self._encoded_cache.pop((key, False), None)
+        for ckey in [k for k in self._encoded_cache if k[0] == key]:
+            self._encoded_cache.pop(ckey, None)
         self.mux_streams.pop(key, None)
         self.mux_gen.pop(key, None)
         tasks: list[asyncio.Task[None]] = []
@@ -1112,9 +1412,12 @@ class Streams:
             ]
             for m in mounts:
                 cls = plugin_classes.get(m.plugin)
-                if cls is not None and getattr(cls, "requires_base_model", False):
-                    if m.threshold is not None:
-                        cand_thresholds.append(float(m.threshold))
+                if (
+                    cls is not None
+                    and getattr(cls, "requires_base_model", False)
+                    and m.threshold is not None
+                ):
+                    cand_thresholds.append(float(m.threshold))
             base_res = self.registry.infer(
                 base_spec,
                 {
@@ -1162,8 +1465,7 @@ class Streams:
                 tagged["plugin"] = m.plugin
                 merged_dets.append(tagged)
             p_score = float(res.get("score", 0.0) or 0.0)
-            if p_score > max_plugin_score:
-                max_plugin_score = p_score
+            max_plugin_score = max(max_plugin_score, p_score)
             summary = {
                 k: v
                 for k, v in res.items()
@@ -1300,6 +1602,7 @@ class Streams:
         if shutdown_pools:
             self._infer_pool.shutdown(wait=False, cancel_futures=True)
             self._io_pool.shutdown(wait=False, cancel_futures=True)
+            self._capture_pool.shutdown(wait=False, cancel_futures=True)
 
     async def _capture_loop(self, state: RealtimeStreamState) -> None:
         """Dedicated smooth video capture loop — completely decoupled from AI inference."""
@@ -1313,6 +1616,7 @@ class Streams:
         last_err_logged_at = 0.0
         had_error = False
         last_frame_mono = 0.0
+        gb_started_mono = 0.0
         log.info(
             "stream sampler started",
             extra={
@@ -1344,11 +1648,13 @@ class Streams:
                             gb_session = await self.gb28181.start_play(
                                 gb_dev, gb_ch, transport=gb_transport
                             )
-                        sampler = await self._run_io_sync(Sampler, s, gb_session)
-                    frame = await self._run_io_sync(
+                            gb_started_mono = loop.time()
+                        sampler = await self._run_capture_sync(Sampler, s, gb_session)
+                    frame = await self._run_capture_sync(
                         sampler.read_frame, apply_diff=False
                     )
                     if frame is not None:
+                        recovered_or_first = had_error or state.frames_captured == 0
                         if had_error:
                             had_error = False
                             last_err_msg = ""
@@ -1376,6 +1682,30 @@ class Streams:
                         state.frames_captured += 1
                         state.capture_error = None
                         state.notify_frame()
+                        if recovered_or_first:
+                            state.updated_at = time.time()
+                            state.meta_seq += 1
+                            self.snapshots[s.id] = {**state.meta_payload(), "image": None}
+                            state.notify_meta()
+                    elif gb_session is not None and gb_session.receiver is not None:
+                        rec = gb_session.receiver
+                        now_mono = loop.time()
+                        if rec.is_closed:
+                            raise OSError("GB28181 media session closed by device")
+                        if (
+                            rec.packets == 0
+                            and gb_started_mono > 0.0
+                            and (now_mono - gb_started_mono) >= _GB_NO_PACKET_RECONNECT_SEC
+                        ):
+                            raise OSError(
+                                f"GB28181 RTP timeout: no packets received on port {rec.rtp_port}"
+                            )
+                        if (
+                            rec.packets > 0
+                            and rec.last_packet_at > 0.0
+                            and (time.time() - rec.last_packet_at) >= _GB_STALE_PACKET_RECONNECT_SEC
+                        ):
+                            raise OSError("GB28181 RTP media stream stalled")
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -1383,7 +1713,21 @@ class Streams:
                     state.capture_error = err_msg
                     state.updated_at = time.time()
                     state.meta_seq += 1
+                    self.snapshots[s.id] = {**state.meta_payload(), "image": None}
                     state.notify_meta()
+                    # Tear down dead/stalled GB28181 session so the next iteration re-INVITEs cleanly.
+                    if gb_session is not None:
+                        old_sampler, sampler = sampler, None
+                        old_gb, gb_session = gb_session, None
+                        gb_started_mono = 0.0
+                        if old_sampler is not None:
+                            await asyncio.shield(
+                                self._run_capture_sync(old_sampler.close)
+                            )
+                        if self.gb28181 is not None:
+                            await asyncio.shield(
+                                self.gb28181.stop_play(old_gb.call_id)
+                            )
                     now_mono = time.monotonic()
                     if (
                         err_msg != last_err_msg

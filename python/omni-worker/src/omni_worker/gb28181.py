@@ -24,6 +24,7 @@ import struct
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -52,6 +53,20 @@ _MAX_H264_FU_BYTES = 4 * 1024 * 1024
 _MAX_SIP_HEADER_BYTES = 64 * 1024
 _MAX_SIP_BODY_BYTES = 2 * 1024 * 1024
 _DIRECT_FRAME_STALE_SEC = 5.0
+# Pre-buffer latest keyframe-aligned PS/H.264 GOP so attaching decoders start immediately
+# instead of waiting 2-4s for the next periodic IDR.
+_BRIDGE_PREROLL_BYTES = 1024 * 1024
+_BRIDGE_PREROLL_PACKETS = 1200
+# Brief window to accept a mismatched SSRC on a freshly allocated per-session RTP port
+# without discarding the camera's initial IDR keyframe.
+_SSRC_MISMATCH_GRACE_SEC = 0.15
+_SSRC_MISMATCH_PROMOTE_PKTS = 4
+_SSRC_MISMATCH_BUF_MAX = 32
+# Bound the H.264 depacketizer buffer so a dropped FU-A tail can never wedge the next IDR.
+_FU_IDLE_RESET_SEC = 1.0
+# Cap per-HTTP-client backlog so a slow FFmpeg reader drops stale bytes instead of stalling the
+# RTP receive thread (which would otherwise drop live UDP packets at the kernel socket buffer).
+_BRIDGE_CLIENT_QUEUE_MAX = 512
 
 
 def _validate_sip_token(value: str, label: str) -> str:
@@ -366,6 +381,8 @@ class _H264Depacketizer:
 
     def __init__(self) -> None:
         self._fu_buf = bytearray()
+        self._fu_started_at = 0.0
+        self._last_nal_type = 0
 
     def push(self, payload: bytes) -> bytes:
         if not payload:
@@ -373,6 +390,7 @@ class _H264Depacketizer:
         nal_type = payload[0] & 0x1F
         if 1 <= nal_type <= 23:
             self._fu_buf.clear()
+            self._last_nal_type = nal_type
             return b"\x00\x00\x00\x01" + payload
         if nal_type == 24:  # STAP-A
             self._fu_buf.clear()
@@ -385,6 +403,8 @@ class _H264Depacketizer:
                     out.extend(b"\x00\x00\x00\x01")
                     out.extend(payload[pos : pos + size])
                 pos += size
+            if out:
+                self._last_nal_type = 24
             return bytes(out)
         if nal_type == 28 and len(payload) >= 2:  # FU-A
             fu_indicator = payload[0]
@@ -392,11 +412,19 @@ class _H264Depacketizer:
             start = bool(fu_header & 0x80)
             end = bool(fu_header & 0x40)
             orig_nal_header = (fu_indicator & 0xE0) | (fu_header & 0x1F)
+            now = time.monotonic()
             if start:
                 self._fu_buf = bytearray(b"\x00\x00\x00\x01")
                 self._fu_buf.append(orig_nal_header)
                 self._fu_buf.extend(payload[2:])
+                self._fu_started_at = now
+                self._last_nal_type = orig_nal_header & 0x1F
             elif self._fu_buf:
+                # A fragment whose previous FU-A never ended (lost tail) would otherwise corrupt
+                # every following frame until the next IDR; drop the stale partial NAL.
+                if now - self._fu_started_at > _FU_IDLE_RESET_SEC:
+                    self._fu_buf.clear()
+                    return b""
                 if len(self._fu_buf) + len(payload) - 2 > _MAX_H264_FU_BYTES:
                     self._fu_buf.clear()
                     return b""
@@ -405,8 +433,8 @@ class _H264Depacketizer:
                 res = bytes(self._fu_buf)
                 self._fu_buf.clear()
                 return res
-        else:
-            self._fu_buf.clear()
+            return b""
+        self._fu_buf.clear()
         return b""
 
 
@@ -440,10 +468,25 @@ class RtpStreamReceiver:
         self.bytes_received = 0
         self.payload_type: int | None = None
         self.last_packet_at = 0.0
+        self._created_mono = time.monotonic()
         self._closed = threading.Event()
         self._media_ready = threading.Event()
         self._queues_lock = threading.Lock()
         self._client_queues: list[queue.Queue[bytes | None]] = []
+        # Rolling keyframe-aligned preroll buffer kept updated across the session lifetime so
+        # both first attach and any decoder reconnect start on a valid PS/H.264 keyframe.
+        self._preroll: deque[bytes] = deque()
+        self._preroll_bytes = 0
+        self._preroll_lock = threading.Lock()
+        self._mismatch_ssrc: int | None = None
+        self._mismatch_first_mono: float = 0.0
+        self._mismatch_buf: list[bytes] = []
+        # Latest H.264 parameter sets + IDR (Annex-B) so a newly attached FFmpeg can start
+        # decoding immediately even if the next IDR is seconds away.
+        self._h264_sps: bytes = b""
+        self._h264_pps: bytes = b""
+        self._h264_last_idr: bytes = b""
+        self._h264_param_lock = threading.Lock()
         self._direct_lock = threading.Lock()
         self._direct_frame: np.ndarray | None = None
         self._direct_at = 0.0
@@ -452,25 +495,53 @@ class RtpStreamReceiver:
         self._udp_sock: socket.socket | None = None
         self._tcp_sock: socket.socket | None = None
         self._tcp_client: socket.socket | None = None
+        self._http_server: ThreadingHTTPServer | None = None
+        self._http_thread: threading.Thread | None = None
 
-        if self.transport == "tcp":
-            self._tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._tcp_sock.bind((bind_host, rtp_port))
-            self._tcp_sock.listen(2)
-            self.rtp_port = int(self._tcp_sock.getsockname()[1])
-            self._tcp_sock.settimeout(0.25)
-        else:
-            self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._udp_sock.bind((bind_host, rtp_port))
-            self.rtp_port = int(self._udp_sock.getsockname()[1])
-            self._udp_sock.settimeout(0.25)
+        try:
+            if self.transport == "tcp":
+                self._tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self._tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self._tcp_sock.bind((bind_host, rtp_port))
+                self._tcp_sock.listen(2)
+                self.rtp_port = int(self._tcp_sock.getsockname()[1])
+                self._tcp_sock.settimeout(0.25)
+            else:
+                self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self._udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                # Larger receive buffer absorbs keyframe bursts without kernel-side packet loss.
+                try:
+                    self._udp_sock.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024
+                    )
+                except OSError:
+                    pass
+                self._udp_sock.bind((bind_host, rtp_port))
+                self.rtp_port = int(self._udp_sock.getsockname()[1])
+                self._udp_sock.settimeout(0.25)
 
-        self._http_server = self._start_http_bridge()
-        self.local_stream_url = (
-            f"http://127.0.0.1:{self._http_server.server_address[1]}/live.ps"
-        )
+            self._http_server = self._start_http_bridge()
+            self.local_stream_url = (
+                f"http://127.0.0.1:{self._http_server.server_address[1]}/live.ps"
+            )
+        except OSError:
+            # Never leak a bound socket / HTTP bridge if construction fails part-way.
+            for sock in (self._tcp_sock, self._udp_sock):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            self._tcp_sock = None
+            self._udp_sock = None
+            if self._http_server is not None:
+                try:
+                    self._http_server.shutdown()
+                    self._http_server.server_close()
+                except OSError:
+                    pass
+                self._http_server = None
+            raise
         recv_target = (
             self._recv_loop_tcp if self.transport == "tcp" else self._recv_loop_udp
         )
@@ -481,28 +552,57 @@ class RtpStreamReceiver:
         )
         self._recv_thread.start()
 
+    @property
+    def is_closed(self) -> bool:
+        return self._closed.is_set()
+
+    def subscribe_stream(self) -> tuple[list[bytes], queue.Queue[bytes | None]] | None:
+        """Attaches an in-process decoder queue and returns (preroll_chunks, live_queue)."""
+        q: queue.Queue[bytes | None] = queue.Queue(maxsize=_BRIDGE_CLIENT_QUEUE_MAX)
+        with self._queues_lock:
+            if self._closed.is_set():
+                return None
+            preroll = self._preroll_for_attach()
+            self._client_queues.append(q)
+        return preroll, q
+
+    def unsubscribe_stream(self, q: queue.Queue[bytes | None]) -> None:
+        with self._queues_lock:
+            if q in self._client_queues:
+                self._client_queues.remove(q)
+
     def _start_http_bridge(self) -> ThreadingHTTPServer:
         receiver = self
 
         class _Handler(BaseHTTPRequestHandler):
+            # HTTP/1.0 raw byte streaming avoids chunked framing overhead and lets FFmpeg
+            # read live MPEG-PS/H.264 bytes continuously without seeking or premature EOF.
+            protocol_version = "HTTP/1.0"
+
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
             def do_GET(self) -> None:
-                q: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
-                with receiver._queues_lock:
-                    if receiver._closed.is_set():
-                        self.send_response(503)
-                        self.end_headers()
-                        return
-                    receiver._client_queues.append(q)
+                attached = receiver.subscribe_stream()
+                if attached is None:
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                preroll, q = attached
                 content_type = (
                     "video/H264" if receiver.payload_type == 98 else "video/MP2P"
                 )
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 try:
+                    for chunk in preroll:
+                        if not chunk:
+                            continue
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
                     while not receiver._closed.is_set():
                         try:
                             chunk = q.get(timeout=0.5)
@@ -510,33 +610,99 @@ class RtpStreamReceiver:
                             continue
                         if chunk is None:
                             break
-                        try:
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                        except OSError:
-                            break
+                        if not chunk:
+                            continue
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except OSError:
+                    pass
                 finally:
-                    with receiver._queues_lock:
-                        if q in receiver._client_queues:
-                            receiver._client_queues.remove(q)
+                    receiver.unsubscribe_stream(q)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        threading.Thread(
+        server.daemon_threads = True
+        self._http_thread = threading.Thread(
             target=server.serve_forever,
             name=f"gb-http-{self.rtp_port}",
             daemon=True,
-        ).start()
+        )
+        self._http_thread.start()
         return server
 
-    def _enqueue_stream_bytes(self, data: bytes) -> None:
+    def _record_h264(self, annexb: bytes) -> bool:
+        """Tracks latest SPS/PPS/IDR and returns True if this chunk contains an IDR slice."""
+        saw_idr = False
+        pos = 0
+        n = len(annexb)
+        while pos + 5 <= n:
+            start = annexb.find(b"\x00\x00\x00\x01", pos)
+            if start == -1:
+                break
+            next_start = annexb.find(b"\x00\x00\x00\x01", start + 4)
+            end = n if next_start == -1 else next_start
+            nal = annexb[start:end]
+            if len(nal) > 5:
+                nal_type = nal[4] & 0x1F
+                if nal_type == 7:
+                    with self._h264_param_lock:
+                        self._h264_sps = nal
+                elif nal_type == 8:
+                    with self._h264_param_lock:
+                        self._h264_pps = nal
+                elif nal_type == 5:
+                    saw_idr = True
+                    with self._h264_param_lock:
+                        self._h264_last_idr = nal
+            pos = end if next_start != -1 else n
+        return saw_idr
+
+    def _preroll_for_attach(self) -> list[bytes]:
+        with self._preroll_lock:
+            preroll = list(self._preroll)
+        if self.payload_type == 98:
+            with self._h264_param_lock:
+                prefix = self._h264_sps + self._h264_pps
+                idr = self._h264_last_idr
+            if prefix:
+                joined = b"".join(preroll)
+                if idr and idr not in joined:
+                    return [prefix + idr, *preroll]
+                return [prefix, *preroll]
+            return preroll
+        if preroll and self.payload_type == 96:
+            # MPEG-PS: align to the first PS pack header so FFmpeg probes cleanly on a pack boundary.
+            joined = b"".join(preroll)
+            pack_idx = joined.find(b"\x00\x00\x01\xba")
+            if pack_idx > 0:
+                joined = joined[pack_idx:]
+            return [joined]
+        return preroll
+
+    def _enqueue_stream_bytes(self, data: bytes, *, is_keyframe_start: bool = False) -> None:
         if not data:
             return
         with self._queues_lock:
             queues = list(self._client_queues)
+            with self._preroll_lock:
+                if is_keyframe_start:
+                    # Anchor rolling GOP buffer on the latest keyframe boundary so late or
+                    # reconnecting decoders decode frame #1 immediately without waiting a GOP.
+                    self._preroll.clear()
+                    self._preroll_bytes = 0
+                self._preroll.append(data)
+                self._preroll_bytes += len(data)
+                while (
+                    self._preroll_bytes > _BRIDGE_PREROLL_BYTES
+                    or len(self._preroll) > _BRIDGE_PREROLL_PACKETS
+                ):
+                    dropped = self._preroll.popleft()
+                    self._preroll_bytes -= len(dropped)
         for q in queues:
             try:
                 q.put_nowait(data)
             except queue.Full:
+                # Drop oldest queued bytes so decoder stays close to live instead of
+                # stalling the RTP receive thread.
                 try:
                     q.get_nowait()
                 except queue.Empty:
@@ -552,7 +718,32 @@ class RtpStreamReceiver:
             return
         pt, _seq, _ts, pkt_ssrc, payload = parsed
         if self._expected_ssrc is not None and pkt_ssrc != self._expected_ssrc:
+            # Many IPCs/NVRs ignore SDP y= and send their own SSRC. Buffer mismatched packets
+            # briefly on this freshly-allocated port and promote them as soon as a consistent
+            # stream is confirmed, so the very first IDR keyframe is never lost.
+            if self.packets == 0:
+                now_mono = time.monotonic()
+                if self._mismatch_ssrc != pkt_ssrc:
+                    self._mismatch_ssrc = pkt_ssrc
+                    self._mismatch_first_mono = now_mono
+                    self._mismatch_buf = [packet]
+                elif len(self._mismatch_buf) < _SSRC_MISMATCH_BUF_MAX:
+                    self._mismatch_buf.append(packet)
+                if (
+                    len(self._mismatch_buf) >= _SSRC_MISMATCH_PROMOTE_PKTS
+                    or (now_mono - self._mismatch_first_mono) >= _SSRC_MISMATCH_GRACE_SEC
+                ):
+                    self._expected_ssrc = pkt_ssrc
+                    buffered = self._mismatch_buf
+                    self._mismatch_buf = []
+                    self._mismatch_ssrc = None
+                    for buffered_pkt in buffered:
+                        self._handle_rtp_packet(buffered_pkt)
+                return
             return
+        if self._mismatch_buf:
+            self._mismatch_buf.clear()
+            self._mismatch_ssrc = None
         self.packets += 1
         self.bytes_received += len(payload)
         self.payload_type = pt
@@ -578,11 +769,18 @@ class RtpStreamReceiver:
             self._media_ready.set()
             annexb = self._h264.push(payload)
             if annexb:
-                self._enqueue_stream_bytes(annexb)
+                saw_idr = self._record_h264(annexb)
+                self._enqueue_stream_bytes(annexb, is_keyframe_start=saw_idr)
         else:
-            # PT 96 MPEG-PS (GB/T 28181 mandatory default) or raw stream
+            # PT 96 MPEG-PS (GB/T 28181 mandatory default) or raw stream.
+            # In GB28181 PS, cameras precede each IDR with a PS Pack Header (00 00 01 BA)
+            # accompanied by System Header (00 00 01 BB) / Program Stream Map (00 00 01 BC).
+            is_ps_key = payload.startswith(b"\x00\x00\x01\xba") and (
+                b"\x00\x00\x01\xbb" in payload[:128]
+                or b"\x00\x00\x01\xbc" in payload[:128]
+            )
             self._media_ready.set()
-            self._enqueue_stream_bytes(payload)
+            self._enqueue_stream_bytes(payload, is_keyframe_start=is_ps_key)
 
     def _recv_loop_udp(self) -> None:
         assert self._udp_sock is not None
@@ -593,7 +791,10 @@ class RtpStreamReceiver:
                 continue
             except OSError:
                 break
-            self._handle_rtp_packet(packet)
+            try:
+                self._handle_rtp_packet(packet)
+            except Exception:
+                logger.debug("GB28181 RTP packet dropped", exc_info=True)
 
     def _recv_exact(self, conn: socket.socket, size: int) -> bytes | None:
         buf = bytearray()
@@ -618,7 +819,14 @@ class RtpStreamReceiver:
                 continue
             except OSError:
                 break
+            # Replace any previous stale TCP media connection (camera reconnected).
+            old = self._tcp_client
             self._tcp_client = conn
+            if old is not None and old is not conn:
+                try:
+                    old.close()
+                except OSError:
+                    pass
             conn.settimeout(0.25)
             try:
                 while not self._closed.is_set():
@@ -631,9 +839,13 @@ class RtpStreamReceiver:
                     packet = self._recv_exact(conn, pkt_len)
                     if packet is None:
                         break
-                    self._handle_rtp_packet(packet)
+                    try:
+                        self._handle_rtp_packet(packet)
+                    except Exception:
+                        logger.debug("GB28181 TCP RTP packet dropped", exc_info=True)
             finally:
-                self._tcp_client = None
+                if self._tcp_client is conn:
+                    self._tcp_client = None
                 try:
                     conn.close()
                 except OSError:
@@ -670,11 +882,19 @@ class RtpStreamReceiver:
                     sock.close()
                 except OSError:
                     pass
-        try:
-            self._http_server.shutdown()
-            self._http_server.server_close()
-        except OSError:
-            pass
+        self._tcp_client = None
+        self._tcp_sock = None
+        self._udp_sock = None
+        if self._http_server is not None:
+            try:
+                self._http_server.shutdown()
+                self._http_server.server_close()
+            except OSError:
+                pass
+            self._http_server = None
+        with self._preroll_lock:
+            self._preroll.clear()
+            self._preroll_bytes = 0
 
 
 @dataclass
@@ -835,6 +1055,7 @@ class Gb28181Server:
         self._reaper_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._play_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._pending_invite_uris: dict[str, str] = {}
 
     def _spawn_bg(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         task: asyncio.Task[Any] = asyncio.create_task(coro)
@@ -959,6 +1180,7 @@ class Gb28181Server:
         self._tcp_writers.clear()
         self._tcp_addr_writers.clear()
         self._device_tcp_writers.clear()
+        self._pending_invite_uris.clear()
         if self.tcp_server is not None:
             self.tcp_server.close()
             await self.tcp_server.wait_closed()
@@ -1033,11 +1255,16 @@ class Gb28181Server:
             if not writer.is_closing():
                 try:
                     writer.write(payload)
+                    # UDP-style retransmission uses the same writer; TCP writes buffer in the
+                    # transport, so nothing else is required here.
                 except OSError:
                     pass
             return
         if self.transport is not None and not self.transport.is_closing():
-            self.transport.sendto(payload, addr)
+            try:
+                self.transport.sendto(payload, addr)
+            except OSError:
+                pass
 
     def _find_tcp_writer(
         self, addr: tuple[str, int], device_id: str = ""
@@ -1186,7 +1413,7 @@ class Gb28181Server:
         if msg is None:
             return
         if not msg.is_request:
-            await self._handle_response(msg)
+            await self._handle_response(msg, addr, proto=proto, writer=writer)
             return
         if msg.method == "REGISTER":
             await self._handle_register(msg, addr, proto=proto, writer=writer)
@@ -1196,7 +1423,12 @@ class Gb28181Server:
             call_id = msg.header("call-id")
             self._send_raw(self._build_response(msg, 200, "OK"), addr, writer=writer)
             if call_id in self.sessions:
-                await self._close_session(call_id, send_bye=False)
+                # Close the media session off the signaling path so a slow receiver shutdown
+                # can never stall processing of subsequent SIP packets on this connection.
+                self._spawn_bg(self._close_session(call_id, send_bye=False))
+        elif msg.method == "ACK":
+            # Absorb stray/retransmitted ACK without replying.
+            return
         else:
             self._send_raw(self._build_response(msg, 200, "OK"), addr, writer=writer)
 
@@ -1433,7 +1665,14 @@ class Gb28181Server:
             device_id=session.device_id,
         )
 
-    async def _handle_response(self, msg: SipMessage) -> None:
+    async def _handle_response(
+        self,
+        msg: SipMessage,
+        addr: tuple[str, int] | None = None,
+        *,
+        proto: str = "UDP",
+        writer: asyncio.StreamWriter | None = None,
+    ) -> None:
         call_id = msg.header("call-id")
         if not call_id:
             return
@@ -1441,10 +1680,53 @@ class Gb28181Server:
         if fut is not None and not fut.done():
             if msg.status_code < 200:
                 return  # Ignore 100 Trying / 180 Ringing
+            if msg.status_code >= 300 and addr is not None:
+                # RFC 3261: non-2xx final responses to INVITE are ACKed hop-by-hop.
+                self._send_raw(
+                    self._build_non_2xx_ack(msg, proto), addr, writer=writer
+                )
             fut.set_result(msg)
             return
-        if msg.status_code == 200 and call_id in self.sessions:
-            self._send_ack(self.sessions[call_id])
+        if 200 <= msg.status_code < 300 and call_id in self.sessions:
+            # 2xx responses to INVITE (and their retransmissions) must be ACKed.
+            session = self.sessions[call_id]
+            if self._sip_proto(session.sip_transport) == "TCP":
+                # ACK over TCP is written inline on the known writer; no connect needed.
+                self._send_ack(session)
+            else:
+                self._spawn_bg(self._send_ack_bg(session))
+
+    async def _send_ack_bg(self, session: Gb28181PlaySession) -> None:
+        try:
+            self._send_ack(session)
+        except Exception:
+            logger.debug("GB28181 ACK failed", exc_info=True)
+
+    def _build_non_2xx_ack(self, msg: SipMessage, proto: str) -> bytes:
+        # RFC 3261 §17.1.1.3: ACK for a non-2xx final response MUST copy the top Via
+        # (same transaction branch) and original INVITE Request-URI.
+        sip_proto = self._sip_proto(proto)
+        top_via = (
+            msg.vias[0]
+            if msg.vias
+            else f"SIP/2.0/{sip_proto} {self.advertised_ip()}:{self.actual_port or self.config.listen_port};rport;branch=z9hG4bK{secrets.token_hex(8)}"
+        )
+        call_id = msg.header("call-id")
+        req_uri = self._pending_invite_uris.get(
+            call_id, f"sip:{self.config.sip_domain}"
+        )
+        cseq_num = (msg.header("cseq").split(" ") or ["1"])[0]
+        lines = [
+            f"ACK {req_uri} SIP/2.0",
+            f"Via: {top_via}",
+            f"From: {msg.header('from')}",
+            f"To: {msg.header('to')}",
+            f"Call-ID: {call_id}",
+            f"CSeq: {cseq_num} ACK",
+            "Max-Forwards: 70",
+            "Content-Length: 0",
+        ]
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
 
     async def _send_sip_message_xml(self, dev: Gb28181Device, xml_body: str) -> None:
         body_bytes = xml_body.encode("utf-8")
@@ -1654,6 +1936,10 @@ class Gb28181Server:
                 loop = asyncio.get_running_loop()
                 fut: asyncio.Future[SipMessage] = loop.create_future()
                 self._pending_invites[call_id] = fut
+                self._pending_invite_uris[call_id] = (
+                    f"sip:{channel_id}@{dev.ip}:{dev.port}"
+                )
+                invite_task: asyncio.Task[None] | None = None
                 try:
                     await self._send_to_peer_async(
                         invite_raw,
@@ -1661,6 +1947,18 @@ class Gb28181Server:
                         proto=sip_proto,
                         device_id=dev.device_id,
                     )
+                    # UDP INVITE retransmission (RFC 3261 T1=500ms, exponential backoff) so a
+                    # single dropped datagram never costs the full 8s timeout before video starts.
+                    if sip_proto == "UDP":
+                        invite_task = self._spawn_bg(
+                            self._retransmit_invite_udp(
+                                call_id,
+                                invite_raw,
+                                (dev.ip, dev.port),
+                                fut,
+                                timeout=timeout,
+                            )
+                        )
                     resp = await asyncio.wait_for(fut, timeout=timeout)
                 except TimeoutError as exc:
                     raise ValueError(
@@ -1668,6 +1966,9 @@ class Gb28181Server:
                     ) from exc
                 finally:
                     self._pending_invites.pop(call_id, None)
+                    self._pending_invite_uris.pop(call_id, None)
+                    if invite_task is not None and not invite_task.done():
+                        invite_task.cancel()
 
                 if resp.status_code != 200:
                     raise ValueError(
@@ -1715,6 +2016,27 @@ class Gb28181Server:
             except BaseException:
                 await asyncio.shield(asyncio.to_thread(receiver.close))
                 raise
+
+    async def _retransmit_invite_udp(
+        self,
+        call_id: str,
+        invite_raw: bytes,
+        addr: tuple[str, int],
+        fut: asyncio.Future[SipMessage],
+        *,
+        timeout: float,
+    ) -> None:
+        interval = 0.5
+        deadline = time.monotonic() + max(1.0, timeout)
+        try:
+            while not fut.done() and time.monotonic() < deadline:
+                await asyncio.sleep(interval)
+                if fut.done() or self._pending_invites.get(call_id) is not fut:
+                    return
+                self._send_raw(invite_raw, addr)
+                interval = min(2.0, interval * 2.0)
+        except asyncio.CancelledError:
+            return
 
     async def stop_play(self, call_id: str) -> None:
         session = self.sessions.get(call_id)

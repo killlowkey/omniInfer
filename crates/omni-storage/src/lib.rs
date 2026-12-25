@@ -72,14 +72,14 @@ fn sql_string(s: &str) -> String {
 fn build_where(
     kind: &str,
     filters: &[JsonFilter<'_>],
-    params: &mut Vec<String>,
+    params: &mut Vec<rusqlite::types::Value>,
 ) -> Result<String> {
     let mut sql = format!("kind={}", sql_string(kind));
     for filter in filters {
         match filter {
             JsonFilter::Eq { field, value } => {
                 validate_json_field(field)?;
-                params.push((*value).to_owned());
+                params.push(rusqlite::types::Value::Text((*value).to_owned()));
                 sql.push_str(&format!(
                     " AND json_extract(body, '$.{field}')=?{}",
                     params.len()
@@ -92,7 +92,7 @@ fn build_where(
                 let mut clauses = Vec::with_capacity(pairs.len());
                 for (field, value) in *pairs {
                     validate_json_field(field)?;
-                    params.push((*value).to_owned());
+                    params.push(rusqlite::types::Value::Text((*value).to_owned()));
                     clauses.push(format!(
                         "json_extract(body, '$.{field}')=?{}",
                         params.len()
@@ -242,7 +242,7 @@ impl Sqlite {
         let mut params = Vec::new();
         let where_sql = build_where(kind, filters, &mut params)?;
         let limit_idx = params.len() + 1;
-        params.push(limit.to_string());
+        params.push(rusqlite::types::Value::Integer(limit as i64));
         let sql = format!(
             "SELECT body FROM resources WHERE {where_sql} ORDER BY rowid DESC LIMIT ?{limit_idx}"
         );
@@ -282,15 +282,15 @@ impl Sqlite {
             cols.join(", "),
             sql_string(kind)
         );
-        let mut params: Vec<String> = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
         if let Some((field, value)) = filter {
             validate_json_field(field)?;
-            params.push(value.to_owned());
+            params.push(rusqlite::types::Value::Text(value.to_owned()));
             sql.push_str(&format!(" AND json_extract(body, '$.{field}')=?1"));
         }
         let limit_idx = params.len() + 1;
         sql.push_str(&format!(" ORDER BY rowid DESC LIMIT ?{limit_idx}"));
-        params.push(limit.to_string());
+        params.push(rusqlite::types::Value::Integer(limit as i64));
         self.with_read(|db| {
             let mut stmt = db.prepare(&sql)?;
             let col_count = paths.len();
@@ -334,9 +334,9 @@ impl Sqlite {
                 rusqlite::params_from_iter(params.iter()),
                 |r| r.get(0),
             )?;
-            let mut page_params: Vec<String> = params.clone();
-            page_params.push(limit.to_string());
-            page_params.push(offset.to_string());
+            let mut page_params: Vec<rusqlite::types::Value> = params.clone();
+            page_params.push(rusqlite::types::Value::Integer(limit as i64));
+            page_params.push(rusqlite::types::Value::Integer(offset as i64));
             let mut stmt = db.prepare(&page_sql)?;
             let rows = stmt.query_map(
                 rusqlite::params_from_iter(page_params.iter()),

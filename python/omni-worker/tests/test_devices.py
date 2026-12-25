@@ -914,3 +914,80 @@ def test_gb28181_simultaneous_tcp_and_udp_with_tcp_passive_rtp(client):
         tcp_sock.close()
         udp_sock.close()
         tcp_thread.join(timeout=2)
+
+
+def test_gb28181_ssrc_mismatch_preserves_initial_keyframe_and_preroll(client):
+    from omni_worker.gb28181 import RtpStreamReceiver
+
+    # Expected SSRC does not match camera's actual SSRC (common on real NVRs/IPCs).
+    rec = RtpStreamReceiver("127.0.0.1", 0, ssrc="0123456789", transport="udp")
+    try:
+        actual_ssrc = 0x55AA1234
+        # Packet 1 carries PS Pack Header + System Header + PSM (keyframe anchor)
+        ps_key = b"\x00\x00\x01\xba" + b"\x00" * 10 + b"\x00\x00\x01\xbb\x00\x06" + b"\x11" * 6
+        ps_p = b"\x00\x00\x01\xe0\x00\x08\x80\x00\x00" + b"FRAME"
+        for seq, payload in enumerate([ps_key, ps_p, ps_p, ps_p], start=1):
+            pkt = (
+                struct.pack("!BBHII", 0x80, 96, seq, seq * 3600, actual_ssrc) + payload
+            )
+            rec._handle_rtp_packet(pkt)
+
+        # After 4 consistent packets, receiver promotes SSRC and replays all 4 packets
+        # without dropping the initial keyframe packet.
+        assert rec.packets == 4
+        assert rec.payload_type == 96
+
+        # First attach and reconnect both receive the keyframe-aligned preroll.
+        first = rec.subscribe_stream()
+        assert first is not None
+        preroll1, q1 = first
+        assert b"".join(preroll1).startswith(b"\x00\x00\x01\xba")
+        rec.unsubscribe_stream(q1)
+
+        second = rec.subscribe_stream()
+        assert second is not None
+        preroll2, q2 = second
+        assert b"".join(preroll2).startswith(b"\x00\x00\x01\xba")
+        rec.unsubscribe_stream(q2)
+    finally:
+        rec.close()
+        assert rec.is_closed is True
+
+    # Snapshot query parameters include_image=false & max_width work on running streams
+    start_res = client.post(
+        "/streams/start",
+        json={
+            "id": "snap-resize-test",
+            "name": "Snap Resize",
+            "url": "synthetic",
+            "fps": 10,
+            "threshold": 0.99,
+            "cooldown": 30,
+            "algorithm": MOCK,
+        },
+    )
+    assert start_res.status_code == 200
+    try:
+        deadline = time.monotonic() + 3.0
+        snap_small = None
+        while time.monotonic() < deadline:
+            r = client.get("/streams/snap-resize-test/snapshot?include_image=true&max_width=160")
+            assert r.status_code == 200
+            data = r.json()
+            if data.get("image"):
+                snap_small = data
+                break
+            time.sleep(0.05)
+        assert snap_small is not None
+        img_bytes = base64.b64decode(snap_small["image"])
+        decoded = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
+        assert decoded is not None
+        assert max(decoded.shape[:2]) <= 160
+
+        snap_no_img = client.get(
+            "/streams/snap-resize-test/snapshot?include_image=false"
+        ).json()
+        assert snap_no_img["image"] is None
+    finally:
+        client.post("/streams/stop", json={"id": "snap-resize-test"})
+

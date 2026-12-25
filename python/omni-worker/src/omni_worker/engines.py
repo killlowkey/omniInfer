@@ -1534,13 +1534,16 @@ class TritonEngine(InferenceEngine):
 
     def infer(self, data: Data) -> Data:
         t0 = time.perf_counter()
+        raw_image = data.get("image")
+        if not raw_image and isinstance(data.get("_frame"), np.ndarray):
+            raw_image = encode(data["_frame"])
         payload = {
             "inputs": [
                 {
                     "name": "image_b64",
                     "shape": [1],
                     "datatype": "BYTES",
-                    "data": [data.get("image", "")],
+                    "data": [raw_image or ""],
                 }
             ]
         }
@@ -1558,7 +1561,11 @@ class TritonEngine(InferenceEngine):
         body = r.json()
         if isinstance(body, dict) and "detections" in body:
             out = Result.model_validate(body).model_dump()
-            frame = decode(data["image"]) if data.get("image") else None
+            frame = (
+                data["_frame"]
+                if isinstance(data.get("_frame"), np.ndarray)
+                else (decode(raw_image) if raw_image else None)
+            )
             roi = data.get("roi") or self.spec.roi
             classes = data.get("classes") or self.spec.classes
             dets = list(out.get("detections", []))
@@ -1619,7 +1626,10 @@ class HttpEngine(InferenceEngine):
             if not token:
                 raise ValueError(f"missing API key env: {safe_env}")
             headers["Authorization"] = "Bearer " + token
-        r = httpx.post(url, json=data, headers=headers, timeout=20)
+        payload = {k: v for k, v in data.items() if k != "_frame"}
+        if "image" not in payload and isinstance(data.get("_frame"), np.ndarray):
+            payload["image"] = encode(data["_frame"])
+        r = httpx.post(url, json=payload, headers=headers, timeout=20)
         return Result.model_validate(r.raise_for_status().json()).model_dump(
             mode="json"
         )

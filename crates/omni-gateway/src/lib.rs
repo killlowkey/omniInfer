@@ -236,6 +236,7 @@ pub struct App {
     sim_streams: ShardedStreamRegistry,
     artifacts: artifacts::ArtifactStore,
     embed_cache: Arc<Mutex<dispatch::EmbedCache>>,
+    rerank_cache: Arc<Mutex<alerts::RerankCache>>,
     logs: logging::LogHub,
     started_at: u64,
 }
@@ -357,6 +358,7 @@ impl App {
             sim_streams: ShardedStreamRegistry::new(),
             artifacts,
             embed_cache: Default::default(),
+            rerank_cache: Default::default(),
             logs,
             started_at: now(),
         };

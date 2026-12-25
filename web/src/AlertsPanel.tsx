@@ -259,10 +259,6 @@ export default function AlertsPanel() {
   const [semanticQuery, setSemanticQuery] = useState('')
   const [semanticActive, setSemanticActive] = useState(false)
   const [semanticMode, setSemanticMode] = useState<'llm_rerank' | 'lexical_hybrid' | null>(null)
-  const semanticActiveRef = useRef(false)
-  const semanticQueryRef = useRef('')
-  semanticActiveRef.current = semanticActive
-  semanticQueryRef.current = semanticQuery
 
   // Detail drawer & triage form
   const [selected, setSelected] = useState<AlertRecord | null>(null)

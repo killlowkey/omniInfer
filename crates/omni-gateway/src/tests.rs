@@ -3321,3 +3321,115 @@ async fn alert_semantic_search_uses_llm_rerank_and_polarity_guard() {
         "polarity guard should reject contradiction: {neg_res}"
     );
 }
+
+#[tokio::test]
+async fn alert_semantic_search_caches_rerank_and_cools_down_failing_llm() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+    let worker = serve(Router::new().route(
+        "/chat",
+        post(move |Json(body): Json<Value>| {
+            let calls_inner = calls_srv.clone();
+            async move {
+                calls_inner.fetch_add(1, Ordering::SeqCst);
+                let prompt = body["messages"][0]["content"].as_str().unwrap_or("");
+                if prompt.contains("触发故障") {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "down"})));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "text": "{\"results\":[{\"id\":\"al_cache_1\",\"match\":true,\"score\":0.93,\"reason\":\"命中缓存测试\"}]}",
+                        "input_tokens": 50,
+                        "output_tokens": 20
+                    })),
+                )
+            }
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_cache", "url": worker, "seen": now(), "capabilities": ["ollama"]}),
+        )
+        .unwrap();
+    let rec = json!({
+        "id": "al_cache_1",
+        "stream_id": "s_cache",
+        "stream_name": "仓库入口",
+        "pipeline_id": "security",
+        "created": now(),
+        "triage_result": "confirmed",
+        "status": "pending",
+        "risk_level": "high",
+        "small_model": {"score": 0.9, "detections": [{"label": "person", "score": 0.9}]},
+        "vlm_review": {
+            "model": "ollama-qwen3-vl",
+            "confirmed": true,
+            "description": "仓库入口检测到人员走动并搬运货物。",
+            "reason": ""
+        }
+    });
+    app.db.put("alerts", &rec).unwrap();
+    app.index_alert_record(&rec).unwrap();
+
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    // 1. Repeated identical search hits RerankCache without hitting /chat a second time.
+    for _ in 0..2 {
+        let r: Value = client
+            .post(format!("{base}/api/v1/alerts/search"))
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"query": "仓库有人搬运"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r["search_mode"], "llm_rerank");
+        assert_eq!(r["total"], 1);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "second search should hit rerank cache");
+
+    // 2. Upstream LLM error falls back to lexical_hybrid and puts model into cooldown.
+    let fail_r: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "触发故障"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fail_r["search_mode"], "lexical_hybrid");
+    let calls_after_fail = calls.load(Ordering::SeqCst);
+    assert!(calls_after_fail >= 2, "failing search should attempt /chat at least once");
+
+    // Next distinct query during cooldown skips /chat immediately and uses lexical_hybrid.
+    let cooled: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "仓库入口人员"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cooled["search_mode"], "lexical_hybrid");
+    assert_eq!(cooled["total"], 1);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        calls_after_fail,
+        "cooldown should skip failing LLM"
+    );
+}

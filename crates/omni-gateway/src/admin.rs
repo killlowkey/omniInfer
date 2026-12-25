@@ -761,15 +761,13 @@ pub(crate) fn normalize_and_validate_stream(app: &App, v: &mut Value) -> anyhow:
             }
         }
 
-        if analysis_mode == "hybrid" {
-            if v["vlm_review"].is_object() || pipeline_id.is_empty() {
-                let raw_review = if v["vlm_review"].is_object() {
-                    v["vlm_review"].clone()
-                } else {
-                    json!({})
-                };
-                v["vlm_review"] = normalize_vlm_review(app, &raw_review, pipeline_id.is_empty())?;
-            }
+        if analysis_mode == "hybrid" && (v["vlm_review"].is_object() || pipeline_id.is_empty()) {
+            let raw_review = if v["vlm_review"].is_object() {
+                v["vlm_review"].clone()
+            } else {
+                json!({})
+            };
+            v["vlm_review"] = normalize_vlm_review(app, &raw_review, pipeline_id.is_empty())?;
         }
     }
 
@@ -1019,6 +1017,9 @@ pub async fn remove(State(app): State<App>, Path((kind, key)): Path<(String, Str
     }
     if kind == "streams" {
         app.streams.remove(&key);
+    }
+    if kind == "knowledge-bases" {
+        omni_kb::invalidate_vector_cache();
     }
     if kind == "apps" {
         if let Ok(mut buckets) = app.buckets.lock() {
@@ -1609,7 +1610,10 @@ pub async fn stream_multiplex(
             let mut stream = resp.bytes_stream();
             let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
             const MAX_PACKET: usize = 16 * 1024 * 1024;
-            while let Some(chunk_res) = stream.next().await {
+            while let Some(chunk_res) = tokio::select! {
+                _ = tx_clone.closed() => return,
+                next = stream.next() => next,
+            } {
                 let Ok(chunk) = chunk_res else {
                     break;
                 };
