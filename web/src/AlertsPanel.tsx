@@ -286,6 +286,8 @@ export default function AlertsPanel() {
   const listTopRef = useRef<HTMLDivElement>(null)
   const reqSeqRef = useRef(0)
   const statsSeqRef = useRef(0)
+  const drawerSessionRef = useRef(0)
+  const selectedIdRef = useRef<string | null>(null)
   const deepLinkHandledRef = useRef(false)
   const latestQueryKeyRef = useRef('')
   const latestItemsRef = useRef<AlertRecord[]>([])
@@ -299,6 +301,7 @@ export default function AlertsPanel() {
   )
   latestQueryKeyRef.current = currentQueryKey
   latestItemsRef.current = items
+  selectedIdRef.current = selected?.id ?? null
 
   const searching = semanticActive && loading
   const listReady =
@@ -309,6 +312,8 @@ export default function AlertsPanel() {
     resultMeta.reqSeq === reqSeqRef.current
 
   const openDetail = useCallback((alert: AlertRecord) => {
+    drawerSessionRef.current += 1
+    selectedIdRef.current = alert.id
     setSelected(alert)
     setCorrectedLabel(alert.human_feedback?.corrected_label ?? '')
     setNote(alert.human_feedback?.note ?? '')
@@ -333,6 +338,12 @@ export default function AlertsPanel() {
     } else {
       setEvidenceTab('crops')
     }
+  }, [])
+
+  const closeDetail = useCallback(() => {
+    drawerSessionRef.current += 1
+    selectedIdRef.current = null
+    setSelected(null)
   }, [])
 
   const refreshStatsOnly = useCallback(async () => {
@@ -438,6 +449,9 @@ export default function AlertsPanel() {
     }
     return loadStandardList()
   }, [semanticActive, semanticQuery, loadSemanticList, loadStandardList])
+
+  const latestLoadCurrentListRef = useRef(loadCurrentList)
+  latestLoadCurrentListRef.current = loadCurrentList
 
   // Fetch stats independently on mount
   useEffect(() => {
@@ -552,16 +566,9 @@ export default function AlertsPanel() {
     ) => {
       if (submittingIds.has(alert.id)) return
       const snapSeq = reqSeqRef.current
-
-      // Compute next candidate before mutating list
-      const curIdx = items.findIndex((it) => it.id === alert.id)
+      const snapKey = currentQueryKey
+      const snapDrawerSession = drawerSessionRef.current
       const willRemoveFromList = Boolean(statusFilter) && statusFilter !== verdict
-      const nextCandidate =
-        curIdx >= 0
-          ? willRemoveFromList
-            ? items[curIdx + 1] ?? items[curIdx - 1] ?? null
-            : items[curIdx + 1] ?? null
-          : null
 
       setSubmittingIds((prev) => {
         const next = new Set(prev)
@@ -585,7 +592,23 @@ export default function AlertsPanel() {
           ...(alert.matched_snippet ? { matched_snippet: alert.matched_snippet } : {}),
         }
 
-        if (reqSeqRef.current === snapSeq) {
+        const sameListGen =
+          reqSeqRef.current === snapSeq && latestQueryKeyRef.current === snapKey
+        const sameDrawerTarget =
+          drawerSessionRef.current === snapDrawerSession &&
+          selectedIdRef.current === alert.id
+
+        let nextCandidate: AlertRecord | null = null
+        if (sameListGen) {
+          const liveItems = latestItemsRef.current
+          const curIdx = liveItems.findIndex((it) => it.id === alert.id)
+          nextCandidate =
+            curIdx >= 0
+              ? willRemoveFromList
+                ? liveItems[curIdx + 1] ?? liveItems[curIdx - 1] ?? null
+                : liveItems[curIdx + 1] ?? null
+              : null
+
           if (willRemoveFromList) {
             setItems((prev) => prev.filter((it) => it.id !== mergedUpdated.id))
             setTotal((t) => Math.max(0, t - 1))
@@ -600,16 +623,18 @@ export default function AlertsPanel() {
           }
         }
 
-        if (extra?.fromDrawer && autoAdvance) {
-          if (nextCandidate) {
-            openDetail(nextCandidate)
-          } else if (willRemoveFromList) {
-            setSelected(null)
+        if (sameListGen && sameDrawerTarget) {
+          if (extra?.fromDrawer && autoAdvance) {
+            if (nextCandidate) {
+              openDetail(nextCandidate)
+            } else if (willRemoveFromList) {
+              closeDetail()
+            } else {
+              setSelected((cur) => (cur?.id === mergedUpdated.id ? mergedUpdated : cur))
+            }
           } else {
-            setSelected(mergedUpdated)
+            setSelected((cur) => (cur?.id === mergedUpdated.id ? mergedUpdated : cur))
           }
-        } else {
-          setSelected((cur) => (cur?.id === mergedUpdated.id ? mergedUpdated : cur))
         }
 
         void refreshStatsOnly()
@@ -621,7 +646,12 @@ export default function AlertsPanel() {
               ? '已确认真警，样本已归档至数据飞轮'
               : '已忽略该条告警'
         const tailMsg =
-          extra?.fromDrawer && autoAdvance && !nextCandidate && willRemoveFromList
+          sameListGen &&
+          sameDrawerTarget &&
+          extra?.fromDrawer &&
+          autoAdvance &&
+          !nextCandidate &&
+          willRemoveFromList
             ? '（本页当前筛选告警已全部复核完成）'
             : ''
         notice(`${baseMsg}${tailMsg}`, 'success')
@@ -640,7 +670,16 @@ export default function AlertsPanel() {
         })
       }
     },
-    [submittingIds, items, statusFilter, autoAdvance, openDetail, refreshStatsOnly, notice],
+    [
+      submittingIds,
+      currentQueryKey,
+      statusFilter,
+      autoAdvance,
+      openDetail,
+      closeDetail,
+      refreshStatsOnly,
+      notice,
+    ],
   )
 
   const validCheckedIds = useMemo(() => {
@@ -701,10 +740,14 @@ export default function AlertsPanel() {
     setBatchBusy(true)
     try {
       const res = await batchTriageAlerts({ ids: verifiedIds, verdict })
-      setCheckedIds(new Set())
       notice(`已批量${verdictText} ${res.updated} 条告警`, 'success')
       void refreshStatsOnly()
-      await loadCurrentList()
+      const sameListGen =
+        reqSeqRef.current === snapSeq && latestQueryKeyRef.current === snapKey
+      if (sameListGen) {
+        setCheckedIds(new Set())
+        await latestLoadCurrentListRef.current()
+      }
     } catch (err) {
       notice(err instanceof Error ? err.message : '批量处置失败', 'error')
     } finally {
@@ -1596,7 +1639,7 @@ export default function AlertsPanel() {
           title={`告警复核 · ${selected.stream_name || selected.pipeline_id}`}
           subtitle={`告警 ID：${selected.id} · ${time(selected.created)}`}
           width={760}
-          close={() => setSelected(null)}
+          close={closeDetail}
           headerExtra={
             <div className="row" style={{ gap: 4, flexShrink: 0 }}>
               <button
