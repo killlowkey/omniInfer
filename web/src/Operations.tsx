@@ -645,6 +645,7 @@ function StreamStage({
   paused = false,
   overlayOptions = DEFAULT_OVERLAY_OPTIONS,
   highlightedKey,
+  onExpand,
 }: {
   stream: Stream
   snapshot?: StreamSnapshot
@@ -652,6 +653,7 @@ function StreamStage({
   paused?: boolean
   overlayOptions?: OverlayOptions
   highlightedKey?: string | null
+  onExpand?: () => void
 }) {
   const [size, setSize] = useState<{ w: number; h: number }>()
   const [hasFrame, setHasFrame] = useState(false)
@@ -735,10 +737,22 @@ function StreamStage({
           <span className="stream-hud-pill mono">
             {snapshot.error
               ? snapshot.error
-              : `人体 ${personCount} · 物体 ${objectCount}${videoFps > 0 ? ` · ${videoFps}fps` : ''}${snapshot.latency_ms ? ` · 识别 ${Math.round(snapshot.latency_ms)}ms` : ''}`}
+              : `人 ${personCount} · 物 ${objectCount}${videoFps > 0 ? ` · ${videoFps}fps` : ''}${snapshot.latency_ms ? ` · ${Math.round(snapshot.latency_ms)}ms` : ''}`}
           </span>
         )}
       </div>
+
+      {!large && stream.running && onExpand && (
+        <button
+          type="button"
+          className="stream-stage-expand"
+          title="放大查看"
+          aria-label="放大查看"
+          onClick={onExpand}
+        >
+          <Maximize2 />
+        </button>
+      )}
     </div>
   )
 }
@@ -759,75 +773,49 @@ function StreamCard({
 
   const algName = data.algorithms.find((a) => a.id === stream.algorithm_id)?.name ?? stream.algorithm_id
   const pipeName = data.pipelines.find((p) => p.id === stream.pipeline_id)?.name ?? stream.pipeline_id
+  const metaTitle = `${stream.url} · 采样 ${stream.fps} FPS · 阈值 ${stream.threshold} · 冷却 ${stream.cooldown}s`
 
   return (
     <article className="stream-card">
-      <StreamStage stream={stream} snapshot={snapshot} paused={paused} />
+      <StreamStage
+        stream={stream}
+        snapshot={snapshot}
+        paused={paused}
+        onExpand={() => onExpand(stream.id)}
+      />
       <div className="stream-card-body">
-        <div className="row-between">
-          <div style={{ minWidth: 0 }}>
-            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-              <strong>{stream.name}</strong>
-              {(stream.protocol === 'onvif' || stream.url.startsWith('onvif://')) && (
-                <Badge tone="indigo">ONVIF</Badge>
-              )}
-              {(stream.protocol === 'gb28181' || stream.url.startsWith('gb28181://')) && (
-                <Badge tone="info">GB28181</Badge>
-              )}
-              <span className="mono-pill">{stream.url}</span>
-            </div>
-            <small style={{ marginTop: 2 }}>
-              {stream.fps} FPS · 阈值 {stream.threshold} · 冷却 {stream.cooldown}s
-            </small>
+        <div className="stream-card-row1">
+          <div className="stream-card-ident" title={metaTitle}>
+            <h3 className="stream-card-title">{stream.name}</h3>
+            {(stream.protocol === 'onvif' || stream.url.startsWith('onvif://')) && (
+              <Badge tone="indigo">ONVIF</Badge>
+            )}
+            {(stream.protocol === 'gb28181' || stream.url.startsWith('gb28181://')) && (
+              <Badge tone="info">GB28181</Badge>
+            )}
           </div>
-          {stream.running && (
-            <button
-              type="button"
-              className="icon-btn btn-sm"
-              title="放大"
-              aria-label="放大"
-              onClick={() => onExpand(stream.id)}
+          <div className="stream-card-actions">
+            <Action
+              size="sm"
+              variant={stream.running ? 'default' : 'primary'}
+              run={async () => {
+                await request('streams/' + stream.id + (stream.running ? '/stop' : '/start'), {})
+                refresh()
+                notice(stream.running ? `已停止「${stream.name}」` : `已启动「${stream.name}」`, 'success')
+              }}
             >
-              <Maximize2 />
-            </button>
-          )}
-        </div>
-
-        <div className="row" style={{ gap: 5 }}>
-          <span className="chain-chip">
-            <Cpu />
-            {algName}
-          </span>
-          <ArrowRight className="chain-sep" />
-          <a href={'#pipelines/' + stream.pipeline_id} className="chain-chip">
-            <Workflow />
-            {pipeName}
-          </a>
-        </div>
-
-        <div className="row-between" style={{ paddingTop: 8, borderTop: '1px solid var(--sep)' }}>
-          <Action
-            size="sm"
-            variant={stream.running ? 'default' : 'primary'}
-            run={async () => {
-              await request('streams/' + stream.id + (stream.running ? '/stop' : '/start'), {})
-              refresh()
-              notice(stream.running ? `已停止「${stream.name}」` : `已启动「${stream.name}」`, 'success')
-            }}
-          >
-            {stream.running ? <Square style={{ width: 12, height: 12 }} /> : <Play style={{ width: 12, height: 12 }} />}
-            {stream.running ? '停止' : '启动'}
-          </Action>
-          <div className="row">
+              {stream.running ? <Square style={{ width: 11, height: 11 }} /> : <Play style={{ width: 11, height: 11 }} />}
+              {stream.running ? '停止' : '启动'}
+            </Action>
             <button
               type="button"
-              className="btn-sm ghost"
+              className="icon-btn btn-sm ghost"
               disabled={stream.running}
               title={stream.running ? '需先停止' : '编辑'}
+              aria-label={`编辑 ${stream.name}`}
               onClick={() => onEdit(stream)}
             >
               <Pencil />
-              编辑
             </button>
             <Delete
               kind="streams"
@@ -836,6 +824,27 @@ function StreamCard({
               title={stream.running ? '需先停止' : '删除'}
             />
           </div>
+        </div>
+
+        <div className="stream-card-row2">
+          <div className="stream-chain-inline">
+            <span className="chain-chip" title={algName}>
+              <Cpu />
+              <span className="chain-label">{algName}</span>
+            </span>
+            <ArrowRight className="chain-sep" />
+            <a
+              href={'#pipelines/' + stream.pipeline_id}
+              className="chain-chip chain-link"
+              title={`跳转流程：${pipeName}`}
+            >
+              <Workflow />
+              <span className="chain-label">{pipeName}</span>
+            </a>
+          </div>
+          <span className="stream-spec-inline" title={metaTitle}>
+            {stream.fps}fps · {stream.threshold}
+          </span>
         </div>
       </div>
     </article>
@@ -962,8 +971,8 @@ export function Streams() {
   const runningCount = data.streams.filter((s) => s.running).length
   const expandedStream = expandedId ? data.streams.find((s) => s.id === expandedId) : undefined
   const pagedStreams = usePagination(data.streams, {
-    defaultPageSize: 6,
-    pageSizeOptions: [6, 12, 24, 48],
+    defaultPageSize: 12,
+    pageSizeOptions: [8, 12, 24, 48],
   })
 
   return (

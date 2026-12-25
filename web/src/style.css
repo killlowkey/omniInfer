@@ -388,6 +388,11 @@ input[type='checkbox'] {
   width: 15px;
   height: 15px;
   padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  flex-shrink: 0;
+  cursor: pointer;
   accent-color: var(--accent);
 }
 
@@ -1418,7 +1423,14 @@ select {
   color: var(--ink-2);
 }
 
-.form-stack label :is(input, select, textarea) {
+.form-stack label.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.form-stack label :is(input:not([type='checkbox']):not([type='radio']), select, textarea) {
   width: 100%;
   font-weight: 400;
 }
@@ -2304,18 +2316,18 @@ dialog.modal::backdrop {
 /* Stream Live Gallery */
 .stream-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
-  gap: 18px;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px;
 }
 
 .stream-card {
   background: var(--surface);
   border: 1px solid var(--sep);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius);
   overflow: hidden;
   box-shadow: var(--shadow-card);
-  display: grid;
-  grid-template-rows: auto 1fr;
+  display: flex;
+  flex-direction: column;
   transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease);
 }
 
@@ -2326,12 +2338,49 @@ dialog.modal::backdrop {
 
 .stream-stage {
   position: relative;
-  aspect-ratio: 16 / 10;
+  aspect-ratio: 16 / 9;
   background: var(--stage-bg);
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
+}
+
+.stream-stage-expand {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 4;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(14, 16, 24, 0.72);
+  backdrop-filter: blur(8px);
+  color: #f8fafc;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.85;
+  transition:
+    opacity 140ms var(--ease),
+    background 140ms var(--ease),
+    transform 140ms var(--ease);
+}
+
+.stream-stage-expand svg {
+  width: 13px;
+  height: 13px;
+}
+
+.stream-stage-expand:hover {
+  opacity: 1;
+  background: rgba(14, 16, 24, 0.92);
+  transform: scale(1.05);
 }
 
 .stream-frame-box {
@@ -2585,9 +2634,147 @@ dialog.modal::backdrop {
 }
 
 .stream-card-body {
-  padding: 15px 18px;
-  display: grid;
-  gap: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.stream-card-row1 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.stream-card-ident {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.stream-card-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ink-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.stream-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.stream-card-actions .btn-sm {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
+.stream-card-actions .icon-btn.btn-sm {
+  width: 26px;
+  min-width: 26px;
+  padding: 0;
+}
+
+.stream-card-actions .icon-btn.btn-sm svg {
+  width: 13px;
+  height: 13px;
+}
+
+.stream-card-row2 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--sep);
+}
+
+.stream-chain-inline {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.chain-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 0 1 auto;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--ink-2);
+}
+
+.chain-chip svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.chain-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chain-sep {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  color: var(--tertiary);
+}
+
+.chain-chip.chain-link {
+  color: var(--accent);
+  text-decoration: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--accent-pill);
+  transition:
+    background 140ms var(--ease),
+    color 140ms var(--ease);
+}
+
+.chain-chip.chain-link svg {
+  width: 11px;
+  height: 11px;
+  color: currentColor;
+}
+
+.chain-chip.chain-link:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.stream-spec-inline {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Engine & Cluster Grids (Bailian 20px Cards) */
