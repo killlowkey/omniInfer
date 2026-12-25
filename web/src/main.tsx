@@ -596,22 +596,6 @@ function App() {
           </div>
         ) : (
           <div className={`page-wrap ${page === 'pipelines' ? 'page-wide' : ''}`}>
-            {page === 'overview' && (
-              <div className="page-head">
-                <h1>{meta.title}</h1>
-                <div className="row">
-                  <a className="button btn-sm" href="#playground">
-                    <Sparkles />
-                    推理实验室
-                  </a>
-                  <a className="button primary btn-sm" href="#pipelines">
-                    <Workflow />
-                    编排画布
-                  </a>
-                </div>
-              </div>
-            )}
-
             {error && (
               <div className="inline-alert" role="alert">
                 <AlertCircle />

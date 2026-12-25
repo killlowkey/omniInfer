@@ -466,7 +466,7 @@ export type Delivery = {
 }
 
 export type Metrics = Partial<
-  Record<'algorithm' | 'chat' | 'embedding' | 'delivered' | 'failed' | 'alerts', number>
+  Record<'algorithm' | 'chat' | 'embedding' | 'delivered' | 'failed' | 'alerts' | 'requests', number>
 >
 
 export type Resources = {
