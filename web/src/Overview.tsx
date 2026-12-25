@@ -16,10 +16,8 @@ import {
   LoaderCircle,
   Pause,
   Play,
-  Radio,
   RefreshCcw,
   ScanLine,
-  Server,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -55,9 +53,12 @@ import {
   Form,
   isWorkerOnline,
   Json,
+  MetricStrip,
+  PageHeader,
   readImage,
   relativeTime,
   RunResultView,
+  StatusDot,
   STEP_META,
   str,
   time,
@@ -699,209 +700,130 @@ export default function Overview() {
 
   return (
     <div className="ov-root">
-      {/* Luminous Bailian Workspace Hero */}
-      <section className="ov-hero" aria-label="系统运行指挥台">
-        <div className="ov-hero-top">
-          <div className="ov-hero-copy">
-            <div className="ov-hero-status-row">
-              <span className={`ov-live-pill ${liveConnected && onlineNodes > 0 ? 'is-live' : 'is-warn'}`}>
-                <span className={`dot ${liveConnected && onlineNodes > 0 ? 'pulse' : 'warn'}`} />
-                {onlineNodes === 0
-                  ? '暂无在线计算节点'
-                  : liveConnected
-                    ? '实时推理链路在线'
-                    : '事件流重连中'}
-              </span>
-              <span className="ov-hero-meta-chip">
-                {data.models.length} 模型 · {data.algorithms.length} 算法 · {data['knowledge-bases'].length} 知识库
-              </span>
-            </div>
-            <h1 className="ov-hero-title">OmniInfer 推理工作台</h1>
-          </div>
-
-          <div className="ov-hero-actions">
-            {heroTargetPipeline ? (
-              <button
-                type="button"
-                className="ov-btn-hero-primary"
-                title={`快捷试跑「${heroTargetPipeline.name}」`}
-                onClick={() => setRunningPipeline(heroTargetPipeline)}
-              >
-                <Play />
-                <span
-                  style={{
-                    maxWidth: 180,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  快捷试跑 · {heroTargetPipeline.name}
-                </span>
-              </button>
-            ) : (
-              <a className="ov-btn-hero-primary" href="#pipelines">
-                <Workflow />
-                新建流程
-              </a>
-            )}
-            <a className="ov-btn-hero-glass" href="#playground">
+      <PageHeader
+        title="工作台总览"
+        description={`${data.models.length} 模型 · ${data.algorithms.length} 算法 · ${data['knowledge-bases'].length} 知识库 · ${accelSummary}`}
+        status={
+          <StatusDot
+            tone={onlineNodes === 0 ? 'warning' : liveConnected ? 'success' : 'warning'}
+            pulse={liveConnected && onlineNodes > 0}
+            label={
+              onlineNodes === 0
+                ? '暂无在线节点'
+                : liveConnected
+                  ? '推理链路在线'
+                  : '事件流重连中'
+            }
+          />
+        }
+        secondaryActions={
+          <>
+            <a className="button btn-sm ghost" href="#playground">
               <Sparkles />
               推理实验室
             </a>
-            <a className="ov-btn-hero-glass" href="#pipelines">
+            <a className="button btn-sm ghost" href="#pipelines">
               <Workflow />
               编排画布
             </a>
             <button
               type="button"
-              className="ov-btn-hero-glass"
+              className="btn-sm"
               disabled={probingAll}
               onClick={() => void handleProbeAll()}
             >
               {probingAll ? <LoaderCircle className="animate-spin" /> : <Zap />}
               节点巡检
             </button>
-          </div>
-        </div>
-
-        {/* Integrated Precision KPI Strip */}
-        <div className="ov-kpi-strip" aria-label="核心遥测指标">
-          <a className="ov-kpi" href="#streams">
-            <div className="ov-kpi-head">
-              <span className="ov-kpi-label">
-                <Layers />
-                并发视频流
-              </span>
-              <span className={`ov-kpi-tag ${runningStreams > 0 ? 'tag-ok' : 'tag-idle'}`}>
-                {runningStreams > 0 ? `${aggregateFps} FPS` : '待机'}
-              </span>
-            </div>
-            <div className="ov-kpi-body">
-              <div className="ov-kpi-num">
-                {runningStreams.toLocaleString()}
-                <span className="ov-kpi-unit">/ {totalStreams.toLocaleString()} 路</span>
-              </div>
-              <div className="ov-kpi-track" aria-hidden="true">
-                <div
-                  className="ov-kpi-fill"
-                  style={{ width: `${Math.max(runningStreams > 0 ? 8 : 0, streamUtilPct)}%`, background: '#22d3ee' }}
-                />
-              </div>
-              <div className="ov-kpi-foot">
-                <span>查看视频流</span>
-                <ArrowUpRight />
-              </div>
-            </div>
-          </a>
-
-          <a className="ov-kpi" href="#nodes">
-            <div className="ov-kpi-head">
-              <span className="ov-kpi-label">
-                <Server />
-                算力集群负载
-              </span>
-              <span className="ov-kpi-tag tag-ok">{onlineNodes}/{Math.max(1, totalNodes)} 在线</span>
-            </div>
-            <div className="ov-kpi-body ov-kpi-body-ring">
-              <div>
-                <div className="ov-kpi-num">
-                  {totalCapacity.toLocaleString()}
-                  <span className="ov-kpi-unit">路容量</span>
-                </div>
-                <div className="ov-kpi-foot" style={{ marginTop: 8 }}>
-                  <span>{accelSummary}</span>
-                </div>
-              </div>
-              <RadialGauge pct={avgLoadPct} tone={loadTone} />
-            </div>
-          </a>
-
-          <a className="ov-kpi" href="#models">
-            <div className="ov-kpi-head">
-              <span className="ov-kpi-label">
-                <Activity />
-                推理调用总量
-              </span>
-              <span className="ov-kpi-tag tag-blue">{totalRequests.toLocaleString()} 请求</span>
-            </div>
-            <div className="ov-kpi-body">
-              <div className="ov-kpi-num">{totalCalls.toLocaleString()}</div>
-              <div className="ov-kpi-mix" aria-hidden="true">
-                {totalCalls > 0 ? (
-                  callMix.map((seg) =>
-                    seg.val > 0 ? (
-                      <span
-                        key={seg.key}
-                        style={{
-                          width: `${(seg.val / totalCalls) * 100}%`,
-                          background: seg.color,
-                        }}
-                      />
-                    ) : null,
-                  )
-                ) : (
-                  <span style={{ width: '100%', background: 'rgba(148,163,184,0.22)' }} />
-                )}
-              </div>
-              <div className="ov-kpi-foot">
-                <span>视觉 {algoCalls} · 对话 {chatCalls} · 嵌入 {embedCalls}</span>
-              </div>
-            </div>
-          </a>
-
-          <a className="ov-kpi" href={deliveryTotal > 0 ? '#platform' : '#alerts'}>
-            <div className="ov-kpi-head">
-              <span className="ov-kpi-label">
-                <ShieldAlert />
-                {deliveryTotal > 0 ? '回调送达率' : '告警处置态势'}
-              </span>
+          </>
+        }
+        primaryAction={
+          heroTargetPipeline ? (
+            <button
+              type="button"
+              className="primary btn-sm"
+              title={`快捷试跑「${heroTargetPipeline.name}」`}
+              onClick={() => setRunningPipeline(heroTargetPipeline)}
+            >
+              <Play />
               <span
-                className={`ov-kpi-tag ${deliveryTotal > 0 ? 'tag-ok' : totalAlerts > 0 ? 'tag-warn' : 'tag-idle'}`}
+                style={{
+                  maxWidth: 160,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
               >
-                {deliveryTotal > 0
-                  ? `${delivered} 送达`
-                  : (alertStats?.pending ?? 0) > 0
-                    ? `${alertStats?.pending} 待复核`
-                    : data.webhooks.length > 0
-                      ? `${data.webhooks.length} 回调`
-                      : '告警复核'}
+                快捷试跑 · {heroTargetPipeline.name}
               </span>
-            </div>
-            <div className="ov-kpi-body">
-              <div className="ov-kpi-num">
-                {deliveryTotal > 0 ? deliveryRate : totalAlerts.toLocaleString()}
-                {deliveryTotal === 0 && <span className="ov-kpi-unit">次告警</span>}
-              </div>
-              <div className="ov-kpi-track" aria-hidden="true">
-                <div
-                  className="ov-kpi-fill"
-                  style={{
-                    width: `${
-                      deliveryTotal > 0
-                        ? Math.round((delivered / deliveryTotal) * 100)
-                        : data.runs.length > 0
-                          ? Math.min(100, Math.max(10, Math.round((totalAlerts / data.runs.length) * 100)))
-                          : 0
-                    }%`,
-                    background: deliveryTotal > 0 ? '#34d399' : '#f59e0b',
-                  }}
-                />
-              </div>
-              <div className="ov-kpi-foot">
-                <span>
-                  {deliveryTotal > 0
-                    ? `累计告警 ${totalAlerts.toLocaleString()} · 失败 ${failed}`
-                    : data.webhooks.length > 0
-                      ? `${data.webhooks.length} 路回调 · 复核告警`
-                      : '复核告警'}
-                </span>
-                <ArrowUpRight />
-              </div>
-            </div>
-          </a>
-        </div>
-      </section>
+            </button>
+          ) : (
+            <a className="button primary btn-sm" href="#pipelines">
+              <Workflow />
+              新建流程
+            </a>
+          )
+        }
+      />
+
+      {/* Flat Hairline-Divided Core Telemetry Strip */}
+      <MetricStrip
+        ariaLabel="核心遥测指标"
+        items={[
+          {
+            key: 'streams',
+            label: '并发视频流',
+            value: runningStreams.toLocaleString(),
+            unit: `/ ${totalStreams.toLocaleString()} 路`,
+            sub:
+              runningStreams > 0
+                ? `${aggregateFps} FPS · 利用率 ${streamUtilPct}%`
+                : '当前待机 · 点击进入视频流',
+            icon: <Layers size={14} />,
+            tone: runningStreams > 0 ? 'info' : 'neutral',
+            href: '#streams',
+          },
+          {
+            key: 'nodes',
+            label: '算力集群',
+            value: `${onlineNodes}/${Math.max(1, totalNodes)}`,
+            unit: '节点在线',
+            sub: `容量 ${totalCapacity.toLocaleString()} 路 · 平均负载 ${Math.round(avgLoadPct)}%`,
+            icon: <RadialGauge pct={avgLoadPct} tone={loadTone} />,
+            tone: loadTone === 'danger' ? 'danger' : loadTone === 'warn' ? 'warning' : 'success',
+            href: '#nodes',
+          },
+          {
+            key: 'calls',
+            label: '推理调用总量',
+            value: totalCalls.toLocaleString(),
+            unit: `${totalRequests.toLocaleString()} 请求`,
+            sub: `视觉 ${algoCalls} · 对话 ${chatCalls} · 嵌入 ${embedCalls}`,
+            icon: <Activity size={14} />,
+            href: '#models',
+          },
+          {
+            key: 'alerts',
+            label: deliveryTotal > 0 ? '回调送达率' : '告警处置态势',
+            value: deliveryTotal > 0 ? deliveryRate : totalAlerts.toLocaleString(),
+            unit: deliveryTotal === 0 ? '次告警' : undefined,
+            sub:
+              deliveryTotal > 0
+                ? `送达 ${delivered} · 失败 ${failed} · 告警 ${totalAlerts.toLocaleString()}`
+                : (alertStats?.pending ?? 0) > 0
+                  ? `${alertStats?.pending} 条待人工复核`
+                  : `${data.webhooks.length} 路回调已配置`,
+            icon: <ShieldAlert size={14} />,
+            tone:
+              (alertStats?.pending ?? 0) > 0
+                ? 'warning'
+                : deliveryTotal > 0 && failed === 0
+                  ? 'success'
+                  : 'neutral',
+            href: deliveryTotal > 0 ? '#platform' : '#alerts',
+          },
+        ]}
+      />
 
       {/* Main Balanced Two-Column Bento */}
       <div className="ov-bento">
@@ -912,23 +834,22 @@ export default function Overview() {
             <div className="ov-card-head">
               <div className="ov-card-title-wrap">
                 <h2>大小模型协同降误报漏斗</h2>
-                {screenedCount === 0 ? (
-                  <Badge tone="neutral">暂无复核数据</Badge>
-                ) : (
-                  <Badge tone="success">
-                    降误报率 {alertStats?.false_positive_reduction_rate ?? 0}%
-                  </Badge>
+                {screenedCount > 0 && (
+                  <StatusDot
+                    tone="success"
+                    label={`降误报 ${alertStats?.false_positive_reduction_rate ?? 0}%`}
+                  />
                 )}
                 {(alertStats?.pending ?? 0) > 0 && (
-                  <Badge tone="warning">{alertStats?.pending} 待复核</Badge>
+                  <StatusDot tone="warning" label={`${alertStats?.pending} 待复核`} />
                 )}
               </div>
               <div className="row" style={{ gap: 6 }}>
-                <a className="ghost btn-sm" href="#alerts" style={{ textDecoration: 'none' }}>
-                  告警复核中心 <ChevronRight size={13} />
+                <a className="ov-head-link" href="#alerts">
+                  告警复核 <ChevronRight />
                 </a>
-                <a className="ghost btn-sm" href="#flywheel" style={{ textDecoration: 'none' }}>
-                  数据飞轮 ({alertStats?.feedback_samples ?? 0})
+                <a className="ov-head-link" href="#flywheel">
+                  数据飞轮 ({alertStats?.feedback_samples ?? 0}) <ChevronRight />
                 </a>
               </div>
             </div>
@@ -948,39 +869,29 @@ export default function Overview() {
                 </button>
               </div>
             ) : alertStatsLoading && !alertStats ? (
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
-                  gap: 10,
-                  padding: '4px 0 6px',
-                }}
-              >
+              <div className="funnel-strip">
                 {[1, 2, 3, 4].map((i) => (
-                  <div key={i} className="skeleton-box" style={{ height: 88 }} />
+                  <div key={i} className="funnel-step">
+                    <div className="skeleton-box" style={{ height: 64 }} />
+                  </div>
                 ))}
               </div>
             ) : (
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
-                  gap: 10,
-                  padding: '4px 0 6px',
-                }}
-              >
+              <div className="funnel-strip">
                 {[
                   {
                     label: '1. 小模型初筛',
                     val: alertStats?.screened ?? 0,
                     sub: `高置信直出 ${alertStats?.direct_confirmed ?? 0}`,
-                    color: '#06b6d4',
+                    tone: 'teal',
+                    barColor: 'var(--teal)',
                   },
                   {
                     label: '2. VLM 灰区复核',
                     val: alertStats?.vlm_reviewed ?? 0,
                     sub: `均耗 ${alertStats?.avg_vlm_latency_ms ?? 0}ms`,
-                    color: '#3d5afe',
+                    tone: 'info',
+                    barColor: 'var(--accent)',
                   },
                   {
                     label: '3. 拦截误报',
@@ -989,43 +900,29 @@ export default function Overview() {
                       screenedCount === 0
                         ? '尚无样本'
                         : `压降 ${alertStats?.false_positive_reduction_rate ?? 0}%`,
-                    color: '#10b981',
+                    tone: 'success',
+                    barColor: 'var(--ok-dot)',
                   },
                   {
                     label: '4. 确认真警',
                     val: alertStats?.confirmed ?? 0,
                     sub: `Token ${(alertStats?.vlm_tokens_total ?? 0).toLocaleString()}`,
-                    color: '#ef4444',
+                    tone: 'danger',
+                    barColor: 'var(--danger-dot)',
                   },
                 ].map((step) => {
                   const maxVal = Math.max(1, alertStats?.screened ?? 1)
                   const pct = Math.min(100, Math.round((step.val / maxVal) * 100))
                   return (
-                    <div
-                      key={step.label}
-                      style={{
-                        padding: '10px 12px',
-                        borderRadius: 10,
-                        border: '1px solid var(--line, var(--sep))',
-                        background: 'var(--bg-subtle, rgba(148,163,184,0.05))',
-                      }}
-                    >
-                      <div className="muted" style={{ fontSize: 11.5 }}>{step.label}</div>
-                      <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4, color: step.color }}>
+                    <div key={step.label} className="funnel-step">
+                      <span className="funnel-step-label">{step.label}</span>
+                      <span className={`funnel-step-val tone-${step.tone}`}>
                         {step.val.toLocaleString()}
+                      </span>
+                      <div className="funnel-step-bar">
+                        <span style={{ width: `${pct}%`, background: step.barColor }} />
                       </div>
-                      <div
-                        style={{
-                          height: 4,
-                          borderRadius: 99,
-                          background: 'rgba(148,163,184,0.18)',
-                          marginTop: 6,
-                          overflow: 'hidden',
-                        }}
-                      >
-                        <div style={{ width: `${pct}%`, height: '100%', background: step.color }} />
-                      </div>
-                      <div className="muted" style={{ fontSize: 11, marginTop: 5 }}>{step.sub}</div>
+                      <span className="funnel-step-sub">{step.sub}</span>
                     </div>
                   )
                 })}
@@ -1406,9 +1303,11 @@ export default function Overview() {
             <div className="ov-card-head">
               <div className="ov-card-title-wrap">
                 <h2>异构算力节点</h2>
-                <Badge tone={onlineNodes > 0 ? 'success' : 'warning'}>
-                  {onlineNodes} 在线
-                </Badge>
+                <StatusDot
+                  tone={onlineNodes > 0 ? 'success' : 'warning'}
+                  pulse={onlineNodes > 0}
+                  label={`${onlineNodes} 在线`}
+                />
               </div>
               <a href="#nodes" className="ov-head-link">
                 集群详情
@@ -1542,9 +1441,11 @@ export default function Overview() {
             <div className="ov-card-head">
               <div className="ov-card-title-wrap">
                 <h2>视频流快控</h2>
-                <Badge tone={runningStreams > 0 ? 'success' : 'neutral'}>
-                  {runningStreams}/{data.streams.length} 运行
-                </Badge>
+                <StatusDot
+                  tone={runningStreams > 0 ? 'success' : 'neutral'}
+                  pulse={runningStreams > 0}
+                  label={`${runningStreams}/${data.streams.length} 运行`}
+                />
               </div>
               <a href="#streams" className="ov-head-link">
                 监控大屏
@@ -1694,15 +1595,16 @@ export default function Overview() {
           <div className="ov-card-title-wrap">
             <h2>实时事件流</h2>
             {effectivePaused ? (
-              <Badge tone="warning">
-                <Pause style={{ width: 12, height: 12 }} />
-                已暂停{pendingEventCount > 0 ? ` · 新增 ${pendingEventCount} 条` : ''}
-              </Badge>
+              <StatusDot
+                tone="warning"
+                label={`已暂停${pendingEventCount > 0 ? ` · 新增 ${pendingEventCount} 条` : ''}`}
+              />
             ) : (
-              <Badge tone={liveConnected ? 'success' : 'warning'}>
-                <Radio />
-                {liveConnected ? '实时推送' : '重连中'}
-              </Badge>
+              <StatusDot
+                tone={liveConnected ? 'success' : 'warning'}
+                pulse={liveConnected}
+                label={liveConnected ? '实时推送' : '重连中'}
+              />
             )}
           </div>
 

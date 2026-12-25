@@ -52,6 +52,7 @@ import {
   Options,
   relativeTime,
   SearchInput,
+  StatusDot,
   str,
   useConsole,
 } from './ui'
@@ -553,12 +554,13 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
               <Radio />
             </span>
             <div style={{ minWidth: 0 }}>
-              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                 <h2>GB/T 28181 国标信令服务</h2>
-                <Badge tone={gbRuntime?.running ? 'success' : gbError ? 'danger' : 'neutral'}>
-                  <i className={`dot ${gbRuntime?.running ? 'pulse' : gbError ? 'bad' : 'muted'}`} />
-                  {gbRuntime?.running ? '运行中' : gbError ? '加载失败' : '未启用'}
-                </Badge>
+                <StatusDot
+                  tone={gbRuntime?.running ? 'success' : gbError ? 'danger' : 'neutral'}
+                  pulse={Boolean(gbRuntime?.running)}
+                  label={gbRuntime?.running ? '运行中' : gbError ? '加载失败' : '未启用'}
+                />
               </div>
               <small className="mono" style={{ display: 'block', marginTop: 2 }}>
                 {gbInfo?.config

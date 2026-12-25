@@ -35,6 +35,7 @@ import {
   Modal,
   NumberInput,
   SearchInput,
+  StatusDot,
   useConsole,
 } from './ui'
 import { Pagination, usePagination } from './Pagination'
@@ -265,14 +266,14 @@ export function ClusterScaleManager({
     <div className="stack">
       <section className="surface stack-sm">
         <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
             <Zap style={{ color: 'var(--accent)' }} />
             <h2>集群压测与调度</h2>
-            <Badge tone="success">真实节点 {realOnlineNodes}</Badge>
-            <Badge tone="warning">虚拟节点 {virtualNodeCount}</Badge>
-            <Badge tone="neutral">
+            <StatusDot tone="success" label={`真实节点 ${realOnlineNodes}`} />
+            <StatusDot tone={virtualNodeCount > 0 ? 'warning' : 'neutral'} label={`虚拟节点 ${virtualNodeCount}`} />
+            <small className="muted">
               真实流 {realStreams.toLocaleString()} · 模拟流 {simulatedStreams.toLocaleString()}
-            </Badge>
+            </small>
           </div>
           <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
             <a

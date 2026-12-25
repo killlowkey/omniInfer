@@ -58,10 +58,13 @@ import {
   eventLabel,
   isWorkerOnline,
   Json,
+  MetricStrip,
   Modal,
+  PageHeader,
   relativeTime,
   RunResultView,
   SearchInput,
+  StatusDot,
   time,
   useConsole,
 } from './ui'
@@ -478,93 +481,106 @@ export function Nodes() {
         </div>
       )}
 
-      <section className="kpi-grid">
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>在线节点</span>
-            <Server />
-          </div>
-          <div className="kpi-value">{totalOnline}</div>
-          <div className="kpi-sub">容量 {(overview?.total_capacity ?? 0).toLocaleString()} 路</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>运行中视频流</span>
-            <Layers />
-          </div>
-          <div className="kpi-value">{runningStreams.toLocaleString()}</div>
-          <div className="kpi-sub">共 {totalStreams.toLocaleString()} 路</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>聚合帧率</span>
-            <Gauge />
-          </div>
-          <div className="kpi-value">{aggregateFps.toLocaleString()}</div>
-          <div className="kpi-sub">FPS</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>总加速卡数</span>
-            <Cpu />
-          </div>
-          <div className="kpi-value">{totalAccelCards.toLocaleString()}</div>
-          <div className="kpi-sub">{accelText}</div>
-        </div>
-      </section>
-
-      <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-        <div className="tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'workers'}
-            onClick={() => setTab('workers')}
+      <PageHeader
+        title="集群算力"
+        description="异构计算节点健康监控、插件热重载与大规模视频流分片压测"
+        status={
+          <StatusDot
+            tone={totalOnline > 0 ? 'success' : 'warning'}
+            pulse={totalOnline > 0}
+            label={`${totalOnline} 台节点在线`}
+          />
+        }
+        primaryAction={
+          <Action
+            size="sm"
+            variant="primary"
+            disabled={onlineWorkers === 0}
+            title={
+              onlineWorkers === 0
+                ? '当前暂无在线计算节点，无法重载插件'
+                : '向所有在线计算节点重新加载算法插件代码'
+            }
+            confirm={{
+              title: '确认重载集群插件',
+              message: `将向 ${onlineWorkers} 台在线计算节点重新加载算法插件，是否继续？`,
+              impacts: [
+                '新编辑或新增的算法插件代码将立即在全部在线节点生效',
+                '重载瞬间正在执行的视频流或单帧推理可能出现数十毫秒抖动',
+              ],
+              tone: 'warning',
+              confirmText: '确认重载',
+            }}
+            run={async () => {
+              const r = await request<{ plugins: string[] }>('algorithms/reload', {})
+              notice('已重载：' + (r.plugins.join('、') || '无'), 'success')
+              refresh()
+            }}
           >
-            <Server />
-            计算节点 ({data.nodes.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'cluster'}
-            onClick={() => setTab('cluster')}
-          >
-            <Zap />
-            压测与弹性池
-          </button>
-        </div>
+            <RefreshCcw />
+            重载插件
+          </Action>
+        }
+        tabs={
+          <div className="tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'workers'}
+              onClick={() => setTab('workers')}
+            >
+              <Server />
+              计算节点 ({data.nodes.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'cluster'}
+              onClick={() => setTab('cluster')}
+            >
+              <Zap />
+              压测与弹性池
+            </button>
+          </div>
+        }
+      />
 
-        <Action
-          size="sm"
-          disabled={onlineWorkers === 0}
-          title={
-            onlineWorkers === 0
-              ? '当前暂无在线计算节点，无法重载插件'
-              : '向所有在线计算节点重新加载算法插件代码'
-          }
-          confirm={{
-            title: '确认重载集群插件',
-            message: `将向 ${onlineWorkers} 台在线计算节点重新加载算法插件，是否继续？`,
-            impacts: [
-              '新编辑或新增的算法插件代码将立即在全部在线节点生效',
-              '重载瞬间正在执行的视频流或单帧推理可能出现数十毫秒抖动',
-            ],
-            tone: 'warning',
-            confirmText: '确认重载',
-          }}
-          run={async () => {
-            const r = await request<{ plugins: string[] }>('algorithms/reload', {})
-            notice('已重载：' + (r.plugins.join('、') || '无'), 'success')
-            refresh()
-          }}
-        >
-          <RefreshCcw />
-          重载插件
-        </Action>
-      </div>
+      <MetricStrip
+        ariaLabel="集群核心指标"
+        items={[
+          {
+            key: 'online',
+            label: '在线节点',
+            value: totalOnline,
+            sub: `容量 ${(overview?.total_capacity ?? 0).toLocaleString()} 路`,
+            icon: <Server size={14} />,
+            tone: totalOnline > 0 ? 'success' : 'warning',
+          },
+          {
+            key: 'streams',
+            label: '运行中视频流',
+            value: runningStreams.toLocaleString(),
+            unit: `/ ${totalStreams.toLocaleString()} 路`,
+            icon: <Layers size={14} />,
+          },
+          {
+            key: 'fps',
+            label: '聚合帧率',
+            value: aggregateFps.toLocaleString(),
+            unit: 'FPS',
+            icon: <Gauge size={14} />,
+          },
+          {
+            key: 'accel',
+            label: '总加速卡数',
+            value: totalAccelCards.toLocaleString(),
+            sub: accelText,
+            icon: <Cpu size={14} />,
+          },
+        ]}
+      />
 
       {tab === 'workers' && data.nodes.length > 0 && (
         <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
@@ -1761,57 +1777,69 @@ export function Streams() {
 
   return (
     <div className="stack">
-      <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-        <div className="tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'live'}
-            onClick={() => setTab('live')}
-          >
-            <Cctv />
-            实时画面 ({runningCount}/{data.streams.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'devices'}
-            onClick={() => setTab('devices')}
-          >
-            <Radar />
-            设备接入 (ONVIF / GB28181)
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'cluster'}
-            onClick={() => setTab('cluster')}
-          >
-            <Layers />
-            集群通道
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'events'}
-            onClick={() => setTab('events')}
-          >
-            <Radio />
-            事件 ({data.events.length})
-          </button>
-        </div>
-
-        {tab === 'live' && (
-          <button type="button" className="primary btn-sm" onClick={() => openEditor(null)}>
-            <Plus />
-            新建视频流
-          </button>
-        )}
-      </div>
+      <PageHeader
+        title="视频流"
+        description="实时多路视频分析、ONVIF/GB28181 设备接入、ROI 防区与云台控制"
+        status={
+          <StatusDot
+            tone={runningCount > 0 ? 'success' : 'neutral'}
+            pulse={runningCount > 0}
+            label={`${runningCount}/${data.streams.length} 路运行中`}
+          />
+        }
+        primaryAction={
+          tab === 'live' ? (
+            <button type="button" className="primary btn-sm" onClick={() => openEditor(null)}>
+              <Plus />
+              新建视频流
+            </button>
+          ) : undefined
+        }
+        tabs={
+          <div className="tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'live'}
+              onClick={() => setTab('live')}
+            >
+              <Cctv />
+              实时画面 ({runningCount}/{data.streams.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'devices'}
+              onClick={() => setTab('devices')}
+            >
+              <Radar />
+              设备接入 (ONVIF / GB28181)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'cluster'}
+              onClick={() => setTab('cluster')}
+            >
+              <Layers />
+              集群通道
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'events'}
+              onClick={() => setTab('events')}
+            >
+              <Radio />
+              事件 ({data.events.length})
+            </button>
+          </div>
+        }
+      />
 
       {tab === 'live' && data.streams.length > 0 && (
         <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>

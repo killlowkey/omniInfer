@@ -7,7 +7,6 @@ import {
   ChevronUp,
   Eye,
   EyeOff,
-  Filter,
   Image as ImageIcon,
   Layers,
   LoaderCircle,
@@ -40,11 +39,16 @@ import {
 import { Pagination } from './Pagination'
 import {
   Badge,
+  CollapsibleSection,
   CopyButton,
   Drawer,
   Empty,
+  FilterBar,
   ImageLightbox,
+  MetricStrip,
+  PageHeader,
   relativeTime,
+  StatusDot,
   time,
   useConsole,
 } from './ui'
@@ -818,14 +822,14 @@ export default function AlertsPanel() {
   const selectedDetections = selected?.small_model.detections ?? []
   const visibleDetections = showAllDets ? selectedDetections : selectedDetections.slice(0, 5)
 
-  const kpiCards = [
+  const kpiItems = [
     {
       key: 'all',
-      title: '小模型初筛总量',
+      label: '小模型初筛总量',
       value: (stats?.screened ?? 0).toLocaleString(),
       sub: `高置信直出 ${stats?.direct_confirmed ?? 0} · 规则过滤 ${stats?.rule_filtered ?? 0}`,
       active: !statusFilter && !triageFilter,
-      tooltip: '点击查看全部告警',
+      title: '点击查看全部告警',
       onClick: () => {
         setStatusFilter('')
         setTriageFilter('')
@@ -834,11 +838,11 @@ export default function AlertsPanel() {
     },
     {
       key: 'vlm_confirmed',
-      title: 'VLM 大模型复核',
+      label: 'VLM 大模型复核',
       value: (stats?.vlm_reviewed ?? 0).toLocaleString(),
-      sub: `平均耗时 ${stats?.avg_vlm_latency_ms ?? 0} ms · ${(stats?.vlm_tokens_total ?? 0).toLocaleString()} tokens`,
+      sub: `均耗 ${stats?.avg_vlm_latency_ms ?? 0} ms · ${(stats?.vlm_tokens_total ?? 0).toLocaleString()} tokens`,
       active: triageFilter === 'confirmed' && !statusFilter,
-      tooltip: '点击筛选 VLM 确认真警',
+      title: '点击筛选 VLM 确认真警',
       onClick: () => {
         setStatusFilter('')
         setTriageFilter('confirmed')
@@ -847,19 +851,13 @@ export default function AlertsPanel() {
     },
     {
       key: 'vlm_filtered',
-      title: 'VLM 拦截误报（降误报率）',
-      value: (
-        <>
-          {stats?.vlm_filtered ?? 0}{' '}
-          <span style={{ fontSize: 14, fontWeight: 600 }}>
-            ({stats?.false_positive_reduction_rate ?? 0}%)
-          </span>
-        </>
-      ),
-      valueColor: 'var(--ok, #10b981)',
+      label: 'VLM 拦截误报',
+      value: stats?.vlm_filtered ?? 0,
+      unit: `${stats?.false_positive_reduction_rate ?? 0}% 降误报`,
+      tone: 'success' as const,
       sub: `困难样本 ${stats?.feedback_samples ?? 0} · 防误报规则 ${stats?.negative_memories ?? 0}`,
       active: triageFilter === 'filtered' && !statusFilter,
-      tooltip: '点击筛选 VLM 过滤拦截记录',
+      title: '点击筛选 VLM 过滤拦截记录',
       onClick: () => {
         setStatusFilter('')
         setTriageFilter('filtered')
@@ -868,12 +866,12 @@ export default function AlertsPanel() {
     },
     {
       key: 'pending',
-      title: '待人工复核处置',
+      label: '待人工处置',
       value: String(stats?.pending ?? 0),
-      valueColor: (stats?.pending ?? 0) > 0 ? 'var(--warn, #f59e0b)' : undefined,
+      tone: ((stats?.pending ?? 0) > 0 ? 'warning' : 'neutral') as 'warning' | 'neutral',
       sub: `人工确认 ${stats?.human_confirmed ?? 0} · 人工误报 ${stats?.human_false_positive ?? 0}`,
       active: statusFilter === 'pending' && !triageFilter,
-      tooltip: '点击筛选待人工处置告警',
+      title: '点击筛选待人工处置告警',
       onClick: () => {
         setStatusFilter('pending')
         setTriageFilter('')
@@ -884,176 +882,150 @@ export default function AlertsPanel() {
 
   return (
     <div className="stack">
-      {/* Funnel KPI strip — interactive filter triggers */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))',
-          gap: 12,
-        }}
-      >
-        {kpiCards.map((card) => (
-          <div
-            key={card.key}
-            role="button"
-            tabIndex={0}
-            title={card.tooltip}
-            className="surface"
-            onClick={card.onClick}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault()
-                card.onClick()
-              }
-            }}
-            style={{
-              padding: '14px 16px',
-              cursor: 'pointer',
-              borderColor: card.active ? 'var(--accent)' : undefined,
-              boxShadow: card.active ? '0 0 0 2px var(--accent-soft)' : undefined,
-              transition: 'border-color 150ms var(--ease), box-shadow 150ms var(--ease)',
-            }}
-          >
-            <div className="row-between" style={{ gap: 6 }}>
-              <span className="muted" style={{ fontSize: 12 }}>
-                {card.title}
-              </span>
-              {card.active && <Badge tone="info">当前</Badge>}
-            </div>
-            <div
-              style={{
-                fontSize: 24,
-                fontWeight: 700,
-                marginTop: 4,
-                color: card.valueColor,
-              }}
+      <PageHeader
+        title="告警复核"
+        description="支持自然语言以文搜告警、证据框联动核查与一键反哺数据飞轮"
+        status={
+          <StatusDot
+            tone={(stats?.pending ?? 0) > 0 ? 'warning' : 'success'}
+            pulse={(stats?.pending ?? 0) > 0}
+            label={(stats?.pending ?? 0) > 0 ? `${stats?.pending} 条待处置` : '全部已处置'}
+          />
+        }
+        secondaryActions={
+          <>
+            <button
+              type="button"
+              className="ghost btn-sm"
+              onClick={handleRefresh}
+              disabled={loading}
             >
-              {card.value}
-            </div>
-            <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
-              {card.sub}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Semantic Search ("以文搜告警") + Orthogonal 2D Filters */}
-      <section ref={listTopRef} className="surface stack" style={{ gap: 12 }}>
-        <form onSubmit={handleSearchSubmit} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-          <div style={{ position: 'relative', flex: '1 1 320px' }}>
-            <Search
-              size={15}
-              style={{
-                position: 'absolute',
-                left: 11,
-                top: '50%',
-                transform: 'translateY(-50%)',
-                color: 'var(--muted)',
-                pointerEvents: 'none',
-              }}
-            />
-            <input
-              type="text"
-              value={searchInput}
-              onChange={(e) => {
-                const val = e.target.value
-                setSearchInput(val)
-                if (!val.trim() && semanticActive) {
-                  setSemanticActive(false)
-                  setSemanticQuery('')
-                  setPage(1)
-                }
-              }}
-              placeholder="以文搜告警：输入自然语言场景描述，如「车间未戴安全帽」「夜间东门人员入侵」「烟火」…"
-              style={{ width: '100%', paddingLeft: 34, paddingRight: searchInput ? 32 : 12 }}
-            />
-            {searchInput && (
-              <button
-                type="button"
-                className="icon-btn btn-sm"
-                aria-label="清空搜索词"
-                title="清空搜索词"
-                onClick={clearSearch}
-                style={{
-                  position: 'absolute',
-                  right: 4,
-                  top: '50%',
-                  transform: 'translateY(-50%)',
-                }}
-              >
-                <X size={13} />
-              </button>
-            )}
-          </div>
-          <button type="submit" className="primary btn-sm" disabled={searching}>
-            {searching ? <LoaderCircle size={14} className="animate-spin" /> : <Sparkles size={14} />}
-            {searching ? '语义检索中…' : '以文搜告警'}
-          </button>
+              <RefreshCw size={14} className={loading ? 'animate-spin' : undefined} />
+              刷新
+            </button>
+            <button type="button" className="btn-sm" onClick={() => navigate('#flywheel')}>
+              <Layers size={14} />
+              数据飞轮 ({stats?.feedback_samples ?? 0})
+            </button>
+          </>
+        }
+        primaryAction={
           <button
             type="button"
-            className="ghost btn-sm"
-            onClick={() => navigate('#flywheel')}
+            className={isHighRiskPending ? 'accent-btn btn-sm' : 'primary btn-sm'}
+            title="一键组合筛选：VLM 确认真警 + 待人工处置"
+            onClick={() => {
+              if (isHighRiskPending) {
+                setStatusFilter('')
+                setTriageFilter('')
+              } else {
+                setStatusFilter('pending')
+                setTriageFilter('confirmed')
+              }
+              setPage(1)
+            }}
           >
-            <Layers size={14} />
-            数据飞轮 ({stats?.feedback_samples ?? 0})
+            <ShieldAlert size={14} />
+            {isHighRiskPending ? '退出高危筛选' : '高危待复核'}
           </button>
-          <button
-            type="button"
-            className="ghost btn-sm"
-            onClick={handleRefresh}
-            disabled={loading}
-          >
-            <RefreshCw size={14} className={loading ? 'animate-spin' : undefined} />
-            刷新
-          </button>
-        </form>
+        }
+      />
 
-        {/* Orthogonal Filter Row 1: Quick preset + Status + Stream + Select All */}
-        <div className="stack" style={{ gap: 8 }}>
-          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-            <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              <Filter size={14} className="muted" />
-              <button
-                type="button"
-                className={isHighRiskPending ? 'accent-btn btn-sm pill' : 'btn-sm pill'}
-                title="一键组合筛选：VLM 确认真警 + 待人工处置"
-                onClick={() => {
-                  if (isHighRiskPending) {
-                    setStatusFilter('')
-                    setTriageFilter('')
-                  } else {
-                    setStatusFilter('pending')
-                    setTriageFilter('confirmed')
-                  }
-                  setPage(1)
-                }}
-              >
-                <ShieldAlert size={13} />
-                高危待复核
-              </button>
+      {/* Flat Hairline-Divided Interactive Metric Strip */}
+      <MetricStrip items={kpiItems} ariaLabel="告警统计与快捷筛选" />
 
-              <span className="muted" style={{ fontSize: 12, marginLeft: 4 }}>
-                处置状态：
-              </span>
-              {STATUS_FILTERS.map((f) => {
-                const active = statusFilter === f.value
-                return (
-                  <button
-                    key={`st-${f.value || 'all'}`}
-                    type="button"
-                    className={active ? 'primary btn-sm pill' : 'ghost btn-sm pill'}
-                    onClick={() => {
-                      setStatusFilter(f.value)
+      {/* Single-Row Calm Filter Bar */}
+      <div ref={listTopRef} className="stack-sm">
+        <FilterBar
+          left={
+            <form
+              onSubmit={handleSearchSubmit}
+              className="row"
+              style={{ gap: 8, flex: '1 1 320px', flexWrap: 'nowrap' }}
+            >
+              <div style={{ position: 'relative', flex: 1, minWidth: 180 }}>
+                <Search
+                  size={14}
+                  style={{
+                    position: 'absolute',
+                    left: 10,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    color: 'var(--muted)',
+                    pointerEvents: 'none',
+                  }}
+                />
+                <input
+                  type="text"
+                  value={searchInput}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    setSearchInput(val)
+                    if (!val.trim() && semanticActive) {
+                      setSemanticActive(false)
+                      setSemanticQuery('')
                       setPage(1)
+                    }
+                  }}
+                  placeholder="以文搜告警，如「未戴安全帽」「夜间入侵」「烟火」…"
+                  style={{ width: '100%', paddingLeft: 32, paddingRight: searchInput ? 28 : 10 }}
+                />
+                {searchInput && (
+                  <button
+                    type="button"
+                    className="icon-btn btn-sm"
+                    aria-label="清空搜索词"
+                    title="清空搜索词"
+                    onClick={clearSearch}
+                    style={{
+                      position: 'absolute',
+                      right: 3,
+                      top: '50%',
+                      transform: 'translateY(-50%)',
                     }}
                   >
-                    {f.label}
+                    <X size={13} />
                   </button>
-                )
-              })}
-            </div>
+                )}
+              </div>
+              <button type="submit" className="btn-sm" disabled={searching}>
+                {searching ? <LoaderCircle size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                {searching ? '检索中' : '语义搜索'}
+              </button>
+            </form>
+          }
+          right={
+            <>
+              <select
+                aria-label="按处置状态筛选"
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value)
+                  setPage(1)
+                }}
+              >
+                {STATUS_FILTERS.map((f) => (
+                  <option key={`st-${f.value || 'all'}`} value={f.value}>
+                    状态：{f.label}
+                  </option>
+                ))}
+              </select>
 
-            <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <select
+                aria-label="按 AI 结论筛选"
+                value={triageFilter}
+                onChange={(e) => {
+                  setTriageFilter(e.target.value)
+                  setPage(1)
+                }}
+              >
+                {TRIAGE_FILTERS.map((f) => (
+                  <option key={`tr-${f.value || 'all'}`} value={f.value}>
+                    结论：{f.label}
+                  </option>
+                ))}
+              </select>
+
               <select
                 aria-label="按视频流点位筛选"
                 value={streamFilter}
@@ -1061,9 +1033,9 @@ export default function AlertsPanel() {
                   setStreamFilter(e.target.value)
                   setPage(1)
                 }}
-                style={{ minWidth: 160 }}
+                style={{ maxWidth: 170 }}
               >
-                <option value="">全部视频流点位</option>
+                <option value="">全部点位</option>
                 {data.streams.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
@@ -1071,15 +1043,21 @@ export default function AlertsPanel() {
                 ))}
               </select>
 
+              {hasAnyFilter && (
+                <button type="button" className="ghost btn-sm" onClick={resetAllFilters}>
+                  <RotateCcw size={12} /> 重置
+                </button>
+              )}
+
               {items.length > 0 && (
                 <label
                   className="row"
                   style={{
                     gap: 6,
-                    fontSize: 12.5,
+                    fontSize: 12,
                     cursor: 'pointer',
-                    padding: '4px 10px',
-                    borderRadius: 8,
+                    padding: '4px 9px',
+                    borderRadius: 7,
                     border: '1px solid var(--sep)',
                     background: allPageChecked ? 'var(--accent-soft)' : 'var(--surface-2)',
                   }}
@@ -1089,92 +1067,34 @@ export default function AlertsPanel() {
                     checked={allPageChecked}
                     onChange={toggleSelectAllPage}
                   />
-                  <span>全选本页 ({items.length})</span>
+                  <span>全选 ({items.length})</span>
                 </label>
               )}
-            </div>
-          </div>
-
-          {/* Orthogonal Filter Row 2: AI Triage Result */}
-          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-            <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              <span className="muted" style={{ fontSize: 12, paddingLeft: 20 }}>
-                AI 结论：
-              </span>
-              {TRIAGE_FILTERS.map((f) => {
-                const active = triageFilter === f.value
-                return (
-                  <button
-                    key={`tr-${f.value || 'all'}`}
-                    type="button"
-                    className={active ? 'primary btn-sm pill' : 'ghost btn-sm pill'}
-                    onClick={() => {
-                      setTriageFilter(f.value)
-                      setPage(1)
-                    }}
-                  >
-                    {f.label}
-                  </button>
-                )
-              })}
-              {hasAnyFilter && (
-                <button
-                  type="button"
-                  className="ghost btn-sm"
-                  onClick={resetAllFilters}
-                  style={{ marginLeft: 4 }}
-                >
-                  <RotateCcw size={12} /> 重置筛选
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        />
 
         {/* Semantic Search Active Hit Banner */}
         {semanticActive && (
-          <div
-            className="row-between"
-            style={{
-              padding: '9px 12px',
-              borderRadius: 10,
-              background: 'var(--accent-soft)',
-              border: '1px solid rgba(61, 90, 254, 0.25)',
-              flexWrap: 'wrap',
-              gap: 8,
-            }}
-          >
-            <div className="row" style={{ gap: 8, fontSize: 13, flexWrap: 'wrap' }}>
-              <Sparkles size={15} style={{ color: 'var(--accent)' }} />
+          <div className="feed-buffer-bar">
+            <div className="row" style={{ gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
+              <Sparkles size={14} />
               <span>
-                以文搜告警「<strong>{semanticQuery}</strong>」共命中{' '}
-                <strong>{total}</strong> 条记录
-                {hasAnyFilter ? '（已叠加当前筛选条件）' : ''}
+                以文搜告警「<strong>{semanticQuery}</strong>」命中 <strong>{total}</strong> 条
+                {hasAnyFilter ? '（已叠加筛选）' : ''}
               </span>
-              {semanticMode === 'llm_rerank' && (
-                <Badge tone="indigo">AI 语义精排</Badge>
-              )}
+              {semanticMode === 'llm_rerank' && <Badge tone="indigo">AI 语义精排</Badge>}
             </div>
             <button type="button" className="ghost btn-sm" onClick={clearSearch}>
-              <X size={13} /> 退出语义检索
+              <X size={13} /> 退出检索
             </button>
           </div>
         )}
 
         {/* Batch Triage Bar */}
         {checkedIds.size > 0 && (
-          <div
-            className="row-between"
-            style={{
-              padding: '8px 12px',
-              borderRadius: 10,
-              background: 'var(--accent-soft)',
-              border: '1px solid rgba(61, 90, 254, 0.2)',
-              flexWrap: 'wrap',
-              gap: 8,
-            }}
-          >
-            <span style={{ fontSize: 13, fontWeight: 500 }}>
+          <div className="feed-buffer-bar">
+            <span style={{ fontSize: 12.5, fontWeight: 500 }}>
               已勾选 <strong>{checkedIds.size}</strong> 条告警
               {checkedIds.size >= 3 ? '（批量提交前将弹窗确认）' : ''}
             </span>
@@ -1185,8 +1105,8 @@ export default function AlertsPanel() {
                 disabled={batchBusy}
                 onClick={() => void handleBatch('confirmed')}
               >
-                {batchBusy ? <LoaderCircle size={13} className="animate-spin" /> : <CheckCircle2 size={14} />}
-                批量确认真警
+                {batchBusy ? <LoaderCircle size={13} className="animate-spin" /> : <CheckCircle2 size={13} />}
+                批量真警
               </button>
               <button
                 type="button"
@@ -1194,8 +1114,8 @@ export default function AlertsPanel() {
                 disabled={batchBusy}
                 onClick={() => void handleBatch('false_positive')}
               >
-                {batchBusy ? <LoaderCircle size={13} className="animate-spin" /> : <ShieldCheck size={14} />}
-                批量标为误报
+                {batchBusy ? <LoaderCircle size={13} className="animate-spin" /> : <ShieldCheck size={13} />}
+                批量误报
               </button>
               <button
                 type="button"
@@ -1211,29 +1131,23 @@ export default function AlertsPanel() {
                 disabled={batchBusy}
                 onClick={() => setCheckedIds(new Set())}
               >
-                取消选择
+                取消
               </button>
             </div>
           </div>
         )}
-      </section>
+      </div>
 
       {/* Alert Cards Grid */}
       {loading ? (
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
-            gap: 14,
-          }}
-        >
+        <div className="alert-grid">
           {Array.from({ length: 6 }).map((_, idx) => (
-            <div key={idx} className="surface" style={{ padding: 0, overflow: 'hidden' }}>
-              <div className="skeleton-box" style={{ height: 172, borderRadius: 0 }} />
-              <div style={{ padding: '12px 14px' }} className="stack">
+            <div key={idx} className="alert-card">
+              <div className="skeleton-box" style={{ height: 164, borderRadius: 0 }} />
+              <div className="alert-card-body">
                 <div className="skeleton-box" style={{ height: 16, width: '68%' }} />
                 <div className="skeleton-box" style={{ height: 14, width: '90%' }} />
-                <div className="skeleton-box" style={{ height: 32, width: '100%' }} />
+                <div className="skeleton-box" style={{ height: 30, width: '100%' }} />
               </div>
             </div>
           ))}
@@ -1244,7 +1158,7 @@ export default function AlertsPanel() {
             title={semanticActive ? '未检索到匹配的告警事件' : '暂无符合条件的视觉告警'}
             description={
               semanticActive
-                ? '可尝试换用更简洁的场景描述，或放宽右侧筛选条件'
+                ? '可尝试换用更简洁的场景描述，或放宽筛选条件'
                 : hasAnyFilter
                   ? '当前筛选组合下没有告警记录，可重置筛选查看全部'
                   : '启动视频流分析任务后，触发的异常告警将汇集于此'
@@ -1272,13 +1186,7 @@ export default function AlertsPanel() {
         </section>
       ) : (
         <>
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
-              gap: 14,
-            }}
-          >
+          <div className="alert-grid">
             {items.map((a) => {
               const tMeta = TRIAGE_BADGE[a.triage_result] ?? TRIAGE_BADGE.screened
               const sMeta = STATUS_BADGE[a.status] ?? STATUS_BADGE.pending
@@ -1294,19 +1202,9 @@ export default function AlertsPanel() {
               return (
                 <article
                   key={a.id}
-                  className="surface"
-                  style={{
-                    padding: 0,
-                    overflow: 'hidden',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    border: checked ? '1.5px solid var(--accent, #3d5afe)' : undefined,
-                  }}
+                  className={`alert-card ${checked ? 'is-selected' : ''}`}
                 >
-                  <div
-                    style={{ position: 'relative', height: 172, cursor: 'pointer' }}
-                    onClick={() => openDetail(a)}
-                  >
+                  <div className="alert-card-media" onClick={() => openDetail(a)}>
                     <EvidenceImg
                       src={primaryThumb(a)}
                       alt={a.stream_name || a.pipeline_id}
@@ -1351,12 +1249,12 @@ export default function AlertsPanel() {
                           left: 8,
                           fontSize: 11,
                           padding: '2px 7px',
-                          borderRadius: 999,
-                          background: 'rgba(15,23,42,0.78)',
+                          borderRadius: 6,
+                          background: 'rgba(15,23,42,0.76)',
                           color: '#f8fafc',
                         }}
                       >
-                        含 3 帧时序
+                        3 帧时序
                       </span>
                     )}
                     {typeof a.search_score === 'number' && (
@@ -1368,9 +1266,9 @@ export default function AlertsPanel() {
                           right: 8,
                           fontSize: 11,
                           fontWeight: 600,
-                          padding: '2px 8px',
-                          borderRadius: 999,
-                          background: 'rgba(61,90,254,0.9)',
+                          padding: '2px 7px',
+                          borderRadius: 6,
+                          background: 'rgba(59,91,253,0.9)',
                           color: '#fff',
                         }}
                       >
@@ -1379,19 +1277,11 @@ export default function AlertsPanel() {
                     )}
                   </div>
 
-                  <div
-                    style={{
-                      padding: '12px 14px',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 8,
-                      flex: 1,
-                    }}
-                  >
+                  <div className="alert-card-body">
                     <div className="row-between" style={{ gap: 6 }}>
                       <strong
                         style={{
-                          fontSize: 14,
+                          fontSize: 13.5,
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
@@ -1409,13 +1299,10 @@ export default function AlertsPanel() {
                       </span>
                     </div>
 
-                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                      <Badge tone={sMeta.tone}>{sMeta.label}</Badge>
-                      {a.trigger_route && ROUTE_LABEL[a.trigger_route] && (
-                        <Badge tone="neutral">{ROUTE_LABEL[a.trigger_route]}</Badge>
-                      )}
-                      <span className="muted" style={{ fontSize: 12 }}>
-                        小模型 {(a.small_model.score * 100).toFixed(0)}%
+                    <div className="row-between" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <StatusDot tone={sMeta.tone} label={sMeta.label} />
+                      <span className="muted" style={{ fontSize: 11.5 }}>
+                        {(a.small_model.score * 100).toFixed(0)}%
                         {typeof a.fused_score === 'number'
                           ? ` · 融合 ${(a.fused_score * 100).toFixed(0)}%`
                           : ''}
@@ -1423,31 +1310,11 @@ export default function AlertsPanel() {
                       </span>
                     </div>
 
-                    <p
-                      style={{
-                        margin: 0,
-                        fontSize: 12.5,
-                        lineHeight: 1.5,
-                        color: 'var(--ink-2, var(--muted))',
-                        display: '-webkit-box',
-                        WebkitLineClamp: 2,
-                        WebkitBoxOrient: 'vertical',
-                        overflow: 'hidden',
-                        minHeight: 37,
-                      }}
-                    >
+                    <p className="alert-card-desc">
                       {a.vlm_review?.description || a.answer || '小模型触发'}
                     </p>
 
-                    <div
-                      className="row-between"
-                      style={{
-                        marginTop: 'auto',
-                        paddingTop: 8,
-                        borderTop: '1px solid var(--sep)',
-                        gap: 6,
-                      }}
-                    >
+                    <div className="alert-card-foot">
                       <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
                         <button
                           type="button"
@@ -1458,7 +1325,7 @@ export default function AlertsPanel() {
                             isConfirmed
                               ? {
                                   background: 'var(--danger-soft)',
-                                  borderColor: 'rgba(239, 68, 68, 0.32)',
+                                  borderColor: 'rgba(239, 68, 68, 0.28)',
                                   color: 'var(--danger)',
                                   fontWeight: 600,
                                 }
@@ -1482,7 +1349,7 @@ export default function AlertsPanel() {
                             isFalsePos
                               ? {
                                   background: 'var(--ok-soft)',
-                                  borderColor: 'rgba(16, 185, 129, 0.35)',
+                                  borderColor: 'rgba(16, 185, 129, 0.3)',
                                   color: 'var(--ok)',
                                   fontWeight: 600,
                                 }
@@ -1505,7 +1372,7 @@ export default function AlertsPanel() {
                         className="ghost btn-sm"
                         onClick={() => openDetail(a)}
                       >
-                        <Eye size={13} /> 详情
+                        <Eye size={13} /> 核查
                       </button>
                     </div>
                   </div>
@@ -1905,89 +1772,12 @@ export default function AlertsPanel() {
             )}
 
             {/* Human Triage & Data Flywheel feedback */}
-            <div className="surface stack" style={{ padding: 14, gap: 10 }}>
+            <div className="drawer-section" style={{ gap: 10 }}>
               <div className="row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
-                <strong style={{ fontSize: 13 }}>人工复核与数据飞轮反馈</strong>
+                <span className="drawer-section-title">人工复核与数据飞轮反馈</span>
                 <span className="muted" style={{ fontSize: 11 }}>
-                  快捷键：1 真警 · 2 误报 · 3 忽略 · ←/K 上一条 · →/J 下一条
+                  1 真警 · 2 误报 · 3 忽略 · ←/→ 切换
                 </span>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
-                <label className="field">
-                  <span>修正目标类别（可选，支持中英文或自定义）</span>
-                  <input
-                    list="alert-label-presets"
-                    value={correctedLabel}
-                    onChange={(e) => setCorrectedLabel(e.target.value)}
-                    placeholder="选择预设或输入如 no_helmet / fire"
-                  />
-                  <datalist id="alert-label-presets">
-                    {LABEL_PRESETS.map((p) => (
-                      <option key={p.value} value={p.value}>
-                        {p.zh} ({p.value})
-                      </option>
-                    ))}
-                  </datalist>
-                </label>
-                <label className="field">
-                  <span>复核说明 / 防误报规则（可选）</span>
-                  <input
-                    value={note}
-                    onChange={(e) => setNote(e.target.value)}
-                    placeholder="如：右下角树影摇晃属误报"
-                  />
-                </label>
-              </div>
-
-              <div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>
-                {LABEL_PRESETS.map((p) => {
-                  const active = correctedLabel.trim() === p.value
-                  return (
-                    <button
-                      key={p.value}
-                      type="button"
-                      className={active ? 'accent-btn btn-sm pill' : 'ghost btn-sm pill'}
-                      style={{
-                        border: active ? undefined : '1px solid var(--sep)',
-                        fontSize: 11.5,
-                        minHeight: 26,
-                        padding: '2px 9px',
-                      }}
-                      onClick={() => setCorrectedLabel(active ? '' : p.value)}
-                    >
-                      {p.zh} ({p.value})
-                    </button>
-                  )
-                })}
-              </div>
-
-              <div className="stack" style={{ gap: 4 }}>
-                <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
-                  <label className="row" style={{ gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={addMemory}
-                      onChange={(e) => setAddMemory(e.target.checked)}
-                    />
-                    <span>标记误报时自动写入防误报提示记忆</span>
-                  </label>
-
-                  <label className="row" style={{ gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={autoAdvance}
-                      onChange={(e) => setAutoAdvance(e.target.checked)}
-                    />
-                    <span>处置后自动跳转下一条</span>
-                  </label>
-                </div>
-
-                {addMemory && !note.trim() && (
-                  <small style={{ color: 'var(--warn)', paddingLeft: 23 }}>
-                    提示：复核说明留空时，系统将自动采用 VLM 复核理由生成防误报规则。
-                  </small>
-                )}
               </div>
 
               <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
@@ -2047,6 +1837,92 @@ export default function AlertsPanel() {
                   忽略 (3)
                 </button>
               </div>
+
+              <CollapsibleSection
+                title="修正类别与防误报说明"
+                summary={
+                  correctedLabel || note
+                    ? [correctedLabel, note].filter(Boolean).join(' · ')
+                    : '选填 · 展开配置飞轮标注与记忆选项'
+                }
+              >
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
+                  <label className="field">
+                    <span>修正目标类别</span>
+                    <input
+                      list="alert-label-presets"
+                      value={correctedLabel}
+                      onChange={(e) => setCorrectedLabel(e.target.value)}
+                      placeholder="选择预设或输入如 no_helmet / fire"
+                    />
+                    <datalist id="alert-label-presets">
+                      {LABEL_PRESETS.map((p) => (
+                        <option key={p.value} value={p.value}>
+                          {p.zh} ({p.value})
+                        </option>
+                      ))}
+                    </datalist>
+                  </label>
+                  <label className="field">
+                    <span>复核说明 / 防误报规则</span>
+                    <input
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      placeholder="如：右下角树影摇晃属误报"
+                    />
+                  </label>
+                </div>
+
+                <div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>
+                  {LABEL_PRESETS.map((p) => {
+                    const active = correctedLabel.trim() === p.value
+                    return (
+                      <button
+                        key={p.value}
+                        type="button"
+                        className={active ? 'accent-btn btn-sm pill' : 'ghost btn-sm pill'}
+                        style={{
+                          border: active ? undefined : '1px solid var(--sep)',
+                          fontSize: 11.5,
+                          minHeight: 26,
+                          padding: '2px 9px',
+                        }}
+                        onClick={() => setCorrectedLabel(active ? '' : p.value)}
+                      >
+                        {p.zh} ({p.value})
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <div className="stack" style={{ gap: 4 }}>
+                  <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+                    <label className="row" style={{ gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={addMemory}
+                        onChange={(e) => setAddMemory(e.target.checked)}
+                      />
+                      <span>标记误报时自动写入防误报提示记忆</span>
+                    </label>
+
+                    <label className="row" style={{ gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={autoAdvance}
+                        onChange={(e) => setAutoAdvance(e.target.checked)}
+                      />
+                      <span>处置后自动跳转下一条</span>
+                    </label>
+                  </div>
+
+                  {addMemory && !note.trim() && (
+                    <small style={{ color: 'var(--warn)', paddingLeft: 23 }}>
+                      复核说明留空时，将自动采用 VLM 复核理由生成防误报规则。
+                    </small>
+                  )}
+                </div>
+              </CollapsibleSection>
             </div>
           </div>
         </Drawer>

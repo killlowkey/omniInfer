@@ -10,7 +10,6 @@ import {
   FileText,
   Pause,
   Play,
-  Radio,
   RefreshCw,
   SlidersHorizontal,
   WrapText,
@@ -32,7 +31,9 @@ import {
   Empty,
   HighlightText,
   Json,
+  PageHeader,
   SearchInput,
+  StatusDot,
   useConsole,
 } from './ui'
 import { Pagination, usePagination } from './Pagination'
@@ -394,40 +395,34 @@ export default function SystemLogs({ initialRequestId = '' }: { initialRequestId
 
   return (
     <div className="stack">
-      <section className="surface surface-tight">
-        <div className="surface-head" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-            <h2>系统日志 ({entries.length})</h2>
+      <PageHeader
+        title={`系统日志 (${entries.length})`}
+        description={
+          levelInfo?.file
+            ? `落盘路径：${levelInfo.file}`
+            : '实时检索控制面与计算节点运行日志、动态调级及导出诊断包'
+        }
+        status={
+          <div className="row" style={{ gap: 10 }}>
             {isWorkerOnly ? (
-              <Badge tone="neutral" title="Worker 节点日志暂不支持实时 SSE 推送，请点击刷新手动获取">
-                手动刷新模式
-              </Badge>
+              <StatusDot
+                tone="neutral"
+                label="手动刷新"
+                title="Worker 节点日志暂不支持实时 SSE 推送，请点击刷新手动获取"
+              />
             ) : !live ? (
-              <Badge tone="warning">
-                <Pause />
-                已暂停
-              </Badge>
+              <StatusDot tone="warning" label="已暂停" />
             ) : sseState === 'connected' ? (
-              <Badge tone="success">
-                <Radio />
-                实时
-              </Badge>
+              <StatusDot tone="success" pulse label="实时推送" />
             ) : (
-              <Badge tone="warning">
-                <Radio />
-                连接中
-              </Badge>
+              <StatusDot tone="warning" label="连接中" />
             )}
             {counts.errors > 0 && <Badge tone="danger">ERROR {counts.errors}</Badge>}
             {counts.warns > 0 && <Badge tone="warning">WARN {counts.warns}</Badge>}
-            {levelInfo?.file && (
-              <span className="mono-pill" title="日志落盘路径">
-                {levelInfo.file}
-              </span>
-            )}
           </div>
-
-          <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+        }
+        secondaryActions={
+          <>
             <button
               type="button"
               className="btn-sm"
@@ -476,25 +471,30 @@ export default function SystemLogs({ initialRequestId = '' }: { initialRequestId
                 },
               ]}
             />
-            <Action
-              size="sm"
-              variant="primary"
-              run={async () => {
-                const bundle = await getDiagnostics()
-                const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-                triggerDownload(
-                  `omni-diagnostics-${stamp}.json`,
-                  JSON.stringify(bundle, null, 2),
-                  'application/json;charset=utf-8',
-                )
-                notice('诊断包已下载（敏感凭据已自动脱敏）', 'success')
-              }}
-            >
-              <Download />
-              导出诊断包
-            </Action>
-          </div>
-        </div>
+          </>
+        }
+        primaryAction={
+          <Action
+            size="sm"
+            variant="primary"
+            run={async () => {
+              const bundle = await getDiagnostics()
+              const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+              triggerDownload(
+                `omni-diagnostics-${stamp}.json`,
+                JSON.stringify(bundle, null, 2),
+                'application/json;charset=utf-8',
+              )
+              notice('诊断包已下载（敏感凭据已自动脱敏）', 'success')
+            }}
+          >
+            <Download />
+            导出诊断包
+          </Action>
+        }
+      />
+
+      <section className="surface surface-tight">
 
         {/* 查询过滤工具栏 */}
         <div className="toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>

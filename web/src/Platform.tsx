@@ -58,6 +58,7 @@ import {
   Modal,
   NumberInput,
   Options,
+  PageHeader,
   readImage,
   relativeTime,
   RunResultView,
@@ -849,77 +850,82 @@ export default function Platform() {
 
   return (
     <div className="stack">
-      <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-        <div className="tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'apps'}
-            onClick={() => setTab('apps')}
-          >
-            <KeyRound />
-            应用 ({data.apps.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'requests'}
-            onClick={() => {
-              setTab('requests')
-              void loadRequests()
-            }}
-          >
-            <Inbox />
-            申请审批 ({requests.length})
-            {pendingRequests > 0 && <Badge tone="warning">{pendingRequests}</Badge>}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'webhooks'}
-            onClick={() => setTab('webhooks')}
-          >
-            <Webhook />
-            Webhook ({data.webhooks.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'deliveries'}
-            onClick={() => setTab('deliveries')}
-          >
-            <Send />
-            投递记录 ({data.deliveries.length})
-            {failedDeliveries > 0 && <Badge tone="danger">{failedDeliveries}</Badge>}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'jobs'}
-            onClick={() => setTab('jobs')}
-          >
-            <Clock />
-            异步任务 ({data.jobs.length})
-            {activeJobsCount > 0 && <Badge tone="warning">{activeJobsCount}</Badge>}
-          </button>
-        </div>
-
-        <div className="row" style={{ gap: 6 }}>
-          <button type="button" className="btn-sm" onClick={() => setSdkOpen(true)}>
-            <Code2 />
-            对接示例
-          </button>
-          <a href="/openapi.json" target="_blank" rel="noreferrer" className="button btn-sm">
-            OpenAPI 3.1
-            <ArrowUpRight />
-          </a>
-        </div>
-      </div>
+      <PageHeader
+        title="开放平台"
+        description="签发应用 API Key、审批接入申请、管理 Webhook 回调通道与异步任务队列"
+        secondaryActions={
+          <>
+            <button type="button" className="btn-sm" onClick={() => setSdkOpen(true)}>
+              <Code2 />
+              对接示例
+            </button>
+            <a href="/openapi.json" target="_blank" rel="noreferrer" className="button btn-sm ghost">
+              OpenAPI 3.1
+              <ArrowUpRight />
+            </a>
+          </>
+        }
+        tabs={
+          <div className="tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'apps'}
+              onClick={() => setTab('apps')}
+            >
+              <KeyRound />
+              应用 ({data.apps.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'requests'}
+              onClick={() => {
+                setTab('requests')
+                void loadRequests()
+              }}
+            >
+              <Inbox />
+              申请审批 ({requests.length})
+              {pendingRequests > 0 && <Badge tone="warning">{pendingRequests}</Badge>}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'webhooks'}
+              onClick={() => setTab('webhooks')}
+            >
+              <Webhook />
+              Webhook ({data.webhooks.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'deliveries'}
+              onClick={() => setTab('deliveries')}
+            >
+              <Send />
+              投递记录 ({data.deliveries.length})
+              {failedDeliveries > 0 && <Badge tone="danger">{failedDeliveries}</Badge>}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'jobs'}
+              onClick={() => setTab('jobs')}
+            >
+              <Clock />
+              异步任务 ({data.jobs.length})
+              {activeJobsCount > 0 && <Badge tone="warning">{activeJobsCount}</Badge>}
+            </button>
+          </div>
+        }
+      />
 
       {/* ==================== APPS TAB ==================== */}
       {tab === 'apps' && (

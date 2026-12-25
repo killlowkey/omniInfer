@@ -340,6 +340,194 @@ export function Badge({
   )
 }
 
+export type StatusTone = 'success' | 'warning' | 'danger' | 'info' | 'neutral'
+
+export function StatusDot({
+  tone = 'neutral',
+  label,
+  pulse = false,
+  title,
+}: {
+  tone?: StatusTone
+  label: ReactNode
+  pulse?: boolean
+  title?: string
+}) {
+  return (
+    <span className={`status-dot-wrap is-${tone}`} title={title}>
+      <span className={`status-dot-circle tone-${tone} ${pulse ? 'is-pulse' : ''}`} />
+      <span>{label}</span>
+    </span>
+  )
+}
+
+export function PageHeader({
+  title,
+  description,
+  status,
+  primaryAction,
+  secondaryActions,
+  tabs,
+}: {
+  title: string
+  description?: string
+  status?: ReactNode
+  primaryAction?: ReactNode
+  secondaryActions?: ReactNode
+  tabs?: ReactNode
+}) {
+  return (
+    <header className="page-header">
+      <div className="page-header-row">
+        <div className="page-header-copy">
+          <div className="page-header-title-row">
+            <h1 className="page-header-title">{title}</h1>
+            {status}
+          </div>
+          {description && <p className="page-header-desc">{description}</p>}
+        </div>
+        {(secondaryActions || primaryAction) && (
+          <div className="page-header-actions">
+            {secondaryActions}
+            {primaryAction}
+          </div>
+        )}
+      </div>
+      {tabs && <div className="page-header-tabs">{tabs}</div>}
+    </header>
+  )
+}
+
+export type MetricStripItem = {
+  key: string
+  label: string
+  value: ReactNode
+  unit?: string
+  sub?: ReactNode
+  icon?: ReactNode
+  tone?: StatusTone
+  active?: boolean
+  href?: string
+  title?: string
+  onClick?: () => void
+}
+
+export function MetricStrip({
+  items,
+  ariaLabel,
+}: {
+  items: MetricStripItem[]
+  ariaLabel?: string
+}) {
+  return (
+    <section className="metric-strip" aria-label={ariaLabel}>
+      {items.map((item) => {
+        const inner = (
+          <>
+            <div className="metric-cell-head">
+              <span>{item.label}</span>
+              {item.icon}
+            </div>
+            <div className={`metric-cell-val ${item.tone ? `tone-${item.tone}` : ''}`}>
+              <span>{item.value}</span>
+              {item.unit && <span className="metric-cell-unit">{item.unit}</span>}
+            </div>
+            {item.sub && <div className="metric-cell-sub">{item.sub}</div>}
+          </>
+        )
+        const cls = `metric-cell ${item.onClick || item.href ? 'is-interactive' : ''} ${item.active ? 'is-active' : ''}`
+        if (item.href) {
+          return (
+            <a key={item.key} href={item.href} className={cls} title={item.title}>
+              {inner}
+            </a>
+          )
+        }
+        if (item.onClick) {
+          return (
+            <button
+              key={item.key}
+              type="button"
+              className={cls}
+              title={item.title}
+              aria-pressed={item.active}
+              onClick={item.onClick}
+            >
+              {inner}
+            </button>
+          )
+        }
+        return (
+          <div key={item.key} className={cls} title={item.title}>
+            {inner}
+          </div>
+        )
+      })}
+    </section>
+  )
+}
+
+export function FilterBar({
+  left,
+  right,
+  className,
+}: {
+  left?: ReactNode
+  right?: ReactNode
+  className?: string
+}) {
+  return (
+    <div className={`filter-bar ${className ?? ''}`.trim()}>
+      {left && <div className="filter-bar-left">{left}</div>}
+      {right && <div className="filter-bar-right">{right}</div>}
+    </div>
+  )
+}
+
+export function CollapsibleSection({
+  title,
+  summary,
+  badge,
+  defaultOpen = false,
+  open: controlledOpen,
+  onToggle,
+  children,
+}: {
+  title: string
+  summary?: ReactNode
+  badge?: ReactNode
+  defaultOpen?: boolean
+  open?: boolean
+  onToggle?: (open: boolean) => void
+  children: ReactNode
+}) {
+  const [internalOpen, setInternalOpen] = useState(defaultOpen)
+  const isOpen = controlledOpen ?? internalOpen
+  const toggle = () => {
+    const next = !isOpen
+    if (controlledOpen === undefined) setInternalOpen(next)
+    onToggle?.(next)
+  }
+  return (
+    <div className="collapsible-box">
+      <button
+        type="button"
+        className="collapsible-trigger"
+        aria-expanded={isOpen}
+        onClick={toggle}
+      >
+        <span className="row" style={{ gap: 7 }}>
+          {isOpen ? <ChevronDown /> : <ChevronRight />}
+          <span>{title}</span>
+          {badge}
+        </span>
+        {summary && <small style={{ fontSize: 11.5 }}>{summary}</small>}
+      </button>
+      {isOpen && <div className="collapsible-body">{children}</div>}
+    </div>
+  )
+}
+
 /**
  * Portal-based Modal sitting in managed z-index layer (60+) so global Toasts (95+)
  * are ALWAYS visible above modals. Defaults dismissOnBackdrop=false to prevent

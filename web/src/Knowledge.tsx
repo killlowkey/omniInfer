@@ -40,6 +40,7 @@ import {
   Modal,
   NumberInput,
   Options,
+  PageHeader,
   SearchInput,
   str,
   useConsole,
@@ -1164,25 +1165,11 @@ export default function Knowledge() {
 
   return (
     <div className="stack">
-      <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
-        <div className="kb-strip">
-          {bases.map((b) => (
-            <button
-              key={b.id}
-              type="button"
-              className={`kb-pill ${b.id === base?.id ? 'active' : ''}`}
-              onClick={() => {
-                setSelectedId(b.id)
-                setKbStats({ docsCount: 0, chunksCount: 0 })
-              }}
-            >
-              {b.name}
-            </button>
-          ))}
-        </div>
-
-        <div className="row" style={{ gap: 8 }}>
-          {base && (
+      <PageHeader
+        title="知识库"
+        description="管理业务 SOP 与行业文档切片，提供混合检索与 RAG 问答能力"
+        secondaryActions={
+          base ? (
             <DropdownMenu
               ariaLabel="管理当前知识库"
               trigger={
@@ -1200,13 +1187,34 @@ export default function Knowledge() {
                 },
               ]}
             />
-          )}
+          ) : undefined
+        }
+        primaryAction={
           <button type="button" className="primary btn-sm" onClick={() => setCreateOpen(true)}>
             <Plus />
             新建知识库
           </button>
-        </div>
-      </div>
+        }
+        tabs={
+          bases.length > 0 ? (
+            <div className="kb-strip">
+              {bases.map((b) => (
+                <button
+                  key={b.id}
+                  type="button"
+                  className={`kb-pill ${b.id === base?.id ? 'active' : ''}`}
+                  onClick={() => {
+                    setSelectedId(b.id)
+                    setKbStats({ docsCount: 0, chunksCount: 0 })
+                  }}
+                >
+                  {b.name}
+                </button>
+              ))}
+            </div>
+          ) : undefined
+        }
+      />
 
       {base ? (
         <Documents key={base.id} base={base} onStatsChange={handleStatsChange} />

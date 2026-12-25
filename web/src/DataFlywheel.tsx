@@ -33,8 +33,10 @@ import {
   Badge,
   CopyButton,
   Drawer,
+  DropdownMenu,
   Empty,
   ImageLightbox,
+  PageHeader,
   relativeTime,
   time,
   useConsole,
@@ -429,89 +431,92 @@ export default function DataFlywheel() {
 
   return (
     <div className="stack">
-      <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
-        <div className="tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'samples'}
-            onClick={() => setTab('samples')}
-          >
-            <Database size={14} />
-            困难样本池 ({sampleTotal})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === 'memories'}
-            onClick={() => setTab('memories')}
-          >
-            <Brain size={14} />
-            防误报提示记忆 ({memories.length})
-          </button>
-        </div>
-
-        <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-          {tab === 'samples' && (
-            <>
-              <button
-                type="button"
-                className="primary btn-sm"
-                disabled={exportingFmts.has('yolo') || sampleTotal === 0}
-                onClick={() => void doExport('yolo')}
-                title={`${exportScopeText}${sourceFilter ? '（按样本类型联动，不区分来源）' : ''}`}
-              >
-                {exportingFmts.has('yolo') ? (
-                  <LoaderCircle size={14} className="animate-spin" />
-                ) : (
-                  <Download size={14} />
-                )}
-                {exportingFmts.has('yolo') ? 'YOLO 打包中…' : '导出 YOLO ZIP'}
-              </button>
-              <button
-                type="button"
-                className="btn-sm"
-                disabled={exportingFmts.has('coco') || sampleTotal === 0}
-                onClick={() => void doExport('coco')}
-                title={`${exportScopeText}${sourceFilter ? '（按样本类型联动，不区分来源）' : ''}`}
-              >
-                {exportingFmts.has('coco') ? (
-                  <LoaderCircle size={14} className="animate-spin" />
-                ) : (
-                  <Download size={14} />
-                )}
-                {exportingFmts.has('coco') ? 'COCO 打包中…' : '导出 COCO ZIP'}
-              </button>
-              <button
-                type="button"
-                className="btn-sm"
-                disabled={exportingFmts.has('vlm_jsonl') || sampleTotal === 0}
-                onClick={() => void doExport('vlm_jsonl')}
-                title={`${exportScopeText}${sourceFilter ? '（按样本类型联动，不区分来源）' : ''}`}
-              >
-                {exportingFmts.has('vlm_jsonl') ? (
-                  <LoaderCircle size={14} className="animate-spin" />
-                ) : (
-                  <Download size={14} />
-                )}
-                {exportingFmts.has('vlm_jsonl') ? 'JSONL 打包中…' : '导出 VLM SFT JSONL'}
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="ghost btn-sm"
-            disabled={loading}
-            title="刷新数据"
-            aria-label="刷新数据"
-            onClick={() => void loadAll()}
-          >
-            <RefreshCw size={14} className={loading ? 'animate-spin' : undefined} />
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        title="数据飞轮"
+        description="沉淀人工复核困难样本与防误报提示记忆，支持一键导出训练集反哺模型迭代"
+        secondaryActions={
+          <>
+            <button
+              type="button"
+              className="ghost btn-sm"
+              disabled={loading}
+              title="刷新数据"
+              aria-label="刷新数据"
+              onClick={() => void loadAll()}
+            >
+              <RefreshCw size={14} className={loading ? 'animate-spin' : undefined} />
+              刷新
+            </button>
+            {tab === 'samples' && (
+              <DropdownMenu
+                ariaLabel="更多导出格式"
+                trigger={
+                  <>
+                    <Download size={14} />
+                    <span>更多格式</span>
+                  </>
+                }
+                items={[
+                  {
+                    label: exportingFmts.has('coco') ? 'COCO 打包中…' : '导出 COCO ZIP',
+                    icon: exportingFmts.has('coco') ? <LoaderCircle size={14} className="animate-spin" /> : <Download size={14} />,
+                    disabled: exportingFmts.has('coco') || sampleTotal === 0,
+                    onClick: () => void doExport('coco'),
+                  },
+                  {
+                    label: exportingFmts.has('vlm_jsonl') ? 'JSONL 打包中…' : '导出 VLM SFT JSONL',
+                    icon: exportingFmts.has('vlm_jsonl') ? <LoaderCircle size={14} className="animate-spin" /> : <Download size={14} />,
+                    disabled: exportingFmts.has('vlm_jsonl') || sampleTotal === 0,
+                    onClick: () => void doExport('vlm_jsonl'),
+                  },
+                ]}
+              />
+            )}
+          </>
+        }
+        primaryAction={
+          tab === 'samples' ? (
+            <button
+              type="button"
+              className="primary btn-sm"
+              disabled={exportingFmts.has('yolo') || sampleTotal === 0}
+              onClick={() => void doExport('yolo')}
+              title={`${exportScopeText}${sourceFilter ? '（按样本类型联动，不区分来源）' : ''}`}
+            >
+              {exportingFmts.has('yolo') ? (
+                <LoaderCircle size={14} className="animate-spin" />
+              ) : (
+                <Download size={14} />
+              )}
+              {exportingFmts.has('yolo') ? 'YOLO 打包中…' : '导出 YOLO ZIP'}
+            </button>
+          ) : undefined
+        }
+        tabs={
+          <div className="tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'samples'}
+              onClick={() => setTab('samples')}
+            >
+              <Database size={14} />
+              困难样本池 ({sampleTotal})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={tab === 'memories'}
+              onClick={() => setTab('memories')}
+            >
+              <Brain size={14} />
+              防误报提示记忆 ({memories.length})
+            </button>
+          </div>
+        }
+      />
 
       {tab === 'samples' ? (
         <>

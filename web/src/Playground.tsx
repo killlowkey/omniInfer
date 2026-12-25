@@ -67,6 +67,7 @@ import {
   ImageLightbox,
   isImeComposing,
   MarkdownView,
+  PageHeader,
   useConsole,
 } from './ui'
 import { CompareLab, type ExternalCompareImage } from './CompareLab'
@@ -145,6 +146,7 @@ function VideoInferenceLab({
   )
   const [targetFps, setTargetFps] = useState(5)
   const [threshold, setThreshold] = useState(0.28)
+  const [showAdvanced, setShowAdvanced] = useState(false)
   const [overlayOpts, setOverlayOpts] = useState<OverlayOptions>(DEFAULT_OVERLAY_OPTIONS)
 
   const [inferring, setInferring] = useState(false)
@@ -615,90 +617,110 @@ function VideoInferenceLab({
 
   return (
     <div className="stack">
-      <section className="surface row" style={{ gap: 10 }}>
-        <div className="row" style={{ flex: '1 1 210px', flexWrap: 'nowrap' }}>
-          <Cpu style={{ color: 'var(--accent)' }} />
-          <select
-            value={algoId}
-            onChange={(e) => {
-              setAlgoId(e.target.value)
-              trackerRef.current.reset()
-            }}
-            aria-label="检测算法"
-            style={{ width: '100%' }}
-          >
-            {data.algorithms.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name} · {ENGINE_LABEL[a.engine] ?? a.engine}
-              </option>
-            ))}
-          </select>
-        </div>
+      <div className="stack-sm">
+        <section className="pg-bar">
+          <div className="pg-bar-group" style={{ flex: '1 1 240px' }}>
+            <Cpu size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+            <select
+              value={algoId}
+              onChange={(e) => {
+                setAlgoId(e.target.value)
+                trackerRef.current.reset()
+              }}
+              aria-label="检测算法"
+              style={{ flex: '1 1 200px', maxWidth: 320 }}
+            >
+              {data.algorithms.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name} · {ENGINE_LABEL[a.engine] ?? a.engine}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="ghost btn-sm"
+              aria-expanded={showAdvanced}
+              aria-pressed={showAdvanced}
+              onClick={() => setShowAdvanced((v) => !v)}
+            >
+              <SlidersHorizontal size={13} />
+              参数 ({targetFps} FPS · {threshold.toFixed(2)})
+            </button>
+          </div>
 
-        <label className="row" style={{ gap: 6, fontSize: 12.5, flexWrap: 'nowrap' }}>
-          <span style={{ color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>采样</span>
-          <select
-            value={targetFps}
-            onChange={(e) => setTargetFps(Number(e.target.value))}
-            aria-label="推理帧率"
-            style={{ width: 92 }}
-          >
-            <option value={2}>2 FPS</option>
-            <option value={5}>5 FPS</option>
-            <option value={8}>8 FPS</option>
-            <option value={12}>12 FPS</option>
-          </select>
-        </label>
+          <div className="pg-bar-group">
+            <input ref={fileRef} type="file" accept="video/*" hidden onChange={onUpload} />
+            <button type="button" className="btn-sm" onClick={() => fileRef.current?.click()}>
+              <Upload /> 上传视频
+            </button>
+            <button
+              type="button"
+              className={`btn-sm ${cameraActive ? 'danger' : ''}`}
+              onClick={() => void toggleCamera()}
+            >
+              <Camera /> {cameraActive ? '关闭摄像头' : '摄像头'}
+            </button>
 
-        <label className="row" style={{ gap: 6, fontSize: 12.5, flexWrap: 'nowrap' }}>
-          <span style={{ color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
-            阈值 {threshold.toFixed(2)}
-          </span>
-          <input
-            type="range"
-            min={0.15}
-            max={0.85}
-            step={0.05}
-            value={threshold}
-            onChange={(e) => setThreshold(Number(e.target.value))}
-            style={{ width: 82 }}
-          />
-        </label>
+            {!inferring && (
+              <button
+                type="button"
+                className="ghost btn-sm"
+                disabled={singleRunning}
+                onClick={() => void runSingleFrame()}
+              >
+                {singleRunning ? <LoaderCircle className="animate-spin" /> : <ScanLine />}
+                {singleRunning ? '检测中…' : '单帧'}
+              </button>
+            )}
 
-        <input ref={fileRef} type="file" accept="video/*" hidden onChange={onUpload} />
-        <button type="button" className="btn-sm" onClick={() => fileRef.current?.click()}>
-          <Upload /> 上传视频
-        </button>
-        <button
-          type="button"
-          className={`btn-sm ${cameraActive ? 'danger' : ''}`}
-          onClick={() => void toggleCamera()}
-        >
-          <Camera /> {cameraActive ? '关闭摄像头' : '摄像头'}
-        </button>
+            {inferring ? (
+              <button type="button" className="danger btn-sm" onClick={stopInference}>
+                <Square /> 停止推理
+              </button>
+            ) : (
+              <button type="button" className="primary btn-sm" onClick={() => void startInference()}>
+                <Play /> 开始推理
+              </button>
+            )}
+          </div>
+        </section>
 
-        {!inferring && (
-          <button
-            type="button"
-            className="btn-sm"
-            disabled={singleRunning}
-            onClick={() => void runSingleFrame()}
-          >
-            {singleRunning ? <LoaderCircle className="animate-spin" /> : <ScanLine />}
-            {singleRunning ? '检测中…' : '单帧检测'}
-          </button>
+        {showAdvanced && (
+          <div className="pg-adv-panel">
+            <div className="row" style={{ gap: 18, flexWrap: 'wrap' }}>
+              <label className="row" style={{ gap: 8, fontSize: 12.5, flexWrap: 'nowrap' }}>
+                <span style={{ color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>采样帧率</span>
+                <select
+                  value={targetFps}
+                  onChange={(e) => setTargetFps(Number(e.target.value))}
+                  aria-label="推理帧率"
+                  style={{ width: 96 }}
+                >
+                  <option value={2}>2 FPS</option>
+                  <option value={5}>5 FPS</option>
+                  <option value={8}>8 FPS</option>
+                  <option value={12}>12 FPS</option>
+                </select>
+              </label>
+
+              <label className="row" style={{ gap: 8, fontSize: 12.5, flexWrap: 'nowrap' }}>
+                <span style={{ color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
+                  置信度阈值 {threshold.toFixed(2)}
+                </span>
+                <input
+                  type="range"
+                  min={0.15}
+                  max={0.85}
+                  step={0.05}
+                  value={threshold}
+                  onChange={(e) => setThreshold(Number(e.target.value))}
+                  style={{ width: 120 }}
+                />
+              </label>
+            </div>
+          </div>
         )}
-
-        {inferring ? (
-          <button type="button" className="danger btn-sm" onClick={stopInference}>
-            <Square /> 停止推理
-          </button>
-        ) : (
-          <button type="button" className="primary btn-sm" onClick={() => void startInference()}>
-            <Play /> 开始推理
-          </button>
-        )}
-      </section>
+      </div>
 
       {loopError && (
         <div className="inline-alert" role="alert">
@@ -1049,7 +1071,7 @@ function VisionCascadeLab({
   )
   const [threshold, setThreshold] = useState(0.28)
   const [enableVlm, setEnableVlm] = useState(true)
-  const [vlmPromptOpen, setVlmPromptOpen] = useState(false)
+  const [showAdvanced, setShowAdvanced] = useState(false)
   const [customVlmPrompt, setCustomVlmPrompt] = useState('')
   const [promptDirty, setPromptDirty] = useState(false)
 
@@ -1383,15 +1405,15 @@ function VisionCascadeLab({
 
   return (
     <div className="stack">
-      <section className="surface stack-sm" style={{ gap: 10 }}>
-        <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
-          <div className="row" style={{ flex: '1 1 220px', flexWrap: 'nowrap' }}>
-            <Cpu style={{ color: 'var(--accent)' }} />
+      <div className="stack-sm">
+        <section className="pg-bar">
+          <div className="pg-bar-group" style={{ flex: '1 1 240px' }}>
+            <Cpu size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
             <select
               value={algoId}
               onChange={(e) => setAlgoId(e.target.value)}
               aria-label="检测算法"
-              style={{ width: '100%' }}
+              style={{ flex: '1 1 200px', maxWidth: 320 }}
             >
               {data.algorithms.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -1399,112 +1421,114 @@ function VisionCascadeLab({
                 </option>
               ))}
             </select>
-          </div>
 
-          <label className="row" style={{ gap: 6, fontSize: 12.5, flexWrap: 'nowrap' }}>
-            <span style={{ color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
-              阈值 {threshold.toFixed(2)}
-            </span>
-            <input
-              type="range"
-              min={0.05}
-              max={0.95}
-              step={0.05}
-              value={threshold}
-              onChange={(e) => setThreshold(Number(e.target.value))}
-              style={{ width: 88 }}
-            />
-          </label>
-
-          <label
-            className="row"
-            style={{ gap: 6, fontSize: 13, cursor: 'pointer', flexWrap: 'nowrap' }}
-          >
-            <input
-              type="checkbox"
-              checked={enableVlm}
-              onChange={(e) => setEnableVlm(e.target.checked)}
-            />
-            <span>VLM 复核</span>
-          </label>
-
-          {enableVlm && (
-            <>
-              <select
-                value={vlmModel}
-                onChange={(e) => setVlmModel(e.target.value)}
-                aria-label="复核模型"
-                style={{ maxWidth: 220 }}
-              >
-                {enabledVlmCandidates.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name} · {ENGINE_LABEL[m.engine] ?? m.engine}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="ghost btn-sm"
-                aria-expanded={vlmPromptOpen}
-                onClick={() => setVlmPromptOpen((v) => !v)}
-              >
-                {vlmPromptOpen ? <ChevronDown /> : <ChevronRight />}
-                Prompt
-              </button>
-            </>
-          )}
-
-          <input ref={fileRef} type="file" accept="image/*" hidden onChange={onUpload} />
-          <button type="button" className="btn-sm" onClick={() => fileRef.current?.click()}>
-            <ImagePlus /> 上传
-          </button>
-          {running ? (
             <button
               type="button"
-              className="danger btn-sm"
-              onClick={() => abortRef.current?.abort()}
+              className="ghost btn-sm"
+              aria-expanded={showAdvanced}
+              aria-pressed={showAdvanced}
+              onClick={() => setShowAdvanced((v) => !v)}
             >
-              <Square /> 停止
+              <SlidersHorizontal size={13} />
+              高级参数（阈值 {threshold.toFixed(2)} · {enableVlm ? 'VLM 开' : 'VLM 关'}）
             </button>
-          ) : (
-            <button type="button" className="primary btn-sm" onClick={() => void runCascade()}>
-              <Play /> 运行
-            </button>
-          )}
-        </div>
+          </div>
 
-        {enableVlm && vlmPromptOpen && (
-          <div
-            className="stack-sm"
-            style={{
-              paddingTop: 8,
-              borderTop: '1px solid var(--sep)',
-            }}
-          >
-            <div className="row-between">
-              <small>VLM 复核提示词（会附带小模型初筛目标清单）</small>
-              {promptDirty && (
-                <button
-                  type="button"
-                  className="ghost btn-sm"
-                  onClick={() => {
-                    setPromptDirty(false)
-                    setCustomVlmPrompt('')
-                  }}
+          <div className="pg-bar-group">
+            <input ref={fileRef} type="file" accept="image/*" hidden onChange={onUpload} />
+            <button type="button" className="btn-sm" onClick={() => fileRef.current?.click()}>
+              <ImagePlus /> 上传图片
+            </button>
+            {running ? (
+              <button
+                type="button"
+                className="danger btn-sm"
+                onClick={() => abortRef.current?.abort()}
+              >
+                <Square /> 停止
+              </button>
+            ) : (
+              <button type="button" className="primary btn-sm" onClick={() => void runCascade()}>
+                <Play /> 运行推理
+              </button>
+            )}
+          </div>
+        </section>
+
+        {showAdvanced && (
+          <div className="pg-adv-panel">
+            <div className="row" style={{ gap: 16, flexWrap: 'wrap' }}>
+              <label className="row" style={{ gap: 8, fontSize: 12.5, flexWrap: 'nowrap' }}>
+                <span style={{ color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
+                  置信度阈值 {threshold.toFixed(2)}
+                </span>
+                <input
+                  type="range"
+                  min={0.05}
+                  max={0.95}
+                  step={0.05}
+                  value={threshold}
+                  onChange={(e) => setThreshold(Number(e.target.value))}
+                  style={{ width: 110 }}
+                />
+              </label>
+
+              <label
+                className="row"
+                style={{ gap: 6, fontSize: 12.5, cursor: 'pointer', flexWrap: 'nowrap' }}
+              >
+                <input
+                  type="checkbox"
+                  checked={enableVlm}
+                  onChange={(e) => setEnableVlm(e.target.checked)}
+                />
+                <span>启用 VLM 复核</span>
+              </label>
+
+              {enableVlm && (
+                <select
+                  value={vlmModel}
+                  onChange={(e) => setVlmModel(e.target.value)}
+                  aria-label="复核模型"
+                  style={{ maxWidth: 240 }}
                 >
-                  <RotateCcw /> 恢复默认
-                </button>
+                  {enabledVlmCandidates.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} · {ENGINE_LABEL[m.engine] ?? m.engine}
+                    </option>
+                  ))}
+                </select>
               )}
             </div>
-            <textarea
-              rows={2}
-              value={effectiveVlmPrompt}
-              onChange={(e) => {
-                setPromptDirty(true)
-                setCustomVlmPrompt(e.target.value)
-              }}
-              placeholder="输入 VLM 复核指令…"
-            />
+
+            {enableVlm && (
+              <div className="stack-sm">
+                <div className="row-between">
+                  <small>VLM 复核提示词（自动附带小模型检出目标）</small>
+                  {promptDirty && (
+                    <button
+                      type="button"
+                      className="ghost btn-sm"
+                      onClick={() => {
+                        setPromptDirty(false)
+                        setCustomVlmPrompt('')
+                      }}
+                    >
+                      <RotateCcw /> 恢复默认
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  rows={2}
+                  value={effectiveVlmPrompt}
+                  onChange={(e) => {
+                    setPromptDirty(true)
+                    setCustomVlmPrompt(e.target.value)
+                  }}
+                  placeholder="输入 VLM 复核指令…"
+                />
+              </div>
+            )}
           </div>
         )}
 
@@ -1518,7 +1542,7 @@ function VisionCascadeLab({
             </span>
           </div>
         )}
-      </section>
+      </div>
 
       {samples.length > 0 && (
         <div className="sample-strip">
@@ -2417,50 +2441,54 @@ export default function Playground() {
 
   return (
     <div className="stack">
-      <div className="row">
-        <div className="tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={mode === 'video'}
-            onClick={() => setMode('video')}
-          >
-            <Film />
-            视频推理
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={mode === 'vision'}
-            onClick={() => setMode('vision')}
-          >
-            <Layers />
-            图片视觉
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={mode === 'compare'}
-            onClick={() => setMode('compare')}
-          >
-            <Scale />
-            大小模型 A/B 对比
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={mode === 'chat'}
-            onClick={() => setMode('chat')}
-          >
-            <Sparkles />
-            流式对话
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        title="推理实验室"
+        description="实时视频流检测、图片大小模型级联复核、A/B 评测与多模态流式对话"
+        tabs={
+          <div className="tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={mode === 'video'}
+              onClick={() => setMode('video')}
+            >
+              <Film />
+              视频推理
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={mode === 'vision'}
+              onClick={() => setMode('vision')}
+            >
+              <Layers />
+              图片视觉
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={mode === 'compare'}
+              onClick={() => setMode('compare')}
+            >
+              <Scale />
+              大小模型 A/B 对比
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={mode === 'chat'}
+              onClick={() => setMode('chat')}
+            >
+              <Sparkles />
+              流式对话
+            </button>
+          </div>
+        }
+      />
 
       {/* Keep all 4 labs mounted so tab switches never destroy chat history, uploads, or results */}
       <div style={{ display: mode === 'video' ? undefined : 'none' }}>

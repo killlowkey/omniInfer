@@ -77,6 +77,7 @@ import {
   MODEL_TYPE_LABEL,
   NumberInput,
   Options,
+  PageHeader,
   SearchInput,
   useConsole,
   type DropdownItem,
@@ -2317,93 +2318,110 @@ export default function Catalog({ kind }: { kind: Kind }) {
 
   return (
     <div className="stack">
-      <div className="mkt-section-bar" ref={listTopRef}>
-        <div className="tabs" role="tablist" aria-label={isModel ? '模型广场' : '算法与插件'}>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={section === 'list'}
-            onClick={() => setSection('list')}
-          >
-            <Icon />
-            已接入{label} ({data[kind].length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={section === 'extra'}
-            onClick={() => setSection('extra')}
-          >
-            {isModel ? <Layers /> : <Code2 />}
-            {isModel ? '引擎库' : '插件工作台'}
-          </button>
-        </div>
-
-        <div className="mkt-controls">
-          <button type="button" className="btn-sm" onClick={() => setWeightsOpen(true)}>
-            <FileUp />
-            权重管理
-          </button>
-          {!isModel && (
-            <Action
-              size="sm"
-              run={async () => {
-                const r = await request<{ plugins: string[] }>('algorithms/reload', {})
-                setPluginReloadSeq((n) => n + 1)
-                notice('已重载：' + (r.plugins.join('、') || '无'), 'success')
-                refresh()
-              }}
-            >
-              <RefreshCcw />
-              重载插件
-            </Action>
-          )}
-          <button type="button" className="primary btn-sm" onClick={() => setEditorState({ kind })}>
-            <Plus />
-            接入{label}
-          </button>
-
-          {section === 'list' && (
+      <div ref={listTopRef}>
+        <PageHeader
+          title={isModel ? '模型广场' : '算法与插件'}
+          description={
+            isModel
+              ? '统一接入与管理本地推理引擎及云端 LLM / VLM / Embedding 模型'
+              : '管理视觉检测算法、插件代码工作台与模型权重文件'
+          }
+          secondaryActions={
             <>
-              <div className="mkt-view-toggle" role="group" aria-label="视图切换">
+              <button type="button" className="btn-sm" onClick={() => setWeightsOpen(true)}>
+                <FileUp />
+                权重管理
+              </button>
+              {!isModel && (
+                <Action
+                  size="sm"
+                  run={async () => {
+                    const r = await request<{ plugins: string[] }>('algorithms/reload', {})
+                    setPluginReloadSeq((n) => n + 1)
+                    notice('已重载：' + (r.plugins.join('、') || '无'), 'success')
+                    refresh()
+                  }}
+                >
+                  <RefreshCcw />
+                  重载插件
+                </Action>
+              )}
+            </>
+          }
+          primaryAction={
+            <button type="button" className="primary btn-sm" onClick={() => setEditorState({ kind })}>
+              <Plus />
+              接入{label}
+            </button>
+          }
+          tabs={
+            <>
+              <div className="tabs" role="tablist" aria-label={isModel ? '模型广场' : '算法与插件'}>
                 <button
                   type="button"
-                  className={`mkt-view-btn ${viewMode === 'grid' ? 'active' : ''}`}
-                  aria-pressed={viewMode === 'grid'}
-                  title="卡片网格视图"
-                  aria-label="卡片网格视图"
-                  onClick={() => setViewMode('grid')}
+                  role="tab"
+                  className="tab-btn"
+                  aria-selected={section === 'list'}
+                  onClick={() => setSection('list')}
                 >
-                  <LayoutGrid />
+                  <Icon />
+                  已接入{label} ({data[kind].length})
                 </button>
                 <button
                   type="button"
-                  className={`mkt-view-btn ${viewMode === 'list' ? 'active' : ''}`}
-                  aria-pressed={viewMode === 'list'}
-                  title="列表视图"
-                  aria-label="列表视图"
-                  onClick={() => setViewMode('list')}
+                  role="tab"
+                  className="tab-btn"
+                  aria-selected={section === 'extra'}
+                  onClick={() => setSection('extra')}
                 >
-                  <List />
+                  {isModel ? <Layers /> : <Code2 />}
+                  {isModel ? '引擎库' : '插件工作台'}
                 </button>
               </div>
 
-              <button
-                type="button"
-                className={`mkt-filter-toggle ${filterOpen ? 'active' : ''}`}
-                aria-expanded={filterOpen}
-                title="更多筛选"
-                aria-label="展开或收起更多筛选"
-                onClick={() => setFilterOpen((v) => !v)}
-              >
-                <Filter />
-                {activeFilterCount > 0 && <span className="mkt-filter-badge">{activeFilterCount}</span>}
-              </button>
+              {section === 'list' && (
+                <div className="mkt-controls">
+                  <div className="mkt-view-toggle" role="group" aria-label="视图切换">
+                    <button
+                      type="button"
+                      className={`mkt-view-btn ${viewMode === 'grid' ? 'active' : ''}`}
+                      aria-pressed={viewMode === 'grid'}
+                      title="卡片网格视图"
+                      aria-label="卡片网格视图"
+                      onClick={() => setViewMode('grid')}
+                    >
+                      <LayoutGrid />
+                    </button>
+                    <button
+                      type="button"
+                      className={`mkt-view-btn ${viewMode === 'list' ? 'active' : ''}`}
+                      aria-pressed={viewMode === 'list'}
+                      title="列表视图"
+                      aria-label="列表视图"
+                      onClick={() => setViewMode('list')}
+                    >
+                      <List />
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`mkt-filter-toggle ${filterOpen ? 'active' : ''}`}
+                    aria-expanded={filterOpen}
+                    title="更多筛选"
+                    aria-label="展开或收起更多筛选"
+                    onClick={() => setFilterOpen((v) => !v)}
+                  >
+                    <Filter />
+                    {activeFilterCount > 0 && (
+                      <span className="mkt-filter-badge">{activeFilterCount}</span>
+                    )}
+                  </button>
+                </div>
+              )}
             </>
-          )}
-        </div>
+          }
+        />
       </div>
 
       {section === 'list' && (

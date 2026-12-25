@@ -845,6 +845,12 @@ function App() {
               <img src="/mark.svg" alt="OmniInfer" />
               <strong>OmniInfer</strong>
             </a>
+
+            <nav className="topbar-breadcrumb" aria-label="当前页面位置">
+              <span className="topbar-crumb-group">{PAGE_META[page].group}</span>
+              <span className="topbar-crumb-sep" aria-hidden="true">/</span>
+              <span className="topbar-crumb-page">{PAGE_META[page].title}</span>
+            </nav>
           </div>
 
           <div className="topbar-right">
@@ -951,19 +957,17 @@ function App() {
                 {group.items.map((id) => {
                   const Icon = PAGE_META[id].icon
                   const badge = getRailBadge(id)
+                  const tooltipText = badge
+                    ? `${PAGE_META[id].title} (${badge.text})`
+                    : PAGE_META[id].title
                   return (
                     <a
                       key={id}
                       href={'#' + id}
                       className="rail-link"
                       aria-current={page === id ? 'page' : undefined}
-                      title={
-                        railCollapsed
-                          ? badge
-                            ? `${PAGE_META[id].title} (${badge.text})`
-                            : PAGE_META[id].title
-                          : undefined
-                      }
+                      data-tooltip={railCollapsed ? tooltipText : undefined}
+                      title={railCollapsed ? tooltipText : undefined}
                       onClick={(e) => {
                         e.preventDefault()
                         setMenu(false)
@@ -988,6 +992,7 @@ function App() {
               target="_blank"
               rel="noreferrer"
               className="rail-footer-link"
+              data-tooltip={railCollapsed ? 'OpenAPI 规范' : undefined}
               title="查看 OpenAPI 3.1 接口规范"
             >
               <FileCode2 />
