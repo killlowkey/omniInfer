@@ -832,3 +832,69 @@ def test_stream_multiplex_and_downscale(client):
     finally:
         client.post("/streams/stop", json={"id": "mux_cam_1"})
         client.post("/streams/stop", json={"id": "mux_cam_2"})
+
+
+def test_exclude_rois_tripwire_schedule_strip_and_padded_crop(client):
+    from datetime import datetime
+
+    from omni_worker.engines import IoUTracker, decode, filter_detections
+    from omni_worker.streams import _build_keyframes_strip, _in_arming_schedule
+
+    # 1. Exclude ROI polygon filters detections inside masked zone while keeping others
+    dets = [
+        {"label": "person", "score": 0.9, "box": [10, 10, 30, 30]},  # center (20,20) -> inside exclude
+        {"label": "person", "score": 0.85, "box": [120, 120, 160, 160]},  # center (140,140) -> kept
+    ]
+    exclude_poly = [[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]]
+    kept = filter_detections(dets, 200, 200, exclude_rois=[exclude_poly])
+    assert len(kept) == 1
+    assert kept[0]["box"] == [120, 120, 160, 160]
+
+    # 2. Tripwire line-crossing detection on IoUTracker
+    tracker = IoUTracker(iou_threshold=0.05)
+    tripwire = {"points": [[0.5, 0.0], [0.5, 1.0]], "direction": "both"}
+    t1 = tracker.update(
+        [{"label": "person", "score": 0.9, "box": [60, 40, 110, 90]}],
+        now_ts=1.0,
+        tripwire=tripwire,
+        frame_width=200,
+        frame_height=200,
+    )
+    assert not t1[0].get("crossed_line")
+    t2 = tracker.update(
+        [{"label": "person", "score": 0.9, "box": [85, 40, 135, 90]}],
+        now_ts=2.0,
+        tripwire=tripwire,
+        frame_width=200,
+        frame_height=200,
+    )
+    assert t2[0].get("crossed_line") is True
+    assert t2[0]["dwell_sec"] >= 1.0
+
+    # 3. Arming schedule (daytime + overnight wrap)
+    day_sched = [{"days": [1, 2, 3, 4, 5], "start": "08:00", "end": "18:00"}]
+    assert _in_arming_schedule(day_sched, datetime(2026, 12, 21, 10, 30)) is True  # Mon
+    assert _in_arming_schedule(day_sched, datetime(2026, 12, 21, 20, 0)) is False
+    night_sched = [{"days": [1, 2, 3, 4, 5, 6, 7], "start": "22:00", "end": "06:00"}]
+    assert _in_arming_schedule(night_sched, datetime(2026, 12, 21, 23, 15)) is True
+    assert _in_arming_schedule(night_sched, datetime(2026, 12, 22, 3, 45)) is True
+    assert _in_arming_schedule(night_sched, datetime(2026, 12, 22, 12, 0)) is False
+
+    # 4. 3-frame temporal keyframes strip produces valid wide JPEG
+    f0 = np.full((120, 160, 3), 40, dtype=np.uint8)
+    f1 = np.full((120, 160, 3), 120, dtype=np.uint8)
+    f2 = np.full((120, 160, 3), 200, dtype=np.uint8)
+    strip_b64 = _build_keyframes_strip([(1.0, f0), (3.0, f1)], f2, 5.0)
+    assert strip_b64 is not None
+    strip_img = decode(strip_b64)
+    assert strip_img.shape[1] == 720 and strip_img.shape[0] == 180
+
+    # 5. /crop with pad_ratio expands cropped area
+    canvas = np.zeros((200, 200, 3), dtype=np.uint8)
+    r_crop = client.post(
+        "/crop",
+        json={"image": encode(canvas), "box": [50, 50, 100, 100], "pad_ratio": 0.2},
+    )
+    assert r_crop.status_code == 200
+    cropped = decode(r_crop.json()["image"])
+    assert cropped.shape[0] == 70 and cropped.shape[1] == 70

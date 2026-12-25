@@ -565,11 +565,18 @@ async def crop(req: Crop):
 
         frame = decode(req.image)
         h, w = frame.shape[:2]
-        rx1, ry1, rx2, ry2 = (round(v) for v in req.box)
-        x1, x2 = min(rx1, rx2), max(rx1, rx2)
-        y1, y2 = min(ry1, ry2), max(ry1, ry2)
-        x1, y1 = max(0, min(x1, w - 1)), max(0, min(y1, h - 1))
-        x2, y2 = max(x1 + 1, min(x2, w)), max(y1 + 1, min(y2, h))
+        rx1, ry1, rx2, ry2 = (float(v) for v in req.box)
+        x1f, x2f = min(rx1, rx2), max(rx1, rx2)
+        y1f, y2f = min(ry1, ry2), max(ry1, ry2)
+        if req.pad_ratio > 0.0:
+            pw_box = max(1.0, x2f - x1f)
+            ph_box = max(1.0, y2f - y1f)
+            x1f -= pw_box * req.pad_ratio
+            x2f += pw_box * req.pad_ratio
+            y1f -= ph_box * req.pad_ratio
+            y2f += ph_box * req.pad_ratio
+        x1, y1 = max(0, min(round(x1f), w - 1)), max(0, min(round(y1f), h - 1))
+        x2, y2 = max(x1 + 1, min(round(x2f), w)), max(y1 + 1, min(round(y2f), h))
         patch = frame[y1:y2, x1:x2]
         ph, pw = patch.shape[:2]
         max_side = max(ph, pw)

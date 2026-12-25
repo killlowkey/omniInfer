@@ -39,6 +39,7 @@ impl ArtifactStore {
         };
         std::fs::create_dir_all(root.join("weights"))?;
         std::fs::create_dir_all(root.join("plugins"))?;
+        std::fs::create_dir_all(root.join("evidence"))?;
         Ok(Self {
             root,
             version: Arc::new(AtomicU64::new(1)),
@@ -59,6 +60,98 @@ impl ArtifactStore {
 
     pub fn plugins_dir(&self) -> PathBuf {
         self.root.join("plugins")
+    }
+
+    pub fn evidence_dir(&self) -> PathBuf {
+        self.root.join("evidence")
+    }
+
+    pub fn evidence_path(&self, alert_id: &str, filename: &str) -> anyhow::Result<PathBuf> {
+        ensure!(is_safe_evidence_token(alert_id), "invalid alert id");
+        ensure!(is_safe_evidence_filename(filename), "invalid evidence file");
+        Ok(self.evidence_dir().join(alert_id).join(filename))
+    }
+
+    pub fn save_evidence_bytes(
+        &self,
+        alert_id: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<String> {
+        ensure!(!bytes.is_empty(), "empty evidence payload");
+        ensure!(
+            bytes.len() <= 16 * 1024 * 1024,
+            "evidence file exceeds 16 MB"
+        );
+        let path = self.evidence_path(alert_id, filename)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, bytes)?;
+        Ok(format!("/api/v1/evidence/{alert_id}/{filename}"))
+    }
+
+    pub fn save_evidence_base64(
+        &self,
+        alert_id: &str,
+        filename: &str,
+        raw: &str,
+    ) -> anyhow::Result<String> {
+        let bytes = decode_base64_image(raw)?;
+        self.save_evidence_bytes(alert_id, filename, &bytes)
+    }
+
+    pub fn read_evidence_bytes(&self, alert_id: &str, filename: &str) -> anyhow::Result<Vec<u8>> {
+        let path = self.evidence_path(alert_id, filename)?;
+        Ok(std::fs::read(path)?)
+    }
+
+    /// Prunes evidence directories older than `retention_days` and enforces `max_bytes` cap.
+    pub fn prune_evidence(&self, retention_days: u64, max_bytes: u64) -> usize {
+        let dir = self.evidence_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return 0;
+        };
+        let cutoff = now().saturating_sub(retention_days.saturating_mul(86_400));
+        let mut folders: Vec<(u64, u64, PathBuf)> = Vec::new();
+        let mut removed = 0usize;
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if retention_days > 0 && modified > 0 && modified < cutoff {
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    removed += 1;
+                }
+                continue;
+            }
+            let size = dir_size(&path);
+            folders.push((modified, size, path));
+        }
+
+        let mut total_size: u64 = folders.iter().map(|(_, s, _)| *s).sum();
+        if max_bytes > 0 && total_size > max_bytes {
+            folders.sort_by_key(|(m, _, _)| *m);
+            for (_, size, path) in folders {
+                if total_size <= max_bytes {
+                    break;
+                }
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    total_size = total_size.saturating_sub(size);
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 
     pub fn weight_path(&self, safe_name: &str) -> PathBuf {
@@ -344,4 +437,97 @@ async fn stream_file_response(
         .body(body)
         .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(resp)
+}
+
+pub async fn serve_evidence(
+    State(app): State<App>,
+    Path((alert_id, filename)): Path<(String, String)>,
+) -> Result<Response, Error> {
+    let path = app.artifacts.evidence_path(&alert_id, &filename)?;
+    let content_type = if filename.ends_with(".png") {
+        "image/png"
+    } else if filename.ends_with(".webp") {
+        "image/webp"
+    } else if filename.ends_with(".mp4") {
+        "video/mp4"
+    } else {
+        "image/jpeg"
+    };
+    let mut resp = stream_file_response(path, content_type).await?;
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, max-age=3600"),
+    );
+    Ok(resp)
+}
+
+fn is_safe_evidence_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_safe_evidence_filename(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.contains("..")
+        && !s.contains('/')
+        && !s.contains('\\')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+fn dir_size(path: &FsPath) -> u64 {
+    std::fs::read_dir(path)
+        .ok()
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Decodes a standard base64 string (with optional `data:...;base64,` URI prefix).
+pub fn decode_base64_image(raw: &str) -> anyhow::Result<Vec<u8>> {
+    let trimmed = raw.trim();
+    let payload = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (_, b64) = rest
+            .split_once(";base64,")
+            .context("expected base64 data URI")?;
+        b64
+    } else {
+        trimmed
+    };
+
+    let mut out = Vec::with_capacity((payload.len() / 4) * 3);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in payload.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => anyhow::bail!("invalid base64 character"),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    ensure!(!out.is_empty(), "empty decoded base64 data");
+    Ok(out)
 }

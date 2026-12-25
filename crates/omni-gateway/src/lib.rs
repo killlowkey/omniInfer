@@ -1,10 +1,12 @@
 mod admin;
+mod alerts;
 mod artifacts;
 mod auth;
 mod cluster;
 mod devices;
 mod dispatch;
 mod flows;
+mod flywheel;
 pub mod logging;
 mod logs_api;
 mod protocol;
@@ -85,6 +87,7 @@ fn is_quiet_path(path: &str) -> bool {
     path == "/health"
         || path == "/metrics"
         || path.starts_with("/api/v1/logs")
+        || path.starts_with("/api/v1/evidence/")
         || path == "/api/v1/streams/multiplex"
         || path.ends_with("/snapshot")
         || path.ends_with("/mjpeg")
@@ -193,6 +196,7 @@ pub struct App {
     bg_semaphore: Arc<Semaphore>,
     vlm_semaphore: Arc<Semaphore>,
     active_stream_pipelines: Arc<Mutex<HashSet<String>>>,
+    trigger_queue: Arc<flows::TriggerQueue>,
     streams: ShardedStreamRegistry,
     sim_streams: ShardedStreamRegistry,
     artifacts: artifacts::ArtifactStore,
@@ -243,6 +247,7 @@ impl App {
             bg_semaphore: Arc::new(Semaphore::new(32)),
             vlm_semaphore: Arc::new(Semaphore::new(vlm_concurrency)),
             active_stream_pipelines: Default::default(),
+            trigger_queue: Arc::new(flows::TriggerQueue::default()),
             streams: ShardedStreamRegistry::new(),
             sim_streams: ShardedStreamRegistry::new(),
             artifacts,
@@ -585,6 +590,30 @@ impl App {
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::guard));
         let protected = Router::new()
             .route("/api/v1/bootstrap", get(cluster::bootstrap))
+            .route(
+                "/api/v1/evidence/{alert_id}/{filename}",
+                get(artifacts::serve_evidence),
+            )
+            .route("/api/v1/alerts", get(alerts::list_alerts))
+            .route("/api/v1/alerts/stats", get(alerts::alert_stats))
+            .route("/api/v1/alerts/search", post(alerts::search_alerts))
+            .route("/api/v1/alerts/batch-triage", post(alerts::batch_triage))
+            .route("/api/v1/alerts/{id}", get(alerts::get_alert))
+            .route("/api/v1/alerts/{id}/triage", post(alerts::triage_alert))
+            .route("/api/v1/flywheel/samples", get(flywheel::list_samples))
+            .route(
+                "/api/v1/flywheel/samples/{id}",
+                delete(flywheel::delete_sample),
+            )
+            .route(
+                "/api/v1/flywheel/memories",
+                get(flywheel::list_memories).post(flywheel::upsert_memory),
+            )
+            .route(
+                "/api/v1/flywheel/memories/{id}",
+                delete(flywheel::delete_memory),
+            )
+            .route("/api/v1/flywheel/export", get(flywheel::export_dataset))
             .route("/api/v1/logs", get(logs_api::list_logs))
             .route("/api/v1/logs/stream", get(logs_api::stream_logs))
             .route(

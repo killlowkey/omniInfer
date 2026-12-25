@@ -9,17 +9,85 @@ fn strip_heavy_images(v: &Value) -> Value {
     if let Some(obj) = out.as_object_mut() {
         obj.remove("image");
         obj.remove("annotated_image");
+        obj.remove("full_image");
+        obj.remove("crop_images");
+        obj.remove("keyframes_strip");
         if let Some(trace) = obj.get_mut("trace").and_then(Value::as_array_mut) {
             for step in trace {
-                if let Some(step_out) = step.get_mut("output").and_then(Value::as_object_mut)
-                    && step_out.remove("annotated_image").is_some()
-                {
-                    step_out.insert("annotated_image_present".into(), json!(true));
+                if let Some(step_out) = step.get_mut("output").and_then(Value::as_object_mut) {
+                    if step_out.remove("annotated_image").is_some() {
+                        step_out.insert("annotated_image_present".into(), json!(true));
+                    }
+                    step_out.remove("full_image");
+                    step_out.remove("crop_images");
+                    step_out.remove("keyframes_strip");
                 }
             }
         }
     }
     out
+}
+
+pub(crate) struct QueuedTrigger {
+    pub stream_id: String,
+    pub pipeline_id: String,
+    pub algorithm_id: Option<String>,
+    pub priority: f64,
+    pub input: Value,
+    pub request_id: String,
+}
+
+#[derive(Default)]
+pub(crate) struct TriggerQueue {
+    items: Mutex<Vec<QueuedTrigger>>,
+    notify: tokio::sync::Notify,
+}
+
+impl TriggerQueue {
+    pub const CAPACITY: usize = 64;
+
+    pub fn push(&self, item: QueuedTrigger) -> bool {
+        let mut guard = match self.items.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        // Deduplicate same stream in queue by keeping higher priority / newer frame
+        if let Some(pos) = guard.iter().position(|x| x.stream_id == item.stream_id) {
+            guard[pos] = item;
+            self.notify.notify_one();
+            return true;
+        }
+        let mut dropped = false;
+        if guard.len() >= Self::CAPACITY {
+            if let Some((min_idx, min_item)) = guard
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.priority.total_cmp(&b.priority))
+            {
+                if item.priority <= min_item.priority {
+                    return false;
+                }
+                guard.remove(min_idx);
+                dropped = true;
+            }
+        }
+        guard.push(item);
+        self.notify.notify_one();
+        !dropped
+    }
+
+    pub fn pop_highest(&self) -> Option<QueuedTrigger> {
+        let mut guard = self.items.lock().ok()?;
+        let (idx, _) = guard
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.priority.total_cmp(&b.priority))?;
+        Some(guard.remove(idx))
+    }
+
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
 }
 
 fn repair_json_candidate(s: &str) -> String {
@@ -230,7 +298,31 @@ impl App {
         vision: bool,
         extra: Value,
     ) -> anyhow::Result<String> {
+        Ok(self
+            .answer_with_meta(model, prompt, state, vision, extra)
+            .await?
+            .text)
+    }
+
+    pub async fn answer_with_meta(
+        &self,
+        model: &str,
+        prompt: &str,
+        state: &Value,
+        vision: bool,
+        extra: Value,
+    ) -> anyhow::Result<omni_core::UnifiedChatResponse> {
         let mut sections = vec![prompt.to_owned()];
+        if let Some(sname) = state["stream_name"]
+            .as_str()
+            .or_else(|| state["stream_id"].as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            sections.push(format!("监控点位：{sname}"));
+        }
+        if let Some(dwell) = state["max_dwell_sec"].as_f64().filter(|d| *d > 0.0) {
+            sections.push(format!("目标最长停留时长：{dwell:.1}秒"));
+        }
         for (label, key) in [
             ("输入", "query"),
             ("检测", "detections"),
@@ -248,13 +340,30 @@ impl App {
         let text = sections.join("\n");
         let mut content = vec![json!({"type":"text","text":text})];
         if vision {
-            if let Some(img) = state["image"].as_str() {
-                let url = if img.starts_with("data:") {
+            let to_data_url = |img: &str| {
+                if img.starts_with("data:") {
                     img.to_owned()
                 } else {
                     format!("data:image/jpeg;base64,{img}")
-                };
-                content.push(json!({"type":"image_url","image_url":{"url":url}}))
+                }
+            };
+            let primary = state["full_image"]
+                .as_str()
+                .or_else(|| state["image"].as_str());
+            if let Some(img) = primary {
+                content.push(json!({"type":"image_url","image_url":{"url":to_data_url(img)}}));
+            }
+            if let Some(crops) = state["crop_images"].as_array() {
+                for crop in crops.iter().take(3) {
+                    if let Some(c) = crop.as_str() {
+                        content
+                            .push(json!({"type":"image_url","image_url":{"url":to_data_url(c)}}));
+                    }
+                }
+            }
+            if let Some(strip) = state["keyframes_strip"].as_str() {
+                content.push(json!({"type":"text","text":"附：触发前后时序关键帧拼接图（左→右按时间顺序），请结合前后变化判断是否为真实持续异常。"}));
+                content.push(json!({"type":"image_url","image_url":{"url":to_data_url(strip)}}));
             }
         }
         let mut payload = json!({
@@ -270,7 +379,7 @@ impl App {
         }
         let response = self.chat(payload).await?;
         let output: omni_core::UnifiedChatResponse = response.json().await?;
-        Ok(output.text)
+        Ok(output)
     }
     pub async fn run(
         &self,
@@ -282,6 +391,7 @@ impl App {
         let graph = Graph::parse(&p)?;
         let run_id = id();
         let start = Instant::now();
+        let input_snapshot = input.clone();
         let span = tracing::info_span!("pipeline", run_id = %run_id, pipeline_id = %pipeline);
         let executor = Executor {
             app: self,
@@ -292,10 +402,23 @@ impl App {
         let duration_ms = start.elapsed().as_millis() as u64;
         match res {
             Ok(mut result) => {
-                let obj = result.as_object_mut().context("object")?;
-                obj.remove("image");
                 result["pipeline_id"] = json!(pipeline);
                 result["run_id"] = json!(run_id);
+
+                // Persist evidence images & create structured Alert record BEFORE stripping heavy images
+                if let Ok(Some(alert)) =
+                    self.record_pipeline_alert(pipeline, &run_id, &input_snapshot, &result)
+                {
+                    result["alert_id"] = alert["id"].clone();
+                    result["evidence"] = alert["evidence"].clone();
+                    result["triage_result"] = alert["triage_result"].clone();
+                }
+
+                let obj = result.as_object_mut().context("object")?;
+                obj.remove("image");
+                obj.remove("full_image");
+                obj.remove("crop_images");
+                obj.remove("keyframes_strip");
                 let persisted = strip_heavy_images(&result);
                 self.db.put(
                     "runs",
@@ -362,22 +485,55 @@ impl NodeExecutor for Executor<'_> {
                 }
             }
             "roi_crop" => {
-                let valid_box = state["detections"]
-                    .get(0)
-                    .and_then(|d| d.get("box"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|b| {
-                        b.len() == 4 && b.iter().all(|n| n.as_f64().is_some_and(f64::is_finite))
-                    });
-                if state["image"].is_string() && valid_box {
-                    let crop = app
-                        .call(
-                            &Value::Null,
-                            "/crop",
-                            json!({"image":state["image"],"box":state["detections"][0]["box"]}),
-                        )
-                        .await?;
-                    state["image"] = crop["image"].clone();
+                let max_crops = node["max_crops"].as_u64().unwrap_or(3).clamp(1, 4) as usize;
+                let pad_ratio = node["pad_ratio"].as_f64().unwrap_or(0.15).clamp(0.0, 0.5);
+                let keep_full = node["keep_full_image"].as_bool().unwrap_or(true);
+                let source_img = state["full_image"]
+                    .as_str()
+                    .or_else(|| state["image"].as_str())
+                    .map(str::to_owned);
+                if let Some(img_str) = source_img {
+                    if state["full_image"].is_null() {
+                        state["full_image"] = json!(img_str);
+                    }
+                    let mut boxes: Vec<Value> = state["detections"]
+                        .as_array()
+                        .map(|dets| {
+                            dets.iter()
+                                .filter_map(|d| d.get("box"))
+                                .filter(|b| {
+                                    b.as_array().is_some_and(|arr| {
+                                        arr.len() == 4
+                                            && arr
+                                                .iter()
+                                                .all(|n| n.as_f64().is_some_and(f64::is_finite))
+                                    })
+                                })
+                                .take(max_crops)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut crops: Vec<Value> = Vec::new();
+                    for bx in boxes.drain(..) {
+                        if let Ok(crop) = app
+                            .call(
+                                &Value::Null,
+                                "/crop",
+                                json!({"image": img_str, "box": bx, "pad_ratio": pad_ratio}),
+                            )
+                            .await
+                            && crop["image"].is_string()
+                        {
+                            crops.push(crop["image"].clone());
+                        }
+                    }
+                    if !crops.is_empty() {
+                        if !keep_full {
+                            state["image"] = crops[0].clone();
+                        }
+                        state["crop_images"] = Value::Array(crops);
+                    }
                 }
             }
             "kb_retrieve" => {
@@ -402,37 +558,47 @@ impl NodeExecutor for Executor<'_> {
                     .await
                     .map_err(|_| anyhow::anyhow!("vlm concurrency limiter closed"))?;
                 let model = field(node, "model")?;
+                let vlm_started = Instant::now();
+                let stream_id = state["stream_id"].as_str();
+                let algo_id = state["algorithm_id"].as_str();
+                let memories = app.negative_memories_for(stream_id, algo_id);
+                let mut base_prompt = node["prompt"]
+                    .as_str()
+                    .unwrap_or("返回 JSON {confirmed:bool,description:string,reason?:string,risk_level?:low|medium|high,confidence?:0..1}")
+                    .to_owned();
+                if !memories.is_empty() {
+                    base_prompt.push_str("\n\n【历史防误报记忆（以下场景已被人工确认为误报，若匹配请判 confirmed=false）】\n");
+                    for (i, m) in memories.iter().enumerate() {
+                        base_prompt.push_str(&format!("{}. {m}\n", i + 1));
+                    }
+                }
                 let opts = json!({
                     "response_format": {
                         "type": "json_schema",
                         "json_schema": {
                             "name": "vlm_review",
-                            "strict": true,
+                            "strict": false,
                             "schema": {
                                 "type": "object",
                                 "properties": {
                                     "confirmed": { "type": "boolean" },
-                                    "description": { "type": "string" }
+                                    "description": { "type": "string" },
+                                    "reason": { "type": "string" },
+                                    "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
+                                    "confidence": { "type": "number" }
                                 },
-                                "required": ["confirmed", "description"],
-                                "additionalProperties": false
+                                "required": ["confirmed", "description"]
                             }
                         }
                     },
                     "reasoning_effort": "none",
                     "temperature": 0.1
                 });
-                let text = app
-                    .answer_with_options(
-                        model,
-                        node["prompt"]
-                            .as_str()
-                            .unwrap_or("返回 JSON {confirmed:bool,description:string}"),
-                        state,
-                        true,
-                        opts,
-                    )
+                let resp = app
+                    .answer_with_meta(model, &base_prompt, state, true, opts)
                     .await?;
+                let vlm_latency_ms = vlm_started.elapsed().as_millis() as u64;
+                let text = resp.text;
                 let result = match parse_vlm_json(&text) {
                     Ok(v) => v,
                     Err(e) => {
@@ -470,6 +636,21 @@ impl NodeExecutor for Executor<'_> {
                 } else {
                     json!(text.trim())
                 };
+                if let Some(reason) = result["reason"].as_str() {
+                    state["reason"] = json!(reason);
+                }
+                if let Some(rl) = result["risk_level"].as_str()
+                    && matches!(rl, "low" | "medium" | "high")
+                {
+                    state["risk_level"] = json!(rl);
+                }
+                if let Some(conf) = result["confidence"].as_f64() {
+                    state["vlm_confidence"] = json!(conf.clamp(0.0, 1.0));
+                }
+                state["vlm_model"] = json!(model);
+                state["vlm_latency_ms"] = json!(vlm_latency_ms);
+                state["vlm_input_tokens"] = json!(resp.input_tokens);
+                state["vlm_output_tokens"] = json!(resp.output_tokens);
             }
             "llm_reason" => {
                 let _vlm_permit = app
@@ -683,29 +864,119 @@ pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
         active: app.active_stream_pipelines.clone(),
         stream_id: sid.clone(),
     };
-    let permit = app.bg_semaphore.clone().try_acquire_owned().map_err(|_| {
-        tracing::warn!(stream_id = %sid, "stream trigger rejected: concurrency limit reached");
-        Error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many concurrent stream triggers".into(),
-        )
-    })?;
     let pid = field(&v, "pipeline_id")?.to_owned();
-    let aid = field(&stream, "algorithm_id")?.to_owned();
+    let aid = stream["algorithm_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut trigger_input = v["input"].clone();
+    if let Some(obj) = trigger_input.as_object_mut() {
+        obj.entry("stream_id".to_owned())
+            .or_insert_with(|| json!(sid));
+        if let Some(sname) = stream["name"].as_str() {
+            obj.entry("stream_name".to_owned())
+                .or_insert_with(|| json!(sname));
+        }
+        if let Some(ref a) = aid {
+            obj.entry("algorithm_id".to_owned())
+                .or_insert_with(|| json!(a));
+        }
+    }
     app.db.count("algorithm")?;
-    app.emit("stream.triggered",json!({"stream_id":sid,"pipeline_id":pid,"score":v["input"]["score"],"detections":v["input"]["detections"]}),None)?;
+    app.emit(
+        "stream.triggered",
+        json!({
+            "stream_id": sid,
+            "pipeline_id": pid,
+            "score": trigger_input["score"],
+            "detections": trigger_input["detections"]
+        }),
+        None,
+    )?;
     let rid = logging::current_request_id().unwrap_or_else(logging::new_request_id);
-    let span = tracing::info_span!("stream_trigger", request_id = %rid, stream_id = %sid, pipeline_id = %pid);
-    tokio::spawn(
-        logging::CURRENT_REQUEST_ID
-            .scope(rid, async move {
-                let _active_guard = active_guard;
-                let _permit = permit;
-                if let Err(e) = app.run(&pid, v["input"].clone(), Some(aid)).await {
-                    tracing::warn!(pipeline = %pid, error = %e, "stream pipeline failed");
-                }
-            })
-            .instrument(span),
-    );
-    Ok(Json(json!({"ok":true})))
+
+    if let Ok(permit) = app.bg_semaphore.clone().try_acquire_owned() {
+        let span = tracing::info_span!(
+            "stream_trigger",
+            request_id = %rid,
+            stream_id = %sid,
+            pipeline_id = %pid
+        );
+        tokio::spawn(
+            logging::CURRENT_REQUEST_ID
+                .scope(rid, async move {
+                    let _active_guard = active_guard;
+                    let _permit = permit;
+                    if let Err(e) = app.run(&pid, trigger_input, aid).await {
+                        tracing::warn!(pipeline = %pid, error = %e, "stream pipeline failed");
+                    }
+                })
+                .instrument(span),
+        );
+        return Ok(Json(json!({"ok": true, "queued": false})));
+    }
+
+    // Backpressure: enqueue into bounded priority queue instead of dropping with 429
+    drop(active_guard);
+    let priority = trigger_input["score"].as_f64().unwrap_or(0.5);
+    let accepted = app.trigger_queue.push(QueuedTrigger {
+        stream_id: sid.clone(),
+        pipeline_id: pid,
+        algorithm_id: aid,
+        priority,
+        input: trigger_input,
+        request_id: rid,
+    });
+    if !accepted {
+        let _ = app.db.count("vlm_queue_dropped");
+        tracing::warn!(stream_id = %sid, priority, "stream trigger dropped: priority queue full");
+        return Ok(Json(json!({"ok": true, "dropped": "queue_full"})));
+    }
+    Ok(Json(json!({"ok": true, "queued": true})))
+}
+
+pub(crate) async fn run_trigger_queue_worker(app: App) {
+    loop {
+        if let Some(item) = app.trigger_queue.pop_highest() {
+            let Ok(permit) = app.bg_semaphore.clone().acquire_owned().await else {
+                return;
+            };
+            let inserted = app
+                .active_stream_pipelines
+                .lock()
+                .map(|mut s| s.insert(item.stream_id.clone()))
+                .unwrap_or(false);
+            if !inserted {
+                drop(permit);
+                continue;
+            }
+            let active_guard = ActiveStreamGuard {
+                active: app.active_stream_pipelines.clone(),
+                stream_id: item.stream_id.clone(),
+            };
+            let run_app = app.clone();
+            let span = tracing::info_span!(
+                "stream_trigger_queued",
+                request_id = %item.request_id,
+                stream_id = %item.stream_id,
+                pipeline_id = %item.pipeline_id
+            );
+            tokio::spawn(
+                logging::CURRENT_REQUEST_ID
+                    .scope(item.request_id, async move {
+                        let _active_guard = active_guard;
+                        let _permit = permit;
+                        if let Err(e) = run_app
+                            .run(&item.pipeline_id, item.input, item.algorithm_id)
+                            .await
+                        {
+                            tracing::warn!(pipeline = %item.pipeline_id, error = %e, "queued stream pipeline failed");
+                        }
+                    })
+                    .instrument(span),
+            );
+        } else {
+            app.trigger_queue.notified().await;
+        }
+    }
 }

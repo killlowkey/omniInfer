@@ -104,6 +104,7 @@ class Crop(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
     image: str
     box: tuple[float, float, float, float]
+    pad_ratio: float = Field(default=0.0, ge=0.0, le=0.5)
 
 
 class Stream(BaseModel):
@@ -124,6 +125,12 @@ class Stream(BaseModel):
     channel_id: str | None = None
     source_config: dict[str, Any] | None = None
     roi: list[Any] | None = None
+    exclude_rois: list[Any] | None = None
+    tripwire: dict[str, Any] | None = None
+    schedule: list[dict[str, Any]] | None = None
+    detect_mode: Literal["small_model", "zero_shot"] = "small_model"
+    zero_shot_prompt: str | None = None
+    min_dwell_sec: float = Field(default=0.0, ge=0.0)
     classes: list[str] | None = None
     annotate: bool = True
 

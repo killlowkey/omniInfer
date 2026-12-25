@@ -23,17 +23,39 @@ pub fn start_background_tasks(app: App) {
         }
     });
 
-    // 2. Periodic background janitor for bounded audit collections (every 60s)
+    // 2. Periodic background janitor for bounded audit collections & evidence TTL (every 60s)
     let janitor_db = app.db.clone();
+    let janitor_artifacts = app.artifacts.clone();
     tokio::spawn(async move {
+        let retention_days = std::env::var("OMNI_EVIDENCE_RETENTION_DAYS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(7);
+        let max_bytes = std::env::var("OMNI_EVIDENCE_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2048)
+            .saturating_mul(1024 * 1024);
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
             let db = janitor_db.clone();
-            match tokio::task::spawn_blocking(move || db.prune_all(500)).await {
-                Ok(Ok(removed)) if removed > 0 => {
-                    tracing::debug!(removed, "storage janitor pruned expired audit records");
+            let artifacts = janitor_artifacts.clone();
+            match tokio::task::spawn_blocking(move || {
+                let pruned = db.prune_all(500)?;
+                let alerts_pruned = db.prune("alerts", 2000)?;
+                let ev_pruned = artifacts.prune_evidence(retention_days, max_bytes);
+                Ok::<_, anyhow::Error>((pruned + alerts_pruned, ev_pruned))
+            })
+            .await
+            {
+                Ok(Ok((removed, ev_removed))) if removed > 0 || ev_removed > 0 => {
+                    tracing::debug!(
+                        removed,
+                        evidence_removed = ev_removed,
+                        "storage janitor pruned expired records and evidence"
+                    );
                 }
                 Ok(Err(e)) => tracing::warn!(error = %e, "storage janitor prune failed"),
                 Err(e) => tracing::warn!(error = %e, "storage janitor task failed"),
@@ -41,6 +63,9 @@ pub fn start_background_tasks(app: App) {
             }
         }
     });
+
+    // 2.5 Priority stream trigger queue worker (backpressure smoothing)
+    tokio::spawn(flows::run_trigger_queue_worker(app.clone()));
 
     // 3. Control-plane <-> Worker stream state reconciler (every 10s)
     let rec_app = app;
@@ -146,13 +171,22 @@ impl App {
     async fn try_recover_stream_on_node(&self, stream: &Value, node: &Value) -> bool {
         let sid = stream["id"].as_str().unwrap_or("unknown");
         let nid = node["id"].as_str().unwrap_or("unknown");
-        let Ok(aid) = field(stream, "algorithm_id") else {
-            tracing::warn!(stream_id = %sid, node_id = %nid, "stream recovery skipped: missing algorithm_id");
-            return false;
-        };
-        let Ok(algorithm) = self.db.get("algorithms", aid) else {
-            tracing::warn!(stream_id = %sid, node_id = %nid, algorithm_id = %aid, "stream recovery skipped: algorithm not found");
-            return false;
+        let algorithm = if stream["detect_mode"].as_str() == Some("zero_shot") {
+            json!({
+                "id": "_zero_shot",
+                "name": "零样本 VLM 巡检",
+                "engine": "onnx"
+            })
+        } else {
+            let Ok(aid) = field(stream, "algorithm_id") else {
+                tracing::warn!(stream_id = %sid, node_id = %nid, "stream recovery skipped: missing algorithm_id");
+                return false;
+            };
+            let Ok(alg) = self.db.get("algorithms", aid) else {
+                tracing::warn!(stream_id = %sid, node_id = %nid, algorithm_id = %aid, "stream recovery skipped: algorithm not found");
+                return false;
+            };
+            alg
         };
         let (source_config, _) = match devices::resolve_stream_source(self, stream) {
             Ok(v) => v,

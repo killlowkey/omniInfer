@@ -10,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
+  Database,
   FileCode2,
   KeyRound,
   LayoutDashboard,
@@ -21,6 +22,7 @@ import {
   ScrollText,
   Search,
   Server,
+  ShieldAlert,
   Sparkles,
   Sun,
   Workflow,
@@ -51,6 +53,8 @@ import {
 } from './ui'
 import Overview from './Overview'
 import Playground from './Playground'
+import AlertsPanel from './AlertsPanel'
+import DataFlywheel from './DataFlywheel'
 import Catalog from './Catalog'
 import Knowledge from './Knowledge'
 import { Nodes, Streams } from './Operations'
@@ -62,9 +66,11 @@ const Flows = lazy(() => import('./Flows'))
 
 type PageId =
   | 'overview'
+  | 'alerts'
   | 'playground'
   | 'pipelines'
   | 'streams'
+  | 'flywheel'
   | 'models'
   | 'algorithms'
   | 'knowledge'
@@ -77,9 +83,11 @@ const PAGE_META: Record<
   { title: string; group: string; icon: typeof LayoutDashboard }
 > = {
   overview: { title: '总览', group: '工作台', icon: LayoutDashboard },
+  alerts: { title: '告警复核', group: '工作台', icon: ShieldAlert },
   playground: { title: '推理实验室', group: '工作台', icon: Sparkles },
   pipelines: { title: '流程编排', group: '编排与视觉', icon: Workflow },
   streams: { title: '视频流', group: '编排与视觉', icon: Cctv },
+  flywheel: { title: '数据飞轮', group: '资产中心', icon: Database },
   models: { title: '模型广场', group: '资产中心', icon: Boxes },
   algorithms: { title: '算法与插件', group: '资产中心', icon: Cpu },
   knowledge: { title: '知识库', group: '资产中心', icon: BookOpen },
@@ -89,9 +97,9 @@ const PAGE_META: Record<
 }
 
 const NAV_GROUPS: { label: string; items: PageId[] }[] = [
-  { label: '工作台', items: ['overview', 'playground'] },
+  { label: '工作台', items: ['overview', 'alerts', 'playground'] },
   { label: '编排与视觉', items: ['pipelines', 'streams'] },
-  { label: '资产中心', items: ['models', 'algorithms', 'knowledge'] },
+  { label: '资产中心', items: ['flywheel', 'models', 'algorithms', 'knowledge'] },
   { label: '平台与算力', items: ['platform', 'nodes', 'logs'] },
 ]
 
@@ -674,6 +682,10 @@ function App() {
                   >
                     {page === 'overview' ? (
                       <Overview />
+                    ) : page === 'alerts' ? (
+                      <AlertsPanel />
+                    ) : page === 'flywheel' ? (
+                      <DataFlywheel />
                     ) : page === 'playground' ? (
                       <Playground key={route} />
                     ) : page === 'pipelines' ? (

@@ -59,9 +59,33 @@ impl<'a> Graph<'a> {
                 "condition" => {
                     string(n, "field")?;
                     ensure!(
-                        matches!(n["op"].as_str(), Some("gte" | "eq")) && !n["value"].is_null(),
+                        matches!(
+                            n["op"].as_str(),
+                            Some(
+                                "gte"
+                                    | "gt"
+                                    | "lte"
+                                    | "lt"
+                                    | "eq"
+                                    | "ne"
+                                    | "between"
+                                    | "contains"
+                                    | "len_gte"
+                            )
+                        ) && !n["value"].is_null(),
                         "invalid condition"
                     );
+                    if n["op"].as_str() == Some("between") {
+                        let arr = n["value"]
+                            .as_array()
+                            .context("between requires [min, max] array")?;
+                        ensure!(
+                            arr.len() == 2
+                                && arr[0].as_f64().is_some()
+                                && arr[1].as_f64().is_some(),
+                            "between requires two numbers"
+                        );
+                    }
                 }
                 "roi_crop" => {}
                 _ => anyhow::bail!("unknown node"),
@@ -126,16 +150,68 @@ impl<'a> Graph<'a> {
                 "condition" => {
                     let left = &branch[string(n, "field")?];
                     let right = &n["value"];
-                    condition = Some(if n["op"] == "eq" {
-                        left.as_f64()
+                    let op = n["op"].as_str().unwrap_or("gte");
+                    let passed = match op {
+                        "eq" => left
+                            .as_f64()
                             .zip(right.as_f64())
-                            .map_or_else(|| left == right, |(a, b)| a == b)
-                    } else {
-                        left.as_f64()
+                            .map_or_else(|| left == right, |(a, b)| (a - b).abs() <= f64::EPSILON),
+                        "ne" => left
+                            .as_f64()
                             .zip(right.as_f64())
-                            .is_some_and(|(a, b)| a >= b)
-                    });
-                    step_output = json!({"field": n["field"], "actual": left, "passed": condition});
+                            .map_or_else(|| left != right, |(a, b)| (a - b).abs() > f64::EPSILON),
+                        "gt" => left
+                            .as_f64()
+                            .zip(right.as_f64())
+                            .is_some_and(|(a, b)| a > b),
+                        "lte" => left
+                            .as_f64()
+                            .zip(right.as_f64())
+                            .is_some_and(|(a, b)| a <= b),
+                        "lt" => left
+                            .as_f64()
+                            .zip(right.as_f64())
+                            .is_some_and(|(a, b)| a < b),
+                        "between" => left.as_f64().is_some_and(|v| {
+                            right.as_array().is_some_and(|arr| {
+                                arr.len() == 2
+                                    && arr[0]
+                                        .as_f64()
+                                        .zip(arr[1].as_f64())
+                                        .is_some_and(|(lo, hi)| v >= lo && v < hi)
+                            })
+                        }),
+                        "contains" => {
+                            if let Some(s) = left.as_str() {
+                                right.as_str().is_some_and(|needle| {
+                                    s.to_lowercase().contains(&needle.to_lowercase())
+                                })
+                            } else if let Some(arr) = left.as_array() {
+                                arr.iter().any(|item| {
+                                    item == right
+                                        || item
+                                            .get("label")
+                                            .and_then(Value::as_str)
+                                            .zip(right.as_str())
+                                            .is_some_and(|(l, r)| l.eq_ignore_ascii_case(r))
+                                })
+                            } else {
+                                false
+                            }
+                        }
+                        "len_gte" => left
+                            .as_array()
+                            .map(|a| a.len() as f64)
+                            .zip(right.as_f64())
+                            .is_some_and(|(len, min)| len >= min),
+                        _ => left
+                            .as_f64()
+                            .zip(right.as_f64())
+                            .is_some_and(|(a, b)| a >= b),
+                    };
+                    condition = Some(passed);
+                    step_output =
+                        json!({"field": n["field"], "op": op, "actual": left, "passed": passed});
                 }
                 kind => {
                     let before = branch.clone();
@@ -228,7 +304,7 @@ pub fn templates() -> Vec<Value> {
                 gate.clone(),
                 json!({"type":"roi_crop"}),
                 review,
-                confirm,
+                confirm.clone(),
                 kb.clone(),
                 reason.clone(),
             ],
@@ -265,10 +341,21 @@ pub fn templates() -> Vec<Value> {
             "traffic",
             "智慧交通车流分析",
             vec![
-                input,
+                input.clone(),
                 json!({"type":"algorithm","algorithm_id":"traffic-counter"}),
                 json!({"type":"vlm_analyze","model":"ollama-qwen3-vl","prompt":"复核道路人车密度与交通异常，返回 JSON，包含 confirmed 布尔值和 description 描述。"}),
-                reason,
+                reason.clone(),
+            ],
+        ),
+        (
+            "zero_shot_patrol",
+            "零样本自然语言巡检",
+            vec![
+                input.clone(),
+                json!({"type":"vlm_analyze","model":"ollama-qwen3-vl","prompt":"请作为现场安全巡检专家检查画面是否存在消防通道堵塞、违规堆放杂物、人员未按规作业或其他安全隐患，返回 JSON，包含 confirmed 布尔值、risk_level(low/medium/high)、description 与 reason。"}),
+                confirm.clone(),
+                kb.clone(),
+                reason.clone(),
             ],
         ),
     ] {
@@ -281,6 +368,35 @@ pub fn templates() -> Vec<Value> {
         }
         result.push(json!({"id":id,"name":name,"nodes":nodes,"edges":edges}));
     }
+
+    // Add 3-tier gray-zone routing template: <0.35 drop | 0.35..0.80 VLM review | >=0.80 direct alert
+    result.push(json!({
+        "id": "tiered_triage",
+        "name": "三级灰区协同复核（省算力）",
+        "nodes": [
+            {"id": "0", "type": "input"},
+            {"id": "1", "type": "algorithm", "algorithm_id": "yolo-industrial"},
+            {"id": "2", "type": "condition", "field": "score", "op": "gte", "value": 0.35},
+            {"id": "3", "type": "condition", "field": "score", "op": "between", "value": [0.35, 0.80]},
+            {"id": "4", "type": "roi_crop", "max_crops": 3, "pad_ratio": 0.15, "keep_full_image": true},
+            {"id": "5", "type": "vlm_analyze", "model": "ollama-qwen3-vl", "prompt": "当前小模型置信度处于灰区(0.35~0.80)，请结合全景画面、目标特写与时序帧复核是否存在真实异常，返回 JSON {confirmed, confidence, risk_level, description, reason}。"},
+            {"id": "6", "type": "condition", "field": "confirmed", "op": "eq", "value": true},
+            {"id": "7", "type": "kb_retrieve", "kb_id": "sop", "top_k": 3},
+            {"id": "8", "type": "llm_reason", "model": "ollama-qwen25-14b", "prompt": "依据制度与视觉复核结果生成告警研判与处置建议，注明来源。"}
+        ],
+        "edges": [
+            {"source": "0", "target": "1"},
+            {"source": "1", "target": "2"},
+            {"source": "2", "target": "3", "when": true},
+            {"source": "3", "target": "4", "when": true},
+            {"source": "4", "target": "5"},
+            {"source": "5", "target": "6"},
+            {"source": "6", "target": "7", "when": true},
+            {"source": "3", "target": "7", "when": false},
+            {"source": "7", "target": "8"}
+        ]
+    }));
+
     result
 }
 #[test]
@@ -330,4 +446,88 @@ fn numeric_eq_and_trace_strips_annotated_image() {
     let step1_out = &out["trace"][1]["output"];
     assert!(step1_out.get("annotated_image").is_none());
     assert_eq!(step1_out["annotated_image_present"], true);
+}
+
+#[test]
+fn extended_condition_operators_and_tiered_templates() {
+    struct NoopExec;
+    impl NodeExecutor for NoopExec {
+        async fn execute(&self, node: &Value, state: &mut Value) -> Result<()> {
+            if node["type"] == "vlm_analyze" {
+                state["vlm_called"] = json!(true);
+                state["confirmed"] = json!(true);
+            }
+            if node["type"] == "llm_reason" {
+                state["answer"] = json!("ok");
+            }
+            Ok(())
+        }
+    }
+
+    // All built-in templates including tiered_triage and zero_shot_patrol parse cleanly
+    let tpls = templates();
+    assert!(tpls.iter().any(|t| t["id"] == "tiered_triage"));
+    assert!(tpls.iter().any(|t| t["id"] == "zero_shot_patrol"));
+    for t in &tpls {
+        assert!(Graph::parse(t).is_ok(), "template {} failed", t["id"]);
+    }
+
+    let tiered = tpls
+        .iter()
+        .find(|t| t["id"] == "tiered_triage")
+        .unwrap()
+        .clone();
+    let g = Graph::parse(&tiered).unwrap();
+
+    let poll_run = |input: Value| {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let fut = g.run(&NoopExec, input);
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(res) => res.unwrap(),
+            std::task::Poll::Pending => panic!("unexpected pending"),
+        }
+    };
+
+    // High confidence (>= 0.80) skips VLM and goes straight to llm_reason
+    let high = poll_run(json!({"score": 0.92}));
+    assert!(high.get("vlm_called").is_none());
+    assert_eq!(high["answer"], "ok");
+
+    // Gray zone (0.35 <= score < 0.80) routes through VLM review
+    let mid = poll_run(json!({"score": 0.55}));
+    assert_eq!(mid["vlm_called"], true);
+    assert_eq!(mid["answer"], "ok");
+
+    // Low confidence (< 0.35) gets filtered
+    let low = poll_run(json!({"score": 0.15}));
+    assert_eq!(low["filtered"], true);
+
+    // Test contains and len_gte operators
+    let p_extra = json!({
+        "id": "extra",
+        "nodes": [
+            {"id": "0", "type": "input"},
+            {"id": "1", "type": "condition", "field": "detections", "op": "len_gte", "value": 2},
+            {"id": "2", "type": "condition", "field": "detections", "op": "contains", "value": "person"}
+        ],
+        "edges": [
+            {"source": "0", "target": "1"},
+            {"source": "1", "target": "2", "when": true}
+        ]
+    });
+    let g2 = Graph::parse(&p_extra).unwrap();
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let fut = g2.run(
+        &NoopExec,
+        json!({"detections": [{"label": "person"}, {"label": "car"}]}),
+    );
+    let mut fut = std::pin::pin!(fut);
+    let r2 = match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(res) => res.unwrap(),
+        std::task::Poll::Pending => panic!("unexpected pending"),
+    };
+    assert_eq!(r2["filtered"], false);
 }

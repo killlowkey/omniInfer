@@ -18,6 +18,7 @@ import {
   Layers,
   Play,
   RotateCcw,
+  Scale,
   ScanLine,
   Send,
   SlidersHorizontal,
@@ -50,6 +51,7 @@ import {
   type TrackedDetection,
 } from './DetectionOverlay'
 import { Badge, CopyButton, ENGINE_LABEL, useConsole } from './ui'
+import { CompareLab } from './CompareLab'
 
 type UiMessage = {
   id: string
@@ -1546,7 +1548,9 @@ function ChatLab() {
 
 export default function Playground() {
   const hashModel = location.hash.split('/')[1]
-  const [mode, setMode] = useState<'video' | 'vision' | 'chat'>(hashModel ? 'chat' : 'video')
+  const [mode, setMode] = useState<'video' | 'vision' | 'compare' | 'chat'>(
+    hashModel ? 'chat' : 'video',
+  )
   return (
     <div className="stack">
       <div className="row">
@@ -1575,6 +1579,16 @@ export default function Playground() {
             type="button"
             role="tab"
             className="tab-btn"
+            aria-selected={mode === 'compare'}
+            onClick={() => setMode('compare')}
+          >
+            <Scale />
+            大小模型 A/B 对比
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
             aria-selected={mode === 'chat'}
             onClick={() => setMode('chat')}
           >
@@ -1588,6 +1602,8 @@ export default function Playground() {
         <VideoInferenceLab />
       ) : mode === 'vision' ? (
         <VisionCascadeLab />
+      ) : mode === 'compare' ? (
+        <CompareLab />
       ) : (
         <ChatLab />
       )}

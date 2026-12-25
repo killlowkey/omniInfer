@@ -481,8 +481,14 @@ def _iou(a: list[float], b: list[float]) -> float:
     return inter / max(1e-6, area_a + area_b - inter)
 
 
+def _line_side(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> float:
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+
+
 class IoUTracker:
-    """Lightweight industrial multi-object tracker assigning persistent track_id and dwell time."""
+    """Lightweight industrial multi-object tracker assigning persistent track_id, dwell time, and optional tripwire crossing."""
 
     def __init__(self, iou_threshold: float = 0.28, max_age_sec: float = 2.5):
         self.iou_threshold = iou_threshold
@@ -490,7 +496,15 @@ class IoUTracker:
         self.next_id = 1
         self.tracks: dict[int, dict[str, Any]] = {}
 
-    def update(self, detections: list[Data], now_ts: float | None = None) -> list[Data]:
+    def update(
+        self,
+        detections: list[Data],
+        now_ts: float | None = None,
+        *,
+        tripwire: dict[str, Any] | None = None,
+        frame_width: int = 0,
+        frame_height: int = 0,
+    ) -> list[Data]:
         now = time.monotonic() if now_ts is None else now_ts
         expired = [
             tid
@@ -500,6 +514,23 @@ class IoUTracker:
         for tid in expired:
             del self.tracks[tid]
 
+        line_pts: tuple[float, float, float, float] | None = None
+        want_dir = "both"
+        if tripwire and isinstance(tripwire.get("points"), list):
+            pts = tripwire["points"]
+            if len(pts) == 2 and all(
+                isinstance(p, (list, tuple)) and len(p) == 2 for p in pts
+            ):
+                fw = float(max(1, frame_width))
+                fh = float(max(1, frame_height))
+                line_pts = (
+                    float(pts[0][0]) * fw,
+                    float(pts[0][1]) * fh,
+                    float(pts[1][0]) * fw,
+                    float(pts[1][1]) * fh,
+                )
+                want_dir = str(tripwire.get("direction") or "both")
+
         ordered = sorted(
             detections, key=lambda d: float(d.get("score", 0.0)), reverse=True
         )
@@ -507,6 +538,7 @@ class IoUTracker:
         out: list[Data] = []
         for det in ordered:
             box = [float(v) for v in det["box"]]
+            cx, cy = (box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5
             label = str(det["label"])
             best_tid: int | None = None
             best_iou = self.iou_threshold
@@ -517,24 +549,62 @@ class IoUTracker:
                 if score > best_iou:
                     best_iou = score
                     best_tid = tid
+            crossed = False
+            cross_dir: str | None = None
             if best_tid is None:
                 best_tid = self.next_id
                 self.next_id += 1
                 self.tracks[best_tid] = {
                     "box": box,
+                    "center": (cx, cy),
                     "label": label,
                     "first_seen": now,
                     "seen": now,
                 }
             else:
+                prev_cx, prev_cy = self.tracks[best_tid].get("center", (cx, cy))
+                if line_pts is not None:
+                    ax, ay, bx, by = line_pts
+                    s1 = _line_side(prev_cx, prev_cy, ax, ay, bx, by)
+                    s2 = _line_side(cx, cy, ax, ay, bx, by)
+                    if (s1 < 0.0 < s2) or (s1 > 0.0 > s2):
+                        d_name = "a_to_b" if s1 < 0.0 < s2 else "b_to_a"
+                        if want_dir == "both" or want_dir == d_name:
+                            crossed = True
+                            cross_dir = d_name
                 self.tracks[best_tid]["box"] = box
+                self.tracks[best_tid]["center"] = (cx, cy)
                 self.tracks[best_tid]["seen"] = now
             matched_tracks.add(best_tid)
             item = dict(det)
             item["track_id"] = best_tid
-            item["dwell_sec"] = round(now - self.tracks[best_tid]["first_seen"], 2)
+            item["dwell_sec"] = round(
+                max(0.0, now - self.tracks[best_tid]["first_seen"]), 2
+            )
+            if crossed:
+                item["crossed_line"] = True
+                item["cross_direction"] = cross_dir
             out.append(item)
         return out
+
+
+def _parse_polygon(
+    raw: Any, width: int, height: int
+) -> tuple[tuple[float, float, float, float] | None, np.ndarray | None]:
+    if not isinstance(raw, list) or not raw:
+        return None, None
+    if len(raw) == 4 and all(isinstance(v, (int, float)) for v in raw):
+        rx1, ry1, rx2, ry2 = (float(v) for v in raw)
+        return (min(rx1, rx2), min(ry1, ry2), max(rx1, rx2), max(ry1, ry2)), None
+    if len(raw) >= 3 and all(
+        isinstance(pt, (list, tuple)) and len(pt) == 2 for pt in raw
+    ):
+        poly = np.array(
+            [[float(pt[0]) * width, float(pt[1]) * height] for pt in raw],
+            dtype=np.float32,
+        )
+        return None, poly
+    return None, None
 
 
 def filter_detections(
@@ -543,26 +613,19 @@ def filter_detections(
     height: int,
     classes: list[str] | None = None,
     roi: list[Any] | None = None,
+    exclude_rois: list[Any] | None = None,
 ) -> list[Data]:
     allowed = {c.strip().lower() for c in classes if c.strip()} if classes else None
-    poly: np.ndarray | None = None
-    bbox_roi: tuple[float, float, float, float] | None = None
-    if roi:
-        if len(roi) == 4 and all(isinstance(v, (int, float)) for v in roi):
-            rx1, ry1, rx2, ry2 = (
-                float(roi[0]),
-                float(roi[1]),
-                float(roi[2]),
-                float(roi[3]),
-            )
-            bbox_roi = (min(rx1, rx2), min(ry1, ry2), max(rx1, rx2), max(ry1, ry2))
-        elif len(roi) >= 3 and all(
-            isinstance(pt, (list, tuple)) and len(pt) == 2 for pt in roi
-        ):
-            poly = np.array(
-                [[float(pt[0]) * width, float(pt[1]) * height] for pt in roi],
-                dtype=np.float32,
-            )
+    bbox_roi, poly = _parse_polygon(roi, width, height) if roi else (None, None)
+
+    excludes: list[
+        tuple[tuple[float, float, float, float] | None, np.ndarray | None]
+    ] = []
+    if exclude_rois:
+        for ex in exclude_rois:
+            eb, ep = _parse_polygon(ex, width, height)
+            if eb is not None or ep is not None:
+                excludes.append((eb, ep))
 
     out: list[Data] = []
     for det in detections:
@@ -570,13 +633,22 @@ def filter_detections(
             continue
         x1, y1, x2, y2 = [float(v) for v in det["box"]]
         cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
-        if bbox_roi is not None:
-            nx, ny = cx / max(1, width), cy / max(1, height)
-            if not (
-                bbox_roi[0] <= nx <= bbox_roi[2] and bbox_roi[1] <= ny <= bbox_roi[3]
-            ):
-                continue
+        nx, ny = cx / max(1, width), cy / max(1, height)
+        if bbox_roi is not None and not (
+            bbox_roi[0] <= nx <= bbox_roi[2] and bbox_roi[1] <= ny <= bbox_roi[3]
+        ):
+            continue
         if poly is not None and cv2.pointPolygonTest(poly, (cx, cy), False) < 0:
+            continue
+        excluded = False
+        for eb, ep in excludes:
+            if eb is not None and (eb[0] <= nx <= eb[2] and eb[1] <= ny <= eb[3]):
+                excluded = True
+                break
+            if ep is not None and cv2.pointPolygonTest(ep, (cx, cy), False) >= 0:
+                excluded = True
+                break
+        if excluded:
             continue
         out.append(det)
     return out

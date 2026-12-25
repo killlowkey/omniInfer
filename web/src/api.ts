@@ -74,8 +74,11 @@ export type Step = {
   top_k?: number
   field?: string
   op?: string
-  value?: boolean | number
+  value?: boolean | number | string | number[]
   event?: string
+  max_crops?: number
+  pad_ratio?: number
+  keep_full_image?: boolean
 }
 
 export type PipelineEdge = { source: string; target: string; when?: boolean }
@@ -86,6 +89,17 @@ export type Pipeline = Entity & {
   created?: number
 }
 
+export type StreamScheduleWindow = {
+  days: number[]
+  start: string
+  end: string
+}
+
+export type StreamTripwire = {
+  points: number[][]
+  direction?: 'both' | 'a_to_b' | 'b_to_a'
+}
+
 export type Stream = Entity & {
   url: string
   fps: number
@@ -94,6 +108,9 @@ export type Stream = Entity & {
   diff?: number
   algorithm_id: string
   pipeline_id: string
+  detect_mode?: 'small_model' | 'zero_shot'
+  zero_shot_prompt?: string
+  min_dwell_sec?: number
   engine?: string
   region?: string
   mode?: string
@@ -103,12 +120,113 @@ export type Stream = Entity & {
   transport?: string
   annotate?: boolean
   roi?: number[][]
+  exclude_rois?: number[][][]
+  tripwire?: StreamTripwire | null
+  schedule?: StreamScheduleWindow[]
   classes?: string[]
   tenant?: string
   running?: boolean
   node_id?: string
   created?: number
   persisted?: boolean
+}
+
+export type AlertEvidence = {
+  full?: string
+  annotated?: string
+  strip?: string
+  crops?: string[]
+}
+
+export type AlertRecord = {
+  id: string
+  run_id: string
+  pipeline_id: string
+  stream_id?: string | null
+  stream_name?: string | null
+  created: number
+  triage_result: 'confirmed' | 'filtered' | 'direct_confirmed' | 'rule_filtered' | 'screened'
+  status: 'pending' | 'confirmed' | 'false_positive' | 'ignored' | 'auto_filtered'
+  risk_level: 'low' | 'medium' | 'high'
+  small_model: {
+    algorithm_id?: string
+    score: number
+    detections: Detection[]
+    detection_count: number
+    frame_width?: number
+    frame_height?: number
+  }
+  vlm_review?: {
+    model: string
+    confirmed: boolean
+    confidence?: number
+    risk_level?: string
+    description: string
+    reason?: string
+    latency_ms: number
+    input_tokens: number
+    output_tokens: number
+  } | null
+  answer?: string
+  evidence?: AlertEvidence
+  human_feedback?: {
+    verdict: string
+    corrected_label?: string
+    note?: string
+    updated_at: number
+  } | null
+  search_score?: number
+  matched_snippet?: string
+}
+
+export type AlertStats = {
+  screened: number
+  vlm_reviewed: number
+  vlm_filtered: number
+  confirmed: number
+  direct_confirmed: number
+  rule_filtered: number
+  false_positive_reduction_rate: number
+  avg_vlm_latency_ms: number
+  vlm_tokens_total: number
+  pending: number
+  human_confirmed: number
+  human_false_positive: number
+  human_ignored: number
+  feedback_samples: number
+  negative_memories: number
+  by_stream: Record<string, number>
+  by_risk: Record<string, number>
+}
+
+export type FeedbackSample = {
+  id: string
+  alert_id: string
+  stream_id?: string | null
+  stream_name?: string | null
+  pipeline_id?: string
+  algorithm_id?: string
+  verdict: 'confirmed' | 'false_positive'
+  source: 'human_triage' | 'auto_hard_negative'
+  corrected_label?: string | null
+  note?: string | null
+  score?: number
+  detections?: Detection[]
+  vlm_description?: string | null
+  vlm_reason?: string | null
+  evidence?: AlertEvidence
+  created: number
+}
+
+export type NegativeMemory = {
+  id: string
+  rule: string
+  stream_id?: string | null
+  stream_name?: string | null
+  algorithm_id?: string | null
+  alert_id?: string
+  enabled: boolean
+  created: number
 }
 
 export type DeviceChannel = {
@@ -1505,3 +1623,160 @@ class StreamMuxHub {
 }
 
 export const streamMuxHub = new StreamMuxHub()
+
+// --- Alerts, Evidence, Semantic Search & Data Flywheel ---
+
+const evidenceCache = new Map<string, string>()
+
+export async function fetchEvidenceUrl(path: string, signal?: AbortSignal): Promise<string> {
+  const cached = evidenceCache.get(path)
+  if (cached) return cached
+  const res = await fetch(path, {
+    headers: { Authorization: 'Bearer ' + token },
+    signal,
+  })
+  if (!res.ok) throw new ApiError(res.status, 'Failed to load evidence image')
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  if (evidenceCache.size > 180) {
+    const firstKey = evidenceCache.keys().next().value
+    if (firstKey) {
+      const old = evidenceCache.get(firstKey)
+      if (old) URL.revokeObjectURL(old)
+      evidenceCache.delete(firstKey)
+    }
+  }
+  evidenceCache.set(path, url)
+  return url
+}
+
+export function listAlerts(params?: {
+  status?: string
+  triage_result?: string
+  stream_id?: string
+  pipeline_id?: string
+  risk_level?: string
+  q?: string
+  page?: number
+  page_size?: number
+}) {
+  const sp = new URLSearchParams()
+  if (params?.status) sp.set('status', params.status)
+  if (params?.triage_result) sp.set('triage_result', params.triage_result)
+  if (params?.stream_id) sp.set('stream_id', params.stream_id)
+  if (params?.pipeline_id) sp.set('pipeline_id', params.pipeline_id)
+  if (params?.risk_level) sp.set('risk_level', params.risk_level)
+  if (params?.q) sp.set('q', params.q)
+  if (params?.page) sp.set('page', String(params.page))
+  if (params?.page_size) sp.set('page_size', String(params.page_size))
+  const qs = sp.toString()
+  return request<{ items: AlertRecord[]; total: number; page: number; page_size: number }>(
+    `alerts${qs ? `?${qs}` : ''}`,
+  )
+}
+
+export function getAlertStats() {
+  return request<AlertStats>('alerts/stats')
+}
+
+export function triageAlert(
+  id: string,
+  body: {
+    verdict: 'confirmed' | 'false_positive' | 'ignored' | 'pending'
+    corrected_label?: string
+    note?: string
+    add_to_negative_memory?: boolean
+  },
+) {
+  return request<AlertRecord>(`alerts/${encodeURIComponent(id)}/triage`, body)
+}
+
+export function batchTriageAlerts(body: {
+  ids: string[]
+  verdict: 'confirmed' | 'false_positive' | 'ignored' | 'pending'
+  note?: string
+}) {
+  return request<{ ok: boolean; updated: number }>('alerts/batch-triage', body)
+}
+
+export function searchAlertsSemantic(body: {
+  query: string
+  top_k?: number
+  stream_id?: string
+  triage_result?: string
+  status?: string
+}) {
+  return request<{ query: string; total: number; items: AlertRecord[] }>('alerts/search', body)
+}
+
+export function listFeedbackSamples(params?: {
+  verdict?: string
+  source?: string
+  stream_id?: string
+  page?: number
+  page_size?: number
+}) {
+  const sp = new URLSearchParams()
+  if (params?.verdict) sp.set('verdict', params.verdict)
+  if (params?.source) sp.set('source', params.source)
+  if (params?.stream_id) sp.set('stream_id', params.stream_id)
+  if (params?.page) sp.set('page', String(params.page))
+  if (params?.page_size) sp.set('page_size', String(params.page_size))
+  const qs = sp.toString()
+  return request<{ items: FeedbackSample[]; total: number; page: number; page_size: number }>(
+    `flywheel/samples${qs ? `?${qs}` : ''}`,
+  )
+}
+
+export function deleteFeedbackSample(id: string) {
+  return request<{ ok: boolean; deleted: boolean }>(
+    `flywheel/samples/${encodeURIComponent(id)}`,
+    undefined,
+    undefined,
+    'DELETE',
+  )
+}
+
+export function listNegativeMemories() {
+  return request<{ items: NegativeMemory[]; total: number }>('flywheel/memories')
+}
+
+export function upsertNegativeMemory(body: {
+  id?: string
+  rule: string
+  stream_id?: string | null
+  algorithm_id?: string | null
+  enabled?: boolean
+}) {
+  return request<NegativeMemory>('flywheel/memories', body)
+}
+
+export function deleteNegativeMemory(id: string) {
+  return request<{ ok: boolean; deleted: boolean }>(
+    `flywheel/memories/${encodeURIComponent(id)}`,
+    undefined,
+    undefined,
+    'DELETE',
+  )
+}
+
+export async function downloadFlywheelExport(
+  format: 'yolo' | 'coco' | 'vlm_jsonl',
+  verdict?: string,
+) {
+  const sp = new URLSearchParams({ format })
+  if (verdict) sp.set('verdict', verdict)
+  const res = await fetch(`/api/v1/flywheel/export?${sp.toString()}`, {
+    headers: { Authorization: 'Bearer ' + token },
+  })
+  if (!res.ok) throw new ApiError(res.status, '导出失败')
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `omni-flywheel-${format}.zip`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 5000)
+}

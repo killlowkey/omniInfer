@@ -148,10 +148,18 @@ impl Sqlite {
 
     /// Lock-free atomic counter increment (flushed periodically to SQLite by background task).
     pub fn count(&self, kind: &str) -> Result<()> {
+        self.count_by(kind, 1)
+    }
+
+    /// Lock-free atomic counter increment by an arbitrary delta (for tokens, latencies, etc.).
+    pub fn count_by(&self, kind: &str, delta: u64) -> Result<()> {
+        if delta == 0 {
+            return Ok(());
+        }
         if let Ok(guard) = self.counters.read()
             && let Some(atom) = guard.get(kind)
         {
-            atom.fetch_add(1, Ordering::Relaxed);
+            atom.fetch_add(delta, Ordering::Relaxed);
             return Ok(());
         }
         let mut guard = self
@@ -161,7 +169,7 @@ impl Sqlite {
         guard
             .entry(kind.to_owned())
             .or_insert_with(|| Arc::new(AtomicU64::new(0)))
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(delta, Ordering::Relaxed);
         Ok(())
     }
 

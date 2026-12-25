@@ -183,13 +183,31 @@ function describeStep(step: Step, data: Data): { summary: string; missing: boole
       return { summary: item ? item.name : step.algorithm_id, missing: false }
     }
     case 'roi_crop':
-      return { summary: '主目标区域', missing: false }
+      return {
+        summary: `Top-${step.max_crops ?? 3} 特写 · ${step.keep_full_image === false ? '仅特写' : '全景+特写'}`,
+        missing: false,
+      }
     case 'condition': {
       if (step.field === 'confirmed') {
         return { summary: `复核 = ${step.value ? '异常' : '正常'}`, missing: false }
       }
-      const op = step.op === 'eq' ? '=' : '≥'
-      return { summary: `score ${op} ${step.value ?? 0.5}`, missing: false }
+      const fieldName = step.field || 'score'
+      const opMap: Record<string, string> = {
+        gte: '≥',
+        gt: '>',
+        lte: '≤',
+        lt: '<',
+        eq: '=',
+        ne: '≠',
+        between: '∈',
+        contains: '包含',
+        len_gte: '数量≥',
+      }
+      const op = opMap[step.op ?? 'gte'] ?? '≥'
+      const valText = Array.isArray(step.value)
+        ? `[${step.value[0]}, ${step.value[1]})`
+        : String(step.value ?? 0.5)
+      return { summary: `${fieldName} ${op} ${valText}`, missing: false }
     }
     case 'kb_retrieve': {
       if (!step.kb_id) return { summary: '未配置知识库', missing: true }
@@ -1199,22 +1217,61 @@ export default function Flows() {
                   </label>
                 )}
 
+                {selectedStep.type === 'roi_crop' && (
+                  <div className="form-stack">
+                    <div className="pair">
+                      <label>
+                        <span>最大裁剪目标数</span>
+                        <input
+                          type="number"
+                          min="1"
+                          max="4"
+                          value={Number(selectedStep.max_crops ?? 3)}
+                          onChange={(e) => patchStep({ max_crops: Number(e.target.value) })}
+                        />
+                      </label>
+                      <label>
+                        <span>扩边留白比例</span>
+                        <input
+                          type="number"
+                          min="0"
+                          max="0.5"
+                          step="0.05"
+                          value={Number(selectedStep.pad_ratio ?? 0.15)}
+                          onChange={(e) => patchStep({ pad_ratio: Number(e.target.value) })}
+                        />
+                      </label>
+                    </div>
+                    <label className="row" style={{ gap: 8 }}>
+                      <input
+                        type="checkbox"
+                        checked={selectedStep.keep_full_image !== false}
+                        onChange={(e) => patchStep({ keep_full_image: e.target.checked })}
+                      />
+                      <span>保留全景画面（全景 + 局部特写双图送入 VLM）</span>
+                    </label>
+                  </div>
+                )}
+
                 {selectedStep.type === 'condition' && (
                   <>
                     <label>
                       <span>判断字段</span>
                       <select
                         value={selectedStep.field ?? 'score'}
-                        onChange={(e) =>
-                          patchStep(
-                            e.target.value === 'score'
-                              ? { field: 'score', op: 'gte', value: 0.5 }
-                              : { field: 'confirmed', op: 'eq', value: true },
-                          )
-                        }
+                        onChange={(e) => {
+                          const f = e.target.value
+                          if (f === 'confirmed') patchStep({ field: 'confirmed', op: 'eq', value: true })
+                          else if (f === 'detections') patchStep({ field: 'detections', op: 'len_gte', value: 1 })
+                          else if (f === 'description') patchStep({ field: 'description', op: 'contains', value: '异常' })
+                          else patchStep({ field: f, op: 'gte', value: 0.5 })
+                        }}
                       >
-                        <option value="score">置信度 (score)</option>
-                        <option value="confirmed">复核状态 (confirmed)</option>
+                        <option value="score">小模型置信度 (score)</option>
+                        <option value="confirmed">VLM 复核状态 (confirmed)</option>
+                        <option value="detections">检测目标列表 (detections)</option>
+                        <option value="max_dwell_sec">最长停留时长 (max_dwell_sec)</option>
+                        <option value="description">VLM 描述文本 (description)</option>
                       </select>
                     </label>
                     {selectedStep.field === 'confirmed' ? (
@@ -1229,28 +1286,86 @@ export default function Flows() {
                         </select>
                       </label>
                     ) : (
-                      <div className="pair">
+                      <div className="form-stack">
                         <label>
                           <span>规则</span>
                           <select
                             value={selectedStep.op ?? 'gte'}
-                            onChange={(e) => patchStep({ op: e.target.value })}
+                            onChange={(e) => {
+                              const nextOp = e.target.value
+                              if (nextOp === 'between') {
+                                patchStep({ op: nextOp, value: [0.35, 0.8] })
+                              } else if (nextOp === 'contains') {
+                                patchStep({ op: nextOp, value: 'person' })
+                              } else {
+                                patchStep({
+                                  op: nextOp,
+                                  value: Array.isArray(selectedStep.value)
+                                    ? selectedStep.value[0]
+                                    : Number(selectedStep.value ?? 0.5),
+                                })
+                              }
+                            }}
                           >
-                            <option value="gte">≥</option>
-                            <option value="eq">=</option>
+                            <option value="gte">≥ (大于等于)</option>
+                            <option value="gt">&gt; (大于)</option>
+                            <option value="lte">≤ (小于等于)</option>
+                            <option value="lt">&lt; (小于)</option>
+                            <option value="between">∈ 灰区区间 [低, 高)</option>
+                            <option value="eq">= (等于)</option>
+                            <option value="ne">≠ (不等于)</option>
+                            <option value="len_gte">目标数量 ≥</option>
+                            <option value="contains">包含文本/类别</option>
                           </select>
                         </label>
-                        <label>
-                          <span>阈值</span>
-                          <input
-                            type="number"
-                            min="0"
-                            max="1"
-                            step="0.01"
-                            value={Number(selectedStep.value ?? 0.5)}
-                            onChange={(e) => patchStep({ value: Number(e.target.value) })}
-                          />
-                        </label>
+                        {selectedStep.op === 'between' ? (
+                          <div className="pair">
+                            <label>
+                              <span>灰区下限 (含)</span>
+                              <input
+                                type="number"
+                                step="0.05"
+                                value={Array.isArray(selectedStep.value) ? Number(selectedStep.value[0]) : 0.35}
+                                onChange={(e) => {
+                                  const hi = Array.isArray(selectedStep.value) ? Number(selectedStep.value[1]) : 0.8
+                                  patchStep({ value: [Number(e.target.value), hi] })
+                                }}
+                              />
+                            </label>
+                            <label>
+                              <span>灰区上限 (不含)</span>
+                              <input
+                                type="number"
+                                step="0.05"
+                                value={Array.isArray(selectedStep.value) ? Number(selectedStep.value[1]) : 0.8}
+                                onChange={(e) => {
+                                  const lo = Array.isArray(selectedStep.value) ? Number(selectedStep.value[0]) : 0.35
+                                  patchStep({ value: [lo, Number(e.target.value)] })
+                                }}
+                              />
+                            </label>
+                          </div>
+                        ) : selectedStep.op === 'contains' ? (
+                          <label>
+                            <span>匹配值</span>
+                            <input
+                              type="text"
+                              value={String(selectedStep.value ?? '')}
+                              onChange={(e) => patchStep({ value: e.target.value })}
+                              placeholder="如 person / smoke"
+                            />
+                          </label>
+                        ) : (
+                          <label>
+                            <span>阈值</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              value={Number(selectedStep.value ?? 0.5)}
+                              onChange={(e) => patchStep({ value: Number(e.target.value) })}
+                            />
+                          </label>
+                        )}
                       </div>
                     )}
                   </>

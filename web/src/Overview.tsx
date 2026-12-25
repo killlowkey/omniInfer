@@ -28,10 +28,12 @@ import {
 } from 'lucide-react'
 import {
   fetchSampleAsBase64,
+  getAlertStats,
   getClusterOverview,
   getSampleManifest,
   pingNode,
   request,
+  type AlertStats,
   type ClusterOverview,
   type Log,
   type Pipeline,
@@ -271,6 +273,7 @@ export default function Overview() {
   const [runningPipeline, setRunningPipeline] = useState<Pipeline>()
   const [inspectRun, setInspectRun] = useState<RunRecord>()
   const [cluster, setCluster] = useState<ClusterOverview>()
+  const [alertStats, setAlertStats] = useState<AlertStats>()
   const [range, setRange] = useState<TimeRange>('1h')
   const [hoveredBucket, setHoveredBucket] = useState<number | null>(null)
   const [hoveredMix, setHoveredMix] = useState<string | null>(null)
@@ -291,6 +294,9 @@ export default function Overview() {
     const ctrl = new AbortController()
     getClusterOverview(ctrl.signal)
       .then(setCluster)
+      .catch(() => {})
+    getAlertStats()
+      .then(setAlertStats)
       .catch(() => {})
     return () => ctrl.abort()
   }, [data.nodes.length, realOnlineCount, data.streams.length, realRunningCount])
@@ -739,6 +745,95 @@ export default function Overview() {
       <div className="ov-bento">
         {/* LEFT COLUMN */}
         <div className="ov-col">
+          {/* Large-Small Model Collaborative False-Positive Reduction Funnel */}
+          <section className="ov-card">
+            <div className="ov-card-head">
+              <div className="ov-card-title-wrap">
+                <h2>大小模型协同降误报漏斗</h2>
+                <Badge tone="success">
+                  降误报率 {alertStats?.false_positive_reduction_rate ?? 0}%
+                </Badge>
+                {(alertStats?.pending ?? 0) > 0 && (
+                  <Badge tone="warning">{alertStats?.pending} 待复核</Badge>
+                )}
+              </div>
+              <div className="row" style={{ gap: 6 }}>
+                <a className="ghost btn-sm" href="#alerts" style={{ textDecoration: 'none' }}>
+                  告警复核中心 <ChevronRight size={13} />
+                </a>
+                <a className="ghost btn-sm" href="#flywheel" style={{ textDecoration: 'none' }}>
+                  数据飞轮 ({alertStats?.feedback_samples ?? 0})
+                </a>
+              </div>
+            </div>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                gap: 10,
+                padding: '4px 0 6px',
+              }}
+            >
+              {[
+                {
+                  label: '1. 小模型初筛',
+                  val: alertStats?.screened ?? 0,
+                  sub: `高置信直出 ${alertStats?.direct_confirmed ?? 0}`,
+                  color: '#06b6d4',
+                },
+                {
+                  label: '2. VLM 灰区复核',
+                  val: alertStats?.vlm_reviewed ?? 0,
+                  sub: `均耗 ${alertStats?.avg_vlm_latency_ms ?? 0}ms`,
+                  color: '#3d5afe',
+                },
+                {
+                  label: '3. 拦截误报',
+                  val: alertStats?.vlm_filtered ?? 0,
+                  sub: `压降 ${alertStats?.false_positive_reduction_rate ?? 0}%`,
+                  color: '#10b981',
+                },
+                {
+                  label: '4. 确认真警',
+                  val: alertStats?.confirmed ?? 0,
+                  sub: `Token ${(alertStats?.vlm_tokens_total ?? 0).toLocaleString()}`,
+                  color: '#ef4444',
+                },
+              ].map((step) => {
+                const maxVal = Math.max(1, alertStats?.screened ?? 1)
+                const pct = Math.min(100, Math.round((step.val / maxVal) * 100))
+                return (
+                  <div
+                    key={step.label}
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      border: '1px solid var(--line)',
+                      background: 'var(--bg-subtle, rgba(148,163,184,0.05))',
+                    }}
+                  >
+                    <div className="muted" style={{ fontSize: 11.5 }}>{step.label}</div>
+                    <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4, color: step.color }}>
+                      {step.val.toLocaleString()}
+                    </div>
+                    <div
+                      style={{
+                        height: 4,
+                        borderRadius: 99,
+                        background: 'rgba(148,163,184,0.18)',
+                        marginTop: 6,
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <div style={{ width: `${pct}%`, height: '100%', background: step.color }} />
+                    </div>
+                    <div className="muted" style={{ fontSize: 11, marginTop: 5 }}>{step.sub}</div>
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+
           {/* Interactive Telemetry Chart + Call Mix */}
           <section className="ov-card">
             <div className="ov-card-head">

@@ -283,11 +283,27 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
         "streams" => {
             field(v, "url")?;
             app.db.get("pipelines", field(v, "pipeline_id")?)?;
-            let algo = app.db.get("algorithms", field(v, "algorithm_id")?)?;
-            v["running"] = json!(false);
-            if v["engine"].is_null() {
-                v["engine"] = algo["engine"].clone();
+            let detect_mode = v["detect_mode"]
+                .as_str()
+                .unwrap_or("small_model")
+                .to_owned();
+            ensure!(
+                matches!(detect_mode.as_str(), "small_model" | "zero_shot"),
+                "detect_mode must be small_model or zero_shot"
+            );
+            v["detect_mode"] = json!(detect_mode);
+            if detect_mode == "zero_shot" {
+                v["engine"] = json!("zero_shot");
+                if v["algorithm_id"].is_null() {
+                    v["algorithm_id"] = json!("");
+                }
+            } else {
+                let algo = app.db.get("algorithms", field(v, "algorithm_id")?)?;
+                if v["engine"].is_null() {
+                    v["engine"] = algo["engine"].clone();
+                }
             }
+            v["running"] = json!(false);
             if v["region"].is_null() {
                 v["region"] = json!("默认园区");
             }
@@ -311,6 +327,12 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
             if !v["diff"].is_null() {
                 let diff = v["diff"].as_f64().context("invalid diff")?;
                 ensure!(diff.is_finite() && diff >= 0.0, "invalid diff");
+            }
+            if !v["min_dwell_sec"].is_null() {
+                let dwell = v["min_dwell_sec"]
+                    .as_f64()
+                    .context("invalid min_dwell_sec")?;
+                ensure!(dwell.is_finite() && dwell >= 0.0, "invalid min_dwell_sec");
             }
         }
         _ => anyhow::bail!("bad resource"),
@@ -628,7 +650,16 @@ pub(crate) async fn start_or_stop_stream(
         return Ok(s);
     }
     if start {
-        let algorithm = app.db.get("algorithms", field(&s, "algorithm_id")?)?;
+        let is_zero_shot = s["detect_mode"].as_str() == Some("zero_shot");
+        let algorithm = if is_zero_shot {
+            json!({
+                "id": "_zero_shot",
+                "name": "零样本 VLM 巡检",
+                "engine": "onnx"
+            })
+        } else {
+            app.db.get("algorithms", field(&s, "algorithm_id")?)?
+        };
         app.db.get("pipelines", field(&s, "pipeline_id")?)?;
         let (source_config, preferred_node) = devices::resolve_stream_source(app, &s)?;
         let node = if let Some(nid) = preferred_node.as_deref() {
@@ -894,7 +925,10 @@ pub async fn stream_multiplex(
         let body = Body::from_stream(resp.bytes_stream());
         return Response::builder()
             .status(StatusCode::OK)
-            .header(axum::http::header::CONTENT_TYPE, "application/x-omni-stream-mux")
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "application/x-omni-stream-mux",
+            )
             .header(
                 axum::http::header::CACHE_CONTROL,
                 "no-store, no-cache, must-revalidate",
@@ -939,8 +973,7 @@ pub async fn stream_multiplex(
                         break;
                     }
                     let id_len = u16::from_be_bytes([buf[1], buf[2]]) as usize;
-                    let payload_len =
-                        u32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]]) as usize;
+                    let payload_len = u32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]]) as usize;
                     let total = 7usize.saturating_add(id_len).saturating_add(payload_len);
                     if total > MAX_PACKET {
                         buf.clear();
@@ -966,7 +999,10 @@ pub async fn stream_multiplex(
     };
     Response::builder()
         .status(StatusCode::OK)
-        .header(axum::http::header::CONTENT_TYPE, "application/x-omni-stream-mux")
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "application/x-omni-stream-mux",
+        )
         .header(
             axum::http::header::CACHE_CONTROL,
             "no-store, no-cache, must-revalidate",

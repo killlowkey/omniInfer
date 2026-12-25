@@ -19,6 +19,18 @@ CREATE INDEX IF NOT EXISTS idx_streams_device_id
 CREATE INDEX IF NOT EXISTS idx_jobs_status
   ON resources(kind, json_extract(body, '$.status'))
   WHERE kind = 'jobs';
+CREATE INDEX IF NOT EXISTS idx_alerts_created
+  ON resources(kind, json_extract(body, '$.created') DESC)
+  WHERE kind = 'alerts';
+CREATE INDEX IF NOT EXISTS idx_alerts_status
+  ON resources(kind, json_extract(body, '$.status'), json_extract(body, '$.triage_result'))
+  WHERE kind = 'alerts';
+CREATE INDEX IF NOT EXISTS idx_alerts_stream
+  ON resources(kind, json_extract(body, '$.stream_id'))
+  WHERE kind = 'alerts';
+CREATE INDEX IF NOT EXISTS idx_feedback_created
+  ON resources(kind, json_extract(body, '$.created') DESC)
+  WHERE kind = 'feedback_samples';
 CREATE TABLE IF NOT EXISTS counters(kind TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS kb_chunks(
   id INTEGER PRIMARY KEY, kb TEXT NOT NULL, document TEXT NOT NULL, title TEXT NOT NULL,

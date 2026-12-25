@@ -57,6 +57,9 @@ pub async fn bootstrap(State(app): State<App>) -> Api {
         "deliveries": app.db.count_kind("deliveries")?,
         "runs": app.db.count_kind("runs")?,
         "jobs": app.db.count_kind("jobs")?,
+        "alerts": app.db.count_kind("alerts")?,
+        "feedback_samples": app.db.count_kind("feedback_samples")?,
+        "negative_memories": app.db.count_kind("negative_memories")?,
     });
     Ok(Json(json!({
         "counts": counts,
@@ -1012,6 +1015,22 @@ pub async fn prometheus_metrics(State(app): State<App>) -> Response {
     out.push_str("# HELP omni_requests_total Total inference gateway requests\n");
     out.push_str("# TYPE omni_requests_total counter\n");
     out.push_str(&format!("omni_requests_total {requests}\n"));
+    let vlm_reviewed = counters["alerts_vlm_reviewed"].as_u64().unwrap_or(0);
+    let vlm_filtered = counters["alerts_vlm_filtered"].as_u64().unwrap_or(0);
+    let vlm_queue_dropped = counters["vlm_queue_dropped"].as_u64().unwrap_or(0);
+    out.push_str("# HELP omni_vlm_reviewed_total Total alerts reviewed by VLM\n");
+    out.push_str("# TYPE omni_vlm_reviewed_total counter\n");
+    out.push_str(&format!("omni_vlm_reviewed_total {vlm_reviewed}\n"));
+    out.push_str("# HELP omni_vlm_filtered_total Total false-positive alerts filtered by VLM\n");
+    out.push_str("# TYPE omni_vlm_filtered_total counter\n");
+    out.push_str(&format!("omni_vlm_filtered_total {vlm_filtered}\n"));
+    out.push_str(
+        "# HELP omni_vlm_queue_dropped_total Stream triggers dropped under backpressure\n",
+    );
+    out.push_str("# TYPE omni_vlm_queue_dropped_total counter\n");
+    out.push_str(&format!(
+        "omni_vlm_queue_dropped_total {vlm_queue_dropped}\n"
+    ));
 
     (
         [(

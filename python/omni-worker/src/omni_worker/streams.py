@@ -6,9 +6,11 @@ import logging
 import os
 import struct
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -397,6 +399,74 @@ def _stream_protocol(s: Stream) -> str:
     )
 
 
+def _in_arming_schedule(
+    schedule: list[dict[str, Any]] | None, now_dt: datetime | None = None
+) -> bool:
+    """Returns True if `now_dt` falls in any configured arming window (empty schedule = always armed)."""
+    if not schedule:
+        return True
+    dt = now_dt or datetime.now()
+    weekday = dt.isoweekday()  # 1=Mon .. 7=Sun
+    cur_min = dt.hour * 60 + dt.minute
+    for window in schedule:
+        days = window.get("days")
+        if isinstance(days, list) and days and weekday not in days:
+            continue
+        start_s = str(window.get("start") or "00:00")
+        end_s = str(window.get("end") or "23:59")
+        try:
+            sh, sm = (int(x) for x in start_s.split(":", 1))
+            eh, em = (int(x) for x in end_s.split(":", 1))
+            s_min, e_min = sh * 60 + sm, eh * 60 + em
+        except ValueError:
+            return True
+        if s_min <= e_min:
+            if s_min <= cur_min <= e_min:
+                return True
+        else:
+            # Overnight window, e.g. 22:00 -> 06:00
+            if cur_min >= s_min or cur_min <= e_min:
+                return True
+    return False
+
+
+def _build_keyframes_strip(
+    ring: list[tuple[float, np.ndarray]], current_frame: np.ndarray, now_ts: float
+) -> str | None:
+    """Stitches up to 3 temporal frames [pre, mid, current] horizontally with time-offset badges."""
+    panels: list[tuple[str, np.ndarray]] = []
+    if len(ring) >= 2:
+        t0, f0 = ring[0]
+        t1, f1 = ring[len(ring) // 2]
+        panels.append((f"T-{max(1, round(now_ts - t0))}s", f0))
+        panels.append((f"T-{max(1, round(now_ts - t1))}s", f1))
+    elif len(ring) == 1:
+        t0, f0 = ring[0]
+        panels.append((f"T-{max(1, round(now_ts - t0))}s", f0))
+    panels.append(("T-0s", _resize_max_side(current_frame, 320)))
+    if len(panels) < 2:
+        return None
+    target_h = 180
+    target_w = 240
+    tiles: list[np.ndarray] = []
+    for label, img in panels:
+        tile = cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        cv2.rectangle(tile, (4, 4), (72, 24), (15, 23, 42), -1)
+        cv2.putText(
+            tile,
+            label,
+            (8, 19),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (248, 250, 252),
+            1,
+            cv2.LINE_AA,
+        )
+        tiles.append(tile)
+    strip = cv2.hconcat(tiles)
+    return encode(strip, 72)
+
+
 @dataclass
 class RealtimeStreamState:
     stream: Stream
@@ -427,6 +497,11 @@ class RealtimeStreamState:
     jpeg_cache: dict[tuple[bool, int, int], tuple[tuple[int, int], bytes]] = field(
         default_factory=dict
     )
+    # Compact temporal ring buffer: (monotonic_ts, 320px BGR frame) for multi-frame VLM review
+    ring_buffer: deque[tuple[float, np.ndarray]] = field(
+        default_factory=lambda: deque(maxlen=6)
+    )
+    last_ring_ts: float = 0.0
     trigger_task: asyncio.Task[None] | None = None
 
     def notify_frame(self) -> None:
@@ -1157,6 +1232,7 @@ class Streams:
         s = state.stream
         tracker = IoUTracker()
         next_event = 0.0
+        track_cooldowns: dict[int, float] = {}
         last_inferred_seq = 0
         last_infer_mono = 0.0
         prev_gray: np.ndarray | None = None
@@ -1185,6 +1261,17 @@ class Streams:
                 last_inferred_seq = state.frame_seq
 
                 try:
+                    # Respect arming schedule (skip inference & triggers outside schedule)
+                    if s.schedule and not _in_arming_schedule(s.schedule):
+                        await asyncio.sleep(1.0)
+                        continue
+
+                    # Maintain compact 1fps ring buffer for multi-frame temporal VLM review
+                    if start - state.last_ring_ts >= 1.0:
+                        thumb = await self._run_io_sync(_resize_max_side, frame, 320)
+                        state.ring_buffer.append((start, thumb))
+                        state.last_ring_ts = start
+
                     if s.diff:
                         gray = await self._run_io_sync(
                             lambda f: cv2.resize(
@@ -1203,6 +1290,44 @@ class Streams:
                                 await asyncio.sleep(sleep_for)
                             continue
 
+                    h, w = frame.shape[:2]
+
+                    # Zero-shot natural-language VLM patrol mode (no small model required)
+                    if s.detect_mode == "zero_shot":
+                        state.frames_sampled += 1
+                        self.realtime_frames += 1
+                        state.detections = []
+                        state.score = 1.0
+                        state.latency_ms = 0.0
+                        state.engine = "zero_shot"
+                        state.infer_error = None
+                        state.updated_at = time.time()
+                        state.meta_seq += 1
+                        self.snapshots[s.id] = {**state.meta_payload(), "image": None}
+                        state.notify_meta()
+                        if start >= next_event and (
+                            state.trigger_task is None or state.trigger_task.done()
+                        ):
+                            next_event = start + max(3.0, s.cooldown)
+                            state.trigger_task = asyncio.create_task(
+                                self._dispatch_trigger(
+                                    state,
+                                    frame,
+                                    [],
+                                    1.0,
+                                    w,
+                                    h,
+                                    list(state.ring_buffer),
+                                    start,
+                                )
+                            )
+                        sleep_for = (
+                            start + 1.0 / max(0.1, float(s.fps or 1.0)) - loop.time()
+                        )
+                        if sleep_for > 0.0:
+                            await asyncio.sleep(sleep_for)
+                        continue
+
                     result = await self._run_infer_sync(
                         self.registry.infer,
                         s.algorithm,
@@ -1214,16 +1339,21 @@ class Streams:
                         },
                     )
                     raw_dets = list(result.get("detections", []))
-                    h, w = frame.shape[:2]
                     filtered = filter_detections(
                         raw_dets,
                         w,
                         h,
                         classes=s.classes or s.algorithm.classes,
                         roi=s.roi or s.algorithm.roi,
+                        exclude_rois=s.exclude_rois,
                     )
                     tracked = (
-                        tracker.update(filtered)
+                        tracker.update(
+                            filtered,
+                            tripwire=s.tripwire,
+                            frame_width=w,
+                            frame_height=h,
+                        )
                         if s.algorithm.tracker is not False
                         else filtered
                     )
@@ -1262,15 +1392,50 @@ class Streams:
                     self.snapshots[s.id] = {**state.meta_payload(), "image": None}
                     state.notify_meta()
 
-                    if (
-                        score >= s.threshold
-                        and start >= next_event
-                        and (state.trigger_task is None or state.trigger_task.done())
+                    # Evaluate dwell_sec, tripwire, and per-track_id cooldown deduplication
+                    eligible = [
+                        d
+                        for d in tracked
+                        if float(d.get("dwell_sec", 0.0)) >= float(s.min_dwell_sec or 0.0)
+                        and (not s.tripwire or bool(d.get("crossed_line")))
+                    ]
+                    should_trigger = False
+                    if score >= s.threshold and (
+                        eligible
+                        or (not tracked and not s.tripwire and s.min_dwell_sec <= 0.0)
                     ):
-                        next_event = start + s.cooldown
+                        if eligible and all("track_id" in d for d in eligible):
+                            track_cooldowns = {
+                                tid: ts
+                                for tid, ts in track_cooldowns.items()
+                                if ts > start
+                            }
+                            fresh_tids = [
+                                int(d["track_id"])
+                                for d in eligible
+                                if track_cooldowns.get(int(d["track_id"]), 0.0) <= start
+                            ]
+                            if fresh_tids:
+                                should_trigger = True
+                                for tid in fresh_tids:
+                                    track_cooldowns[tid] = start + s.cooldown
+                        elif start >= next_event:
+                            should_trigger = True
+                            next_event = start + s.cooldown
+
+                    if should_trigger and (
+                        state.trigger_task is None or state.trigger_task.done()
+                    ):
                         state.trigger_task = asyncio.create_task(
                             self._dispatch_trigger(
-                                state, frame, list(tracked), score, w, h
+                                state,
+                                frame,
+                                list(eligible or tracked),
+                                score,
+                                w,
+                                h,
+                                list(state.ring_buffer),
+                                start,
                             )
                         )
                 except asyncio.CancelledError:
@@ -1313,8 +1478,10 @@ class Streams:
         score: float,
         w: int,
         h: int,
+        ring_frames: list[tuple[float, np.ndarray]] | None = None,
+        now_ts: float | None = None,
     ) -> None:
-        """Encodes compact trigger frame and posts /internal/trigger off the inference critical path."""
+        """Encodes compact trigger frame + temporal keyframes strip and posts /internal/trigger off the inference critical path."""
         s = state.stream
         log = logging.getLogger(__name__)
         try:
@@ -1337,13 +1504,31 @@ class Streams:
             else:
                 scaled_dets = tracked
             raw_b64 = await self._run_io_sync(encode, compact, 75)
+            strip_b64: str | None = None
+            if ring_frames:
+                strip_b64 = await self._run_io_sync(
+                    _build_keyframes_strip,
+                    ring_frames,
+                    compact,
+                    now_ts if now_ts is not None else time.monotonic(),
+                )
+            max_dwell = max(
+                (float(d.get("dwell_sec", 0.0)) for d in scaled_dets), default=0.0
+            )
             trigger_input: Data = {
                 "image": raw_b64,
                 "detections": scaled_dets,
                 "score": score,
                 "frame_width": cw,
                 "frame_height": ch,
+                "stream_id": s.id,
+                "stream_name": s.name,
+                "max_dwell_sec": round(max_dwell, 2),
             }
+            if strip_b64:
+                trigger_input["keyframes_strip"] = strip_b64
+            if s.detect_mode == "zero_shot" and s.zero_shot_prompt:
+                trigger_input["query"] = s.zero_shot_prompt
             await self.send(
                 "/internal/trigger",
                 {

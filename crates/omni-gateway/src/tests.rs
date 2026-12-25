@@ -1862,8 +1862,8 @@ async fn stream_trigger_deduplicates_in_flight_and_multiplex_proxies() {
                         .collect();
                     let mut out = Vec::new();
                     for sid in ids {
-                        let meta = json!({"id": sid, "running": true, "video_fps": 12.0})
-                            .to_string();
+                        let meta =
+                            json!({"id": sid, "running": true, "video_fps": 12.0}).to_string();
                         out.push(2u8);
                         out.extend_from_slice(&(sid.len() as u16).to_be_bytes());
                         out.extend_from_slice(&(meta.len() as u32).to_be_bytes());
@@ -2001,4 +2001,227 @@ async fn stream_trigger_deduplicates_in_flight_and_multiplex_proxies() {
         .unwrap();
     assert_eq!(r3["ok"], true);
     assert!(r3.get("skipped").is_none());
+}
+
+#[tokio::test]
+async fn alerts_evidence_semantic_search_flywheel_negative_memory_and_zero_shot() {
+    let seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_c = seen_prompts.clone();
+    let call_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let idx_c = call_idx.clone();
+
+    let worker = serve(
+        Router::new()
+            .route(
+                "/crop",
+                post(|| async { Json(json!({"image": "AQIDBA=="})) }),
+            )
+            .route(
+                "/chat",
+                post(move |Json(body): Json<Value>| {
+                    let seen_c = seen_c.clone();
+                    let idx_c = idx_c.clone();
+                    async move {
+                        let txt = body["messages"][0]["content"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        seen_c.lock().unwrap().push(txt);
+                        let n = idx_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 0 {
+                            Json(json!({
+                                "text": "{\"confirmed\": false, \"description\": \"东门绿化带树影晃动误检\", \"reason\": \"风吹树影非人员入侵\", \"risk_level\": \"low\", \"confidence\": 0.92}",
+                                "input_tokens": 120,
+                                "output_tokens": 40
+                            }))
+                        } else {
+                            Json(json!({
+                                "text": "{\"confirmed\": true, \"description\": \"车间通道发现未戴安全帽人员\", \"reason\": \"清晰可见头部无安全帽\", \"risk_level\": \"high\", \"confidence\": 0.96}",
+                                "input_tokens": 130,
+                                "output_tokens": 45
+                            }))
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_alert", "url": worker, "seen": now(), "capabilities": ["ollama", "onnx", "mock"]}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "pipelines",
+            &json!({
+                "id": "review_pipe",
+                "name": "复核测试",
+                "nodes": [
+                    {"id": "0", "type": "input"},
+                    {"id": "1", "type": "roi_crop", "max_crops": 2, "pad_ratio": 0.15, "keep_full_image": true},
+                    {"id": "2", "type": "vlm_analyze", "model": "ollama-qwen3-vl", "prompt": "复核画面异常"}
+                ],
+                "edges": [
+                    {"source": "0", "target": "1"},
+                    {"source": "1", "target": "2"}
+                ]
+            }),
+        )
+        .unwrap();
+
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Run pipeline #1 (VLM filters false positive + saves full/crop/strip evidence + auto hard negative)
+    let r1 = app
+        .run(
+            "review_pipe",
+            json!({
+                "stream_id": "cam_east",
+                "stream_name": "东门通道",
+                "algorithm_id": "yolo-industrial",
+                "score": 0.62,
+                "image": "AQIDBA==",
+                "keyframes_strip": "AQIDBA==",
+                "detections": [{"label": "person", "score": 0.62, "box": [10, 20, 80, 120]}]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let alert_id_1 = r1["alert_id"].as_str().unwrap().to_owned();
+    assert_eq!(r1["triage_result"], "filtered");
+    let full_url = r1["evidence"]["full"].as_str().unwrap();
+    let strip_url = r1["evidence"]["strip"].as_str().unwrap();
+    assert!(r1["evidence"]["crops"].as_array().unwrap().len() == 1);
+
+    // Fetch saved evidence image with auth
+    let ev_resp = client
+        .get(format!("{base}{full_url}"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ev_resp.status(), StatusCode::OK);
+    assert_eq!(ev_resp.bytes().await.unwrap().as_ref(), &[1u8, 2, 3, 4]);
+    let strip_resp = client
+        .get(format!("{base}{strip_url}"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(strip_resp.status(), StatusCode::OK);
+
+    // 2. Human triage marks alert_1 as false_positive with custom negative memory rule
+    let triaged: Value = client
+        .post(format!("{base}/api/v1/alerts/{alert_id_1}/triage"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "verdict": "false_positive",
+            "note": "东门右下角广告牌人形图案不是真实人员",
+            "add_to_negative_memory": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(triaged["status"], "false_positive");
+
+    // 3. Run pipeline #2 on same stream -> negative memory must be injected into VLM prompt!
+    let r2 = app
+        .run(
+            "review_pipe",
+            json!({
+                "stream_id": "cam_east",
+                "stream_name": "东门通道",
+                "algorithm_id": "yolo-industrial",
+                "score": 0.78,
+                "image": "AQIDBA==",
+                "detections": [{"label": "no_helmet", "score": 0.78, "box": [15, 25, 90, 140]}]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2["triage_result"], "confirmed");
+    {
+        let prompts = seen_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("历史防误报记忆"));
+        assert!(prompts[1].contains("广告牌人形图案"));
+    }
+
+    // 4. Semantic search ("以文搜告警") finds the helmet alert
+    let search_res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .bearer_auth("admin")
+        .json(&json!({"query": "未戴安全帽"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(search_res["total"].as_u64().unwrap() >= 1);
+    assert_eq!(search_res["items"][0]["id"], r2["alert_id"]);
+
+    // 5. Funnel stats reflect 2 screened, 2 reviewed, 1 filtered (50% reduction)
+    let stats: Value = client
+        .get(format!("{base}/api/v1/alerts/stats"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["vlm_reviewed"], 2);
+    assert_eq!(stats["vlm_filtered"], 1);
+    assert_eq!(stats["false_positive_reduction_rate"], 50.0);
+    assert!(stats["vlm_tokens_total"].as_u64().unwrap() >= 335);
+
+    // 6. Export YOLO, COCO, and VLM JSONL ZIP archives
+    for fmt in ["yolo", "coco", "vlm_jsonl"] {
+        let zip_resp = client
+            .get(format!("{base}/api/v1/flywheel/export?format={fmt}"))
+            .bearer_auth("admin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zip_resp.status(), StatusCode::OK);
+        let bytes = zip_resp.bytes().await.unwrap();
+        assert!(
+            bytes.len() > 22 && &bytes[0..4] == b"PK\x03\x04",
+            "invalid zip for {fmt}"
+        );
+    }
+
+    // 7. Create a zero_shot stream without algorithm_id
+    let zs_resp = client
+        .post(format!("{base}/api/v1/streams"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "id": "zs_cam",
+            "name": "消防通道零样本巡检",
+            "url": "synthetic",
+            "detect_mode": "zero_shot",
+            "zero_shot_prompt": "检查消防通道是否堵塞",
+            "pipeline_id": "zero_shot_patrol",
+            "fps": 1,
+            "cooldown": 10,
+            "threshold": 0.5
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zs_resp.status(), StatusCode::OK);
+    let zs_body: Value = zs_resp.json().await.unwrap();
+    assert_eq!(zs_body["detect_mode"], "zero_shot");
+    assert_eq!(zs_body["engine"], "zero_shot");
 }

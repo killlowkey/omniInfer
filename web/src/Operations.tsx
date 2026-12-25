@@ -10,6 +10,7 @@ import {
   Layers,
   Maximize2,
   Pencil,
+  Pentagon,
   Play,
   Plus,
   Radar,
@@ -58,6 +59,7 @@ import {
 } from './ui'
 import { ClusterScaleManager, ClusterStreamsExplorer } from './ClusterPanel'
 import { DevicesPanel } from './DevicesPanel'
+import { RoiEditorModal } from './RoiEditorModal'
 import { Pagination, usePagination } from './Pagination'
 import {
   DEFAULT_OVERLAY_OPTIONS,
@@ -741,17 +743,22 @@ function StreamCard({
   stream,
   paused = false,
   onEdit,
+  onEditRoi,
   onExpand,
 }: {
   stream: Stream
   paused?: boolean
   onEdit: (s: Stream) => void
+  onEditRoi: (s: Stream) => void
   onExpand: (id: string) => void
 }) {
   const { data, refresh, notice } = useConsole()
   const snapshot = useStreamDetections(stream.id, Boolean(stream.running) && !paused)
 
-  const algName = data.algorithms.find((a) => a.id === stream.algorithm_id)?.name ?? stream.algorithm_id
+  const algName =
+    stream.detect_mode === 'zero_shot'
+      ? '零样本 VLM 巡检'
+      : (data.algorithms.find((a) => a.id === stream.algorithm_id)?.name ?? stream.algorithm_id)
   const pipeName = data.pipelines.find((p) => p.id === stream.pipeline_id)?.name ?? stream.pipeline_id
   const metaTitle = `${stream.url} · 采样 ${stream.fps} FPS · 阈值 ${stream.threshold} · 冷却 ${stream.cooldown}s`
 
@@ -787,6 +794,15 @@ function StreamCard({
               {stream.running ? <Square style={{ width: 11, height: 11 }} /> : <Play style={{ width: 11, height: 11 }} />}
               {stream.running ? '停止' : '启动'}
             </Action>
+            <button
+              type="button"
+              className="icon-btn btn-sm ghost"
+              title="区域/屏蔽区/拌线画板"
+              aria-label={`画区域 ${stream.name}`}
+              onClick={() => onEditRoi(stream)}
+            >
+              <Pentagon />
+            </button>
             <button
               type="button"
               className="icon-btn btn-sm ghost"
@@ -929,7 +945,9 @@ export function Streams() {
   const { data, refresh, notice } = useConsole()
   const [tab, setTab] = useState<'live' | 'devices' | 'cluster' | 'events'>('live')
   const [item, edit] = useState<Stream | null>()
+  const [roiStream, setRoiStream] = useState<Stream | null>(null)
   const [urlDraft, setUrlDraft] = useState('synthetic')
+  const [detectModeDraft, setDetectModeDraft] = useState<'small_model' | 'zero_shot'>('small_model')
   const [expandedId, setExpandedId] = useState<string>()
   const [sampleVideos, setSampleVideos] = useState<SampleVideo[]>(FALLBACK_SAMPLE_VIDEOS)
 
@@ -945,6 +963,7 @@ export function Streams() {
 
   function openEditor(target: Stream | null) {
     setUrlDraft(target?.url ?? 'synthetic')
+    setDetectModeDraft(target?.detect_mode === 'zero_shot' ? 'zero_shot' : 'small_model')
     edit(target)
   }
 
@@ -1028,6 +1047,7 @@ export function Streams() {
                 stream={s}
                 paused={expandedId === s.id}
                 onEdit={(target) => openEditor(target)}
+                onEditRoi={(target) => setRoiStream(target)}
                 onExpand={(id) => setExpandedId(id)}
               />
             ))}
@@ -1058,12 +1078,43 @@ export function Streams() {
         <ExpandedStreamModal stream={expandedStream} close={() => setExpandedId(undefined)} />
       )}
 
+      {roiStream && (
+        <RoiEditorModal
+          stream={roiStream}
+          onClose={() => setRoiStream(null)}
+          onSave={async (patch) => {
+            const wasRunning = Boolean(roiStream.running)
+            if (wasRunning) {
+              await request('streams/' + roiStream.id + '/stop', {})
+            }
+            await save('streams', {
+              ...roiStream,
+              running: false,
+              roi: patch.roi ?? undefined,
+              exclude_rois: patch.exclude_rois,
+              tripwire: patch.tripwire,
+            })
+            if (wasRunning) {
+              await request('streams/' + roiStream.id + '/start', {})
+            }
+            refresh()
+            notice('区域规则已保存并生效', 'success')
+          }}
+        />
+      )}
+
       {item !== undefined && (
         <Modal title={item ? '编辑视频流' : '新建视频流'} close={() => edit(undefined)}>
           <Form
             label="保存"
             cancel={() => edit(undefined)}
             submit={async (f) => {
+              const schedStart = str(f, 'sched_start')
+              const schedEnd = str(f, 'sched_end')
+              const schedule =
+                schedStart && schedEnd
+                  ? [{ days: [1, 2, 3, 4, 5, 6, 7], start: schedStart, end: schedEnd }]
+                  : []
               await save('streams', {
                 ...(item
                   ? {
@@ -1075,18 +1126,25 @@ export function Streams() {
                       transport: item.transport,
                       annotate: item.annotate,
                       roi: item.roi,
+                      exclude_rois: item.exclude_rois,
+                      tripwire: item.tripwire,
                       classes: item.classes,
                       tenant: item.tenant,
                     }
                   : {}),
                 ...identity(f, data.streams, item ?? undefined),
                 url: str(f, 'url'),
-                algorithm_id: str(f, 'algorithm'),
+                detect_mode: detectModeDraft,
+                zero_shot_prompt:
+                  detectModeDraft === 'zero_shot' ? str(f, 'zero_shot_prompt') : undefined,
+                algorithm_id: detectModeDraft === 'zero_shot' ? '' : str(f, 'algorithm'),
                 pipeline_id: str(f, 'pipeline'),
                 fps: Number(f.get('fps')),
                 cooldown: Number(f.get('cooldown')),
                 diff: Number(f.get('diff')),
                 threshold: Number(f.get('threshold')),
+                min_dwell_sec: Number(f.get('min_dwell_sec') || 0),
+                schedule,
               })
               refresh()
               edit(undefined)
@@ -1094,6 +1152,18 @@ export function Streams() {
             }}
           >
             <Identity item={item ?? undefined} idPlaceholder="gate-cam-01" />
+            <label>
+              <span>分析模式</span>
+              <select
+                value={detectModeDraft}
+                onChange={(e) =>
+                  setDetectModeDraft(e.target.value as 'small_model' | 'zero_shot')
+                }
+              >
+                <option value="small_model">大小模型协同（高速小模型初筛 + VLM 复核）</option>
+                <option value="zero_shot">零样本自然语言巡检（无需小模型，定时/帧差直达 VLM）</option>
+              </select>
+            </label>
             <label>
               <div className="row-between">
                 <span>视频流地址</span>
@@ -1125,16 +1195,38 @@ export function Streams() {
                 placeholder="rtsp://...、onvif://...、gb28181://... 或 sample://..."
               />
             </label>
-            <div className="pair">
+            {detectModeDraft === 'zero_shot' && (
               <label>
-                <span>检测算法</span>
-                <select name="algorithm" required defaultValue={item?.algorithm_id ?? 'detector'}>
-                  <Options items={data.algorithms} />
-                </select>
+                <span>零样本自然语言检测规则</span>
+                <input
+                  name="zero_shot_prompt"
+                  defaultValue={
+                    item?.zero_shot_prompt ??
+                    '检查画面是否存在消防通道堵塞、违规堆放或异常人员聚集'
+                  }
+                  placeholder="输入自然语言规则，直接由 VLM 巡检判定"
+                />
               </label>
+            )}
+            <div className="pair">
+              {detectModeDraft !== 'zero_shot' && (
+                <label>
+                  <span>检测算法</span>
+                  <select name="algorithm" required defaultValue={item?.algorithm_id ?? 'detector'}>
+                    <Options items={data.algorithms} />
+                  </select>
+                </label>
+              )}
               <label>
                 <span>联动流程</span>
-                <select name="pipeline" required defaultValue={item?.pipeline_id ?? 'security'}>
+                <select
+                  name="pipeline"
+                  required
+                  defaultValue={
+                    item?.pipeline_id ??
+                    (detectModeDraft === 'zero_shot' ? 'zero_shot_patrol' : 'tiered_triage')
+                  }
+                >
                   <Options items={data.pipelines} />
                 </select>
               </label>
@@ -1169,7 +1261,7 @@ export function Streams() {
                   min="0"
                   max="1"
                   step="any"
-                  defaultValue={item?.threshold ?? 0.5}
+                  defaultValue={item?.threshold ?? 0.35}
                   required
                 />
               </label>
@@ -1182,6 +1274,32 @@ export function Streams() {
                   max="1"
                   step="any"
                   defaultValue={item?.diff ?? 0.02}
+                />
+              </label>
+              <label>
+                <span>最短停留触发（秒）</span>
+                <input
+                  name="min_dwell_sec"
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  defaultValue={item?.min_dwell_sec ?? 0}
+                />
+              </label>
+              <label>
+                <span>布防开始时间（留空全天）</span>
+                <input
+                  name="sched_start"
+                  type="time"
+                  defaultValue={item?.schedule?.[0]?.start ?? ''}
+                />
+              </label>
+              <label>
+                <span>布防结束时间（支持跨夜）</span>
+                <input
+                  name="sched_end"
+                  type="time"
+                  defaultValue={item?.schedule?.[0]?.end ?? ''}
                 />
               </label>
             </div>

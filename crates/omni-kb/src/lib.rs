@@ -183,11 +183,12 @@ impl VectorStore for SqliteHybridVectorStore {
         self.0.with(|db| {
             let tx = db.transaction()?;
             ensure!(
-                tx.query_row(
-                    "SELECT count(*) FROM resources WHERE kind='knowledge-bases' AND id=?",
-                    [kb],
-                    |r| r.get::<_, usize>(0)
-                )? == 1,
+                kb == "__alerts__"
+                    || tx.query_row(
+                        "SELECT count(*) FROM resources WHERE kind='knowledge-bases' AND id=?",
+                        [kb],
+                        |r| r.get::<_, usize>(0)
+                    )? == 1,
                 "missing knowledge base"
             );
             {
