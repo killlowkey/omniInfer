@@ -443,10 +443,23 @@ def decode(image: str) -> np.ndarray:
 
 
 def encode(frame: np.ndarray, quality: int = 86) -> str:
-    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     if not ok:
         raise ValueError("JPEG encoding failed")
     return base64.b64encode(buf).decode()
+
+
+def extract_frame(data: Data, *, required: bool = True) -> np.ndarray | None:
+    """Zero-copy fast path for in-process stream frames; falls back to Base64 decode."""
+    raw_frame = data.get("_frame")
+    if isinstance(raw_frame, np.ndarray):
+        return raw_frame
+    image = data.get("image")
+    if isinstance(image, str) and image.strip():
+        return decode(image)
+    if required:
+        raise ValueError("image is required")
+    return None
 
 
 def _iou(a: list[float], b: list[float]) -> float:
@@ -882,8 +895,12 @@ class OnnxEngine(InferenceEngine):
         self.active_providers = list(self.session.get_providers())
         meta_map = self.session.get_modelmeta().custom_metadata_map
         self.embedded_names = _parse_embedded_names(meta_map.get("names"))
-        inp_type = str(getattr(self.session.get_inputs()[0], "type", "")).lower()
+        inp_meta = self.session.get_inputs()[0]
+        inp_type = str(getattr(inp_meta, "type", "")).lower()
         self._input_type = inp_type
+        self._input_name: str = str(inp_meta.name)
+        self._input_h, self._input_w = self._input_hw(inp_meta)
+        self._batch_dim: Any = inp_meta.shape[0]
         if "float16" in inp_type:
             self.actual_precision = "fp16"
         elif "int8" in inp_type or "uint8" in inp_type:
@@ -989,18 +1006,14 @@ class OnnxEngine(InferenceEngine):
 
     def infer(self, data: Data) -> Data:
         t0 = time.perf_counter()
-        image = data.get("image")
-        if not isinstance(image, str) or not image.strip():
-            raise ValueError("image is required")
-        frame = decode(image)
-        with self.lock:
-            sess = self._require_session()
-            meta = sess.get_inputs()[0]
-            ih, iw = self._input_hw(meta)
-            padded, scale, pad_x, pad_y = _letterbox(frame, iw, ih)
-            rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-            batch = self._prepare_tensor(rgb)[None]
-            raw_out = sess.run(None, {meta.name: batch})[0]
+        frame = extract_frame(data, required=True)
+        assert frame is not None
+        # Preprocess completely outside any lock so concurrent streams scale across CPU cores.
+        padded, scale, pad_x, pad_y = _letterbox(frame, self._input_w, self._input_h)
+        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+        batch = self._prepare_tensor(rgb)[None]
+        sess = self._require_session()
+        raw_out = sess.run(None, {self._input_name: batch})[0]
         latency_ms = (time.perf_counter() - t0) * 1000.0
         roi = data.get("roi") or self.spec.roi
         classes = data.get("classes") or self.spec.classes
@@ -1022,31 +1035,27 @@ class OnnxEngine(InferenceEngine):
     def infer_batch(self, items: list[Data]) -> list[Data]:
         if len(items) <= 1:
             return [self.infer(items[0])] if items else []
-        with self.lock:
-            sess = self._require_session()
-            meta = sess.get_inputs()[0]
-            ih, iw = self._input_hw(meta)
-            batch_dim = meta.shape[0]
-            # Only run true tensor batching when dynamic batch or exact static match
-            if isinstance(batch_dim, int) and batch_dim != len(items):
-                return [self.infer(item) for item in items]
+        sess = self._require_session()
+        # Only run true tensor batching when dynamic batch or exact static match
+        if isinstance(self._batch_dim, int) and self._batch_dim != len(items):
+            return [self.infer(item) for item in items]
 
-            t0 = time.perf_counter()
-            frames: list[np.ndarray] = []
-            transforms: list[tuple[float, int, int]] = []
-            tensors: list[np.ndarray] = []
-            for item in items:
-                img = item.get("image")
-                if not isinstance(img, str) or not img.strip():
-                    raise ValueError("image is required")
-                frame = decode(img)
-                padded, scale, pad_x, pad_y = _letterbox(frame, iw, ih)
-                rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-                frames.append(frame)
-                transforms.append((scale, pad_x, pad_y))
-                tensors.append(self._prepare_tensor(rgb))
-            batch = np.stack(tensors, axis=0)
-            raw_out = np.asarray(sess.run(None, {meta.name: batch})[0])
+        t0 = time.perf_counter()
+        frames: list[np.ndarray] = []
+        transforms: list[tuple[float, int, int]] = []
+        tensors: list[np.ndarray] = []
+        for item in items:
+            frame = extract_frame(item, required=True)
+            assert frame is not None
+            padded, scale, pad_x, pad_y = _letterbox(
+                frame, self._input_w, self._input_h
+            )
+            rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+            frames.append(frame)
+            transforms.append((scale, pad_x, pad_y))
+            tensors.append(self._prepare_tensor(rgb))
+        batch = np.stack(tensors, axis=0)
+        raw_out = np.asarray(sess.run(None, {self._input_name: batch})[0])
         per_ms = ((time.perf_counter() - t0) * 1000.0) / len(items)
         results: list[Data] = []
         for idx, item in enumerate(items):
@@ -1113,10 +1122,8 @@ class OpenCvDnnEngine(InferenceEngine):
 
     def infer(self, data: Data) -> Data:
         t0 = time.perf_counter()
-        image = data.get("image")
-        if not isinstance(image, str) or not image.strip():
-            raise ValueError("image is required")
-        frame = decode(image)
+        frame = extract_frame(data, required=True)
+        assert frame is not None
         h, w = frame.shape[:2]
         padded, scale, pad_x, pad_y = _letterbox(frame, self.input_w, self.input_h)
         blob = cv2.dnn.blobFromImage(
@@ -1276,10 +1283,8 @@ class UltralyticsEngine(InferenceEngine):
 
     def infer(self, data: Data) -> Data:
         t0 = time.perf_counter()
-        image = data.get("image")
-        if not isinstance(image, str) or not image.strip():
-            raise ValueError("image is required")
-        frame = decode(image)
+        frame = extract_frame(data, required=True)
+        assert frame is not None
         h, w = frame.shape[:2]
         conf = _resolve_threshold(data, self.spec)
         iou = self.spec.iou_threshold if self.spec.iou_threshold is not None else 0.45
@@ -1522,7 +1527,7 @@ class HttpEngine(InferenceEngine):
 
 class MockEngine(InferenceEngine):
     def infer(self, data: Data) -> Data:
-        decoded = decode(data["image"]) if data.get("image") else None
+        decoded = extract_frame(data, required=False)
         h, w = decoded.shape[:2] if decoded is not None else (240, 320)
         detections: list[Data] = [
             {
@@ -1782,14 +1787,28 @@ class Registry:
                 result.score = min(result.score, max_remaining)
         return result.model_dump(mode="json")
 
+    @staticmethod
+    def _prepare_engine_input(spec: AlgorithmSpec, data: Data) -> Data:
+        if (
+            isinstance(data.get("_frame"), np.ndarray)
+            and spec.engine in ("http", "triton", "plugin")
+            and not data.get("image")
+        ):
+            copy = {k: v for k, v in data.items() if k != "_frame"}
+            copy["image"] = encode(data["_frame"])
+            return copy
+        return data
+
     def infer(self, spec: AlgorithmSpec, data: Data) -> Data:
-        return self._validate_result(spec, data, self.get(spec).infer(data))
+        prepared = self._prepare_engine_input(spec, data)
+        return self._validate_result(spec, prepared, self.get(spec).infer(prepared))
 
     def infer_batch(self, spec: AlgorithmSpec, items: list[Data]) -> list[Data]:
-        raw_results = self.get(spec).infer_batch(items)
+        prepared = [self._prepare_engine_input(spec, item) for item in items]
+        raw_results = self.get(spec).infer_batch(prepared)
         return [
             self._validate_result(spec, item, raw)
-            for item, raw in zip(items, raw_results, strict=True)
+            for item, raw in zip(prepared, raw_results, strict=True)
         ]
 
     def unload(self, key: str) -> None:

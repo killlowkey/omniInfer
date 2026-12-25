@@ -36,6 +36,7 @@ pub(crate) fn default_gb_config() -> Value {
     json!({
         "id": GB28181_META_ID,
         "enabled": false,
+        "ingress_node_id": "",
         "sip_id": "34020000002000000001",
         "sip_domain": "3402000000",
         "listen_host": "0.0.0.0",
@@ -105,12 +106,52 @@ fn validate_gb_id(id_str: &str) -> anyhow::Result<()> {
 }
 
 fn find_device_by_gb_id(app: &App, gb_id: &str) -> anyhow::Result<Option<Value>> {
-    for d in app.db.list("devices")? {
-        if d["protocol"].as_str() == Some("gb28181") && d["gb_device_id"].as_str() == Some(gb_id) {
+    for d in app.db.find_by_json_eq("devices", "gb_device_id", gb_id)? {
+        if d["protocol"].as_str() == Some("gb28181") {
             return Ok(Some(d));
         }
     }
     Ok(None)
+}
+
+/// Passively merges live GB28181 device status carried in worker heartbeats.
+pub(crate) fn merge_heartbeat_gb_devices(app: &App, node_id: &str, live_devs: &[Value]) {
+    for ld in live_devs {
+        let Some(gb_id) = ld["gb_device_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Ok(existing) = find_device_by_gb_id(app, gb_id) else {
+            continue;
+        };
+        let mut record = existing.unwrap_or_else(|| {
+            json!({
+                "id": format!("gb-{}", sanitize_slug_part(gb_id)),
+                "name": ld["name"].as_str().unwrap_or(gb_id),
+                "protocol": "gb28181",
+                "gb_device_id": gb_id,
+                "transport": ld["transport"].as_str().unwrap_or("udp"),
+                "region": "默认园区",
+                "channels": [],
+                "created": now(),
+            })
+        });
+        record["ip"] = ld["ip"].clone();
+        record["port"] = ld["port"].clone();
+        record["status"] = ld["status"].clone();
+        record["last_seen"] = ld["last_seen"].clone();
+        record["node_id"] = json!(node_id);
+        if ld["channels"].as_array().is_some_and(|a| !a.is_empty()) {
+            record["channels"] = ld["channels"].clone();
+        }
+        for k in ["manufacturer", "model", "firmware"] {
+            if record[k].as_str().unwrap_or("").is_empty()
+                && let Some(s) = ld[k].as_str().filter(|s| !s.is_empty())
+            {
+                record[k] = json!(s);
+            }
+        }
+        let _ = app.db.put("devices", &record);
+    }
 }
 
 /// Resolves private device source_config and optional preferred worker node when starting a stream.
@@ -235,67 +276,7 @@ pub(crate) fn resolve_stream_source(
 }
 
 pub async fn list(State(app): State<App>) -> Api {
-    let mut rows = app.db.list("devices")?;
-    // Best-effort merge of live GB28181 registrations from live workers
-    if let Ok(workers) = live_workers(&app) {
-        for node in workers {
-            let Ok(resp) = app.get(&node, "/devices/gb28181/status").await else {
-                continue;
-            };
-            let Ok(body) = resp.json::<Value>().await else {
-                continue;
-            };
-            let Some(live_devs) = body["devices"].as_array() else {
-                continue;
-            };
-            let nid = node["id"].as_str().unwrap_or("local");
-            for ld in live_devs {
-                let Some(gb_id) = ld["gb_device_id"].as_str() else {
-                    continue;
-                };
-                if let Some(existing) = rows.iter_mut().find(|r| {
-                    r["protocol"].as_str() == Some("gb28181")
-                        && r["gb_device_id"].as_str() == Some(gb_id)
-                }) {
-                    existing["ip"] = ld["ip"].clone();
-                    existing["port"] = ld["port"].clone();
-                    existing["status"] = ld["status"].clone();
-                    existing["last_seen"] = ld["last_seen"].clone();
-                    existing["node_id"] = json!(nid);
-                    if ld["channels"].as_array().is_some_and(|a| !a.is_empty()) {
-                        existing["channels"] = ld["channels"].clone();
-                    }
-                    if existing["manufacturer"].as_str().unwrap_or("").is_empty() {
-                        existing["manufacturer"] = ld["manufacturer"].clone();
-                    }
-                    if existing["model"].as_str().unwrap_or("").is_empty() {
-                        existing["model"] = ld["model"].clone();
-                    }
-                } else {
-                    let dev = json!({
-                        "id": format!("gb-{}", sanitize_slug_part(gb_id)),
-                        "name": ld["name"].as_str().unwrap_or(gb_id),
-                        "protocol": "gb28181",
-                        "gb_device_id": gb_id,
-                        "ip": ld["ip"],
-                        "port": ld["port"],
-                        "transport": ld["transport"].as_str().unwrap_or("udp"),
-                        "status": ld["status"].as_str().unwrap_or("online"),
-                        "manufacturer": ld["manufacturer"].as_str().unwrap_or(""),
-                        "model": ld["model"].as_str().unwrap_or(""),
-                        "firmware": ld["firmware"].as_str().unwrap_or(""),
-                        "channels": ld["channels"].clone(),
-                        "region": "默认园区",
-                        "node_id": nid,
-                        "last_seen": ld["last_seen"],
-                        "created": now(),
-                    });
-                    let _ = app.db.put("devices", &dev);
-                    rows.push(dev);
-                }
-            }
-        }
-    }
+    let rows = app.db.list("devices")?;
     let redacted = rows.into_iter().map(redact_device).collect::<Vec<_>>();
     Ok(Json(json!(redacted)))
 }
@@ -423,8 +404,8 @@ pub async fn upsert(State(app): State<App>, Json(mut v): Json<Value>) -> Api {
 }
 
 pub async fn remove(State(app): State<App>, Path(key): Path<String>) -> Api {
-    for s in app.db.list("streams")? {
-        if s["running"] == true && s["device_id"].as_str() == Some(key.as_str()) {
+    for s in app.db.find_by_json_eq("streams", "device_id", &key)? {
+        if s["running"] == true {
             return Err(
                 anyhow::anyhow!("stop streams bound to this device before deleting").into(),
             );
@@ -816,9 +797,13 @@ pub async fn bind_channels(
 
 pub async fn get_gb28181_config(State(app): State<App>) -> Api {
     let cfg = get_gb_config_raw(&app);
+    let preferred = cfg["ingress_node_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let mut runtime = Value::Null;
     let mut sessions = json!([]);
-    if let Ok(node) = pick_worker(&app, None)
+    if let Ok(node) = pick_worker(&app, preferred)
         && let Ok(resp) = app.get(&node, "/devices/gb28181/status").await
         && let Ok(body) = resp.json::<Value>().await
     {
@@ -840,6 +825,15 @@ pub async fn update_gb28181_config(State(app): State<App>, Json(body): Json<Valu
     let enabled = body["enabled"]
         .as_bool()
         .unwrap_or_else(|| old["enabled"].as_bool().unwrap_or(false));
+    let ingress_node_id = body
+        .get("ingress_node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_else(|| old["ingress_node_id"].as_str().unwrap_or(""))
+        .to_owned();
+    if !ingress_node_id.is_empty() {
+        admin::validate_slug(&ingress_node_id)?;
+    }
     let sip_id = body["sip_id"]
         .as_str()
         .map(str::trim)
@@ -897,6 +891,7 @@ pub async fn update_gb28181_config(State(app): State<App>, Json(body): Json<Valu
     let cfg = json!({
         "id": GB28181_META_ID,
         "enabled": enabled,
+        "ingress_node_id": ingress_node_id,
         "sip_id": sip_id,
         "sip_domain": sip_domain,
         "listen_host": listen_host,
@@ -911,12 +906,18 @@ pub async fn update_gb28181_config(State(app): State<App>, Json(body): Json<Valu
 
     let mut last_runtime = Value::Null;
     for node in live_workers(&app)? {
+        let nid = node["id"].as_str().unwrap_or("");
+        let mut node_cfg = cfg.clone();
+        let is_target = ingress_node_id.is_empty() || ingress_node_id == nid;
+        if !is_target {
+            node_cfg["enabled"] = json!(false);
+        }
         let base = field(&node, "url")?.trim_end_matches('/');
         let resp = app
             .client
             .put(format!("{base}/devices/gb28181/config"))
             .bearer_auth(&app.worker)
-            .json(&cfg)
+            .json(&node_cfg)
             .send()
             .await
             .map_err(|e| Error::upstream(e.without_url().into()))?;
@@ -931,7 +932,9 @@ pub async fn update_gb28181_config(State(app): State<App>, Json(body): Json<Valu
             .json::<Value>()
             .await
             .map_err(|e| Error::upstream(e.into()))?;
-        last_runtime = parsed["status"].clone();
+        if is_target || last_runtime.is_null() {
+            last_runtime = parsed["status"].clone();
+        }
     }
 
     Ok(Json(json!({
@@ -987,7 +990,6 @@ pub async fn device_event(State(app): State<App>, Json(body): Json<Value>) -> Ap
         "data": body,
     });
     let _ = app.db.put("events", &evt);
-    let _ = app.db.prune("events", 500);
     let _ = app.events.send(evt);
 
     Ok(Json(json!({"ok": true})))

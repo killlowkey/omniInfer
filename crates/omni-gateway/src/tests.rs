@@ -1153,3 +1153,184 @@ async fn bugfix_regressions_fallback_device_edit_prune_and_scheduler() {
     app.db.prune("deliveries", 1).unwrap();
     assert!(app.db.get("deliveries", "d1").is_ok());
 }
+
+#[tokio::test]
+async fn reconciler_artifacts_bootstrap_and_gb28181_ingress_affinity() {
+    let starts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let starts_ref = starts.clone();
+    let worker = serve(
+        Router::new()
+            .route(
+                "/streams/start",
+                post(move |Json(v): Json<Value>| {
+                    let s = starts_ref.clone();
+                    async move {
+                        if let Some(id) = v["id"].as_str() {
+                            s.lock().unwrap().push(id.to_owned());
+                        }
+                        Json(json!({"ok": true}))
+                    }
+                }),
+            )
+            .route(
+                "/artifacts/sync",
+                post(|| async { Json(json!({"ok": true})) }),
+            ),
+    )
+    .await;
+
+    let app = new_app();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Worker heartbeat reports empty active_stream_ids; start a real stream then reconcile
+    client
+        .post(format!("{base}/internal/heartbeat"))
+        .bearer_auth("worker")
+        .json(&json!({
+            "id": "w_rec",
+            "url": worker,
+            "devices": [{"name": "cpu", "kind": "cpu", "free_mb": 1024}],
+            "active_stream_ids": []
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    client
+        .post(format!("{base}/api/v1/streams"))
+        .bearer_auth("admin")
+        .json(&json!({
+            "id": "real-cam-1",
+            "name": "Real Cam",
+            "url": "synthetic",
+            "algorithm_id": "detector",
+            "pipeline_id": "security",
+            "fps": 1.0
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(
+        client
+            .post(format!("{base}/api/v1/streams/real-cam-1/start"))
+            .bearer_auth("admin")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(starts.lock().unwrap().len(), 1);
+
+    // Worker restarted -> active_stream_ids is still [] -> reconciler recovers it!
+    let rec = app.reconcile_streams().await;
+    assert_eq!(rec.checked, 1);
+    assert_eq!(rec.recovered, 1);
+    assert_eq!(starts.lock().unwrap().len(), 2);
+
+    // Worker goes offline -> reconciler stops stale stream
+    let mut stale_node = app.db.get("nodes", "w_rec").unwrap();
+    stale_node["seen"] = json!(1);
+    app.db.put("nodes", &stale_node).unwrap();
+    let rec2 = app.reconcile_streams().await;
+    assert_eq!(rec2.stopped_stale, 1);
+    assert_eq!(app.db.get("streams", "real-cam-1").unwrap()["running"], false);
+
+    // 2. Pull-based artifact store: upload weight -> manifest + internal download match bytes
+    let payload = b"ONNX-BINARY-PAYLOAD-1234567890".to_vec();
+    let up: Value = client
+        .post(format!("{base}/api/v1/weights?name=pull_test.onnx"))
+        .bearer_auth("admin")
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(up["size"], payload.len());
+    assert!(up["sha256"].as_str().is_some_and(|s| s.len() == 64));
+
+    let manifest: Value = client
+        .get(format!("{base}/internal/artifacts/manifest"))
+        .bearer_auth("worker")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(manifest["version"].as_u64().unwrap() >= 2);
+    assert!(
+        manifest["weights"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["name"] == "pull_test.onnx")
+    );
+
+    let dl = client
+        .get(format!("{base}/internal/artifacts/weights/pull_test.onnx"))
+        .bearer_auth("worker")
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(dl.as_ref(), payload.as_slice());
+
+    // 3. Single-request /api/v1/bootstrap returns counts, metrics, and artifact_version
+    let boot: Value = client
+        .get(format!("{base}/api/v1/bootstrap"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(boot["counts"]["models"].as_u64().unwrap() >= 2);
+    assert!(boot["artifact_version"].as_u64().unwrap() >= 2);
+
+    // 4. GB28181 ingress_node_id restricts enabled=true to designated worker only
+    app.db
+        .put(
+            "meta",
+            &json!({
+                "id": "gb28181_config",
+                "enabled": true,
+                "ingress_node_id": "sip-gw-1",
+                "sip_id": "34020000002000000001",
+                "sip_domain": "3402000000",
+                "listen_host": "0.0.0.0",
+                "listen_port": 5060
+            }),
+        )
+        .unwrap();
+    let hb_other: Value = client
+        .post(format!("{base}/internal/heartbeat"))
+        .bearer_auth("worker")
+        .json(&json!({"id":"gpu-worker-2","url":worker,"devices":[]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hb_other["gb28181_config"]["enabled"], false);
+    let hb_ingress: Value = client
+        .post(format!("{base}/internal/heartbeat"))
+        .bearer_auth("worker")
+        .json(&json!({"id":"sip-gw-1","url":worker,"devices":[]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hb_ingress["gb28181_config"]["enabled"], true);
+}

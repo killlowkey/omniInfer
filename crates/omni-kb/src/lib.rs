@@ -1,6 +1,6 @@
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use omni_storage::Sqlite;
-use rusqlite::params;
+use rusqlite::{params, types::ValueRef};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +44,7 @@ impl Chunker for Paragraphs {
         Ok(out)
     }
 }
+
 // Keep words and adjacent CJK pairs so FTS5 can match Chinese without a system tokenizer.
 fn terms(input: &str) -> Vec<String> {
     let mut out = vec![];
@@ -70,6 +71,7 @@ fn terms(input: &str) -> Vec<String> {
     }
     out
 }
+
 pub fn local_vector(s: &str) -> Vec<f32> {
     let mut v = vec![0f32; 512];
     for token in terms(s) {
@@ -80,10 +82,45 @@ pub fn local_vector(s: &str) -> Vec<f32> {
     }
     v
 }
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() / (norm(a) * norm(b)).max(f32::EPSILON)
+
+fn encode_vector_blob(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
 }
+
+fn decode_vector_value(val: ValueRef<'_>) -> Result<Vec<f32>> {
+    match val {
+        ValueRef::Blob(bytes) => {
+            ensure!(bytes.len() % 4 == 0, "corrupt binary vector");
+            let mut out = Vec::with_capacity(bytes.len() / 4);
+            for chunk in bytes.chunks_exact(4) {
+                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            Ok(out)
+        }
+        ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes)?;
+            Ok(serde_json::from_str::<Vec<f32>>(s)?)
+        }
+        _ => bail!("invalid vector column type"),
+    }
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    dot / (na.sqrt() * nb.sqrt()).max(f32::EPSILON)
+}
+
 pub trait VectorStore {
     fn add(
         &self,
@@ -98,12 +135,19 @@ pub trait VectorStore {
     fn documents(&self, kb: &str) -> Result<Vec<Value>>;
     fn delete_document(&self, kb: &str, doc: &str) -> Result<usize>;
 }
+
 pub struct SqliteHybridVectorStore(pub Sqlite);
+
 fn item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    Ok(
-        json!({"id":r.get::<_,i64>(0)?,"document":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"index":r.get::<_,usize>(3)?,"content":r.get::<_,String>(4)?}),
-    )
+    Ok(json!({
+        "id": r.get::<_, i64>(0)?,
+        "document": r.get::<_, String>(1)?,
+        "title": r.get::<_, String>(2)?,
+        "index": r.get::<_, usize>(3)?,
+        "content": r.get::<_, String>(4)?,
+    }))
 }
+
 impl VectorStore for SqliteHybridVectorStore {
     fn add(
         &self,
@@ -121,18 +165,48 @@ impl VectorStore for SqliteHybridVectorStore {
                     .all(|v| !v.is_empty() && v.len() == vectors[0].len()),
             "invalid embeddings"
         );
-        self.0.with(|db|{
- let tx=db.transaction()?;
- ensure!(tx.query_row("SELECT count(*) FROM resources WHERE kind='knowledge-bases' AND id=?",[kb],|r|r.get::<_,usize>(0))?==1,"missing knowledge base");
- for (i,(chunk,vector)) in chunks.iter().zip(vectors).enumerate(){
- tx.execute("INSERT INTO kb_chunks(kb,document,title,ordinal,content,vector) VALUES(?,?,?,?,?,?)",params![kb,doc,title,i,chunk,serde_json::to_string(vector)?])?;
- tx.execute("INSERT INTO kb_fts(rowid,terms) VALUES(?,?)",params![tx.last_insert_rowid(),terms(&format!("{title} {chunk}")).join(" ")])?;
- }
- tx.commit()?;Ok(())
- })
-    }
-    fn chunks(&self, kb: &str) -> Result<Vec<Value>> {
+        // Pre-encode blobs and FTS terms before acquiring the writer lock.
+        let prepared: Vec<(usize, &str, Vec<u8>, String)> = chunks
+            .iter()
+            .zip(vectors)
+            .enumerate()
+            .map(|(i, (chunk, vector))| {
+                (
+                    i,
+                    chunk.as_str(),
+                    encode_vector_blob(vector),
+                    terms(&format!("{title} {chunk}")).join(" "),
+                )
+            })
+            .collect();
+
         self.0.with(|db| {
+            let tx = db.transaction()?;
+            ensure!(
+                tx.query_row(
+                    "SELECT count(*) FROM resources WHERE kind='knowledge-bases' AND id=?",
+                    [kb],
+                    |r| r.get::<_, usize>(0)
+                )? == 1,
+                "missing knowledge base"
+            );
+            {
+                let mut ins_chunk = tx.prepare(
+                    "INSERT INTO kb_chunks(kb,document,title,ordinal,content,vector) VALUES(?,?,?,?,?,?)",
+                )?;
+                let mut ins_fts = tx.prepare("INSERT INTO kb_fts(rowid,terms) VALUES(?,?)")?;
+                for (i, chunk, blob, fts_terms) in &prepared {
+                    ins_chunk.execute(params![kb, doc, title, *i, *chunk, blob.as_slice()])?;
+                    ins_fts.execute(params![tx.last_insert_rowid(), fts_terms])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    fn chunks(&self, kb: &str) -> Result<Vec<Value>> {
+        self.0.with_read(|db| {
             let mut stmt = db.prepare(
                 "SELECT id,document,title,ordinal,content FROM kb_chunks WHERE kb=? ORDER BY id",
             )?;
@@ -141,8 +215,9 @@ impl VectorStore for SqliteHybridVectorStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
+
     fn documents(&self, kb: &str) -> Result<Vec<Value>> {
-        self.0.with(|db| {
+        self.0.with_read(|db| {
             let mut stmt = db.prepare(
                 "SELECT document,title,content FROM kb_chunks WHERE kb=? ORDER BY id ASC",
             )?;
@@ -184,6 +259,7 @@ impl VectorStore for SqliteHybridVectorStore {
                 .collect())
         })
     }
+
     fn delete_document(&self, kb: &str, doc: &str) -> Result<usize> {
         self.0.with(|db| {
             let removed = db.execute(
@@ -193,6 +269,7 @@ impl VectorStore for SqliteHybridVectorStore {
             Ok(removed)
         })
     }
+
     fn search(&self, kb: &str, query: &str, vector: &[f32], limit: usize) -> Result<Vec<Value>> {
         let expr = terms(query)
             .into_iter()
@@ -202,30 +279,68 @@ impl VectorStore for SqliteHybridVectorStore {
             .into_iter()
             .collect::<Vec<_>>()
             .join(" OR ");
-        self.0.with(|db|{
- let mut ranks=BTreeMap::<i64,f64>::new();
- if !expr.is_empty(){
- let mut stmt=db.prepare("SELECT c.id FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid WHERE kb_fts MATCH ? AND c.kb=? ORDER BY bm25(kb_fts) LIMIT 100")?;
- for(i,r) in stmt.query_map([&expr,kb],|r|r.get::<_,i64>(0))?.enumerate(){ranks.insert(r?,1./(61.+i as f64));}
- }
- let mut stmt=db.prepare("SELECT id,vector FROM kb_chunks WHERE kb=?")?;
- let mut sims=vec![];
- for row in stmt.query_map([kb],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?{
- let(id,raw)=row?;let v:Vec<f32>=serde_json::from_str(&raw)?;
- ensure!(vector.len()==v.len(),"embedding dimensions changed");
- let sim=cosine(&v,vector);if sim>0.{sims.push((id,sim));}
- }
- sims.sort_by(|a,b|b.1.total_cmp(&a.1));
- for(i,(id,_)) in sims.into_iter().take(100).enumerate(){*ranks.entry(id).or_default()+=1./(61.+i as f64);}
- let mut hits:Vec<_>=ranks.into_iter().collect();
- hits.sort_by(|a,b|b.1.total_cmp(&a.1));
- let mut stmt=db.prepare("SELECT id,document,title,ordinal,content FROM kb_chunks WHERE id=?")?;
- hits.into_iter().take(limit.min(50)).map(|(id,score)|{
- let mut hit=stmt.query_row([id],item)?;hit["score"]=json!(score);Ok(hit)
- }).collect()
- })
+
+        // Phase 1: fast read-only scan using pooled WAL reader, then immediately release the DB lock.
+        let (fts_ids, raw_vectors) = self.0.with_read(|db| {
+            let mut fts_ids = Vec::<i64>::new();
+            if !expr.is_empty() {
+                let mut stmt = db.prepare(
+                    "SELECT c.id FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid WHERE kb_fts MATCH ? AND c.kb=? ORDER BY bm25(kb_fts) LIMIT 100",
+                )?;
+                for r in stmt.query_map([&expr, kb], |r| r.get::<_, i64>(0))? {
+                    fts_ids.push(r?);
+                }
+            }
+            let mut stmt = db.prepare("SELECT id, vector FROM kb_chunks WHERE kb=?")?;
+            let mut vecs = Vec::<(i64, Vec<f32>)>::new();
+            let mut rows = stmt.query([kb])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let v = decode_vector_value(row.get_ref(1)?)?;
+                vecs.push((id, v));
+            }
+            Ok((fts_ids, vecs))
+        })?;
+
+        // Phase 2: pure CPU cosine similarity + RRF fusion completely outside any database lock.
+        let mut ranks = BTreeMap::<i64, f64>::new();
+        for (i, id) in fts_ids.into_iter().enumerate() {
+            ranks.insert(id, 1. / (61. + i as f64));
+        }
+        let mut sims = Vec::with_capacity(raw_vectors.len());
+        for (id, v) in &raw_vectors {
+            ensure!(vector.len() == v.len(), "embedding dimensions changed");
+            let sim = cosine(v, vector);
+            if sim > 0. {
+                sims.push((*id, sim));
+            }
+        }
+        sims.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (i, (id, _)) in sims.into_iter().take(100).enumerate() {
+            *ranks.entry(id).or_default() += 1. / (61. + i as f64);
+        }
+        let mut hits: Vec<_> = ranks.into_iter().collect();
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+        hits.truncate(limit.min(50));
+        if hits.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Phase 3: fetch only the top-K chunk bodies via pooled reader.
+        self.0.with_read(|db| {
+            let mut stmt =
+                db.prepare("SELECT id,document,title,ordinal,content FROM kb_chunks WHERE id=?")?;
+            hits.into_iter()
+                .map(|(id, score)| {
+                    let mut hit = stmt.query_row([id], item)?;
+                    hit["score"] = json!(score);
+                    Ok(hit)
+                })
+                .collect()
+        })
     }
 }
+
 #[test]
 fn mixed_retrieval_and_isolation() {
     use omni_storage::MetadataStore;
@@ -266,4 +381,27 @@ fn mixed_retrieval_and_isolation() {
     assert!(store.documents("a").unwrap().is_empty());
     store.0.delete("knowledge-bases", "a").unwrap();
     assert!(!store.chunks("b").unwrap().is_empty());
+}
+
+#[test]
+fn supports_legacy_json_and_binary_vectors() {
+    use omni_storage::MetadataStore;
+    let store = SqliteHybridVectorStore(Sqlite::open(":memory:").unwrap());
+    store.0.put("knowledge-bases", &json!({"id":"legacy"})).unwrap();
+    let vec_json = serde_json::to_string(&local_vector("消防应急")).unwrap();
+    store
+        .0
+        .with(|db| {
+            db.execute(
+                "INSERT INTO kb_chunks(kb,document,title,ordinal,content,vector) VALUES('legacy','d1','旧文档',0,'消防应急预案',?1)",
+                [vec_json],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let hits = store
+        .search("legacy", "消防", &local_vector("消防"), 3)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["document"], "d1");
 }

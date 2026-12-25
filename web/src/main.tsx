@@ -23,7 +23,18 @@ import {
   Workflow,
   X,
 } from 'lucide-react'
-import { ApiError, eventStream, isLocalHost, load, setToken, token, type Data, type Log } from './api'
+import {
+  ApiError,
+  eventStream,
+  getBootstrap,
+  isLocalHost,
+  load,
+  loadSlice,
+  setToken,
+  token,
+  type Data,
+  type Log,
+} from './api'
 import {
   Console,
   Form,
@@ -215,7 +226,18 @@ function App() {
         interval = undefined
       }
     }
-    const sync = async () => {
+    const handleErr = (e: unknown) => {
+      if (ctrl.signal.aborted) return
+      const isAuth =
+        (e instanceof ApiError && e.status === 401) ||
+        (e instanceof Error && e.message.includes('认证失败'))
+      if (isAuth) {
+        setAuthError(true)
+        stopPolling()
+      }
+      setError(e instanceof Error ? e.message : String(e))
+    }
+    const syncFull = async () => {
       try {
         const result = await load(ctrl.signal)
         if (!ctrl.signal.aborted) {
@@ -224,31 +246,72 @@ function App() {
           setAuthError(false)
         }
       } catch (e) {
-        if (!ctrl.signal.aborted) {
-          const isAuth =
-            (e instanceof ApiError && e.status === 401) ||
-            (e instanceof Error && e.message.includes('认证失败'))
-          if (isAuth) {
-            setAuthError(true)
-            stopPolling()
-          }
-          setError(e instanceof Error ? e.message : String(e))
-        }
+        handleErr(e)
       } finally {
         if (!ctrl.signal.aborted) setPending(false)
       }
     }
+    // Lightweight single-request background refresh via /api/v1/bootstrap
+    // instead of firing 13 parallel endpoints every 12 seconds.
+    const syncBootstrap = async () => {
+      try {
+        const boot = await getBootstrap(ctrl.signal)
+        if (!ctrl.signal.aborted) {
+          setData((prev) => {
+            if (!prev) return prev
+            const mergedEvents = [...boot.recent_events, ...prev.events]
+              .filter((ev, idx, arr) => arr.findIndex((x) => x.id === ev.id) === idx)
+              .slice(0, 500)
+            return {
+              ...prev,
+              nodes: boot.nodes,
+              metrics: boot.metrics,
+              events: mergedEvents,
+            }
+          })
+          setError('')
+          setAuthError(false)
+        }
+      } catch (e) {
+        handleErr(e)
+      }
+    }
     setPending(true)
     setAuthError(false)
-    void sync()
+    void syncFull()
     interval = window.setInterval(() => {
-      if (!document.hidden) void sync()
-    }, 12000)
+      if (!document.hidden) void syncBootstrap()
+    }, 15000)
     return () => {
       ctrl.abort()
       stopPolling()
     }
   }, [version])
+
+  // On-demand slice refresh when switching pages (only fetches the active page's dynamic state).
+  useEffect(() => {
+    if (!active || authError) return
+    const PAGE_SLICES: Partial<Record<PageId, readonly (keyof Data)[]>> = {
+      streams: ['streams', 'nodes'],
+      nodes: ['nodes', 'streams'],
+      pipelines: ['pipelines', 'runs'],
+      platform: ['apps', 'webhooks', 'deliveries', 'jobs'],
+      overview: ['streams', 'nodes', 'runs', 'metrics'],
+    }
+    const keys = PAGE_SLICES[page]
+    if (!keys) return
+    const ctrl = new AbortController()
+    loadSlice(keys, ctrl.signal)
+      .then((slice) => {
+        if (!ctrl.signal.aborted) {
+          setData((prev) => (prev ? { ...prev, ...slice } : prev))
+        }
+      })
+      .catch(() => {
+        // Ignore transient slice refresh errors; main bootstrap heartbeat reports status
+      })
+    return () => ctrl.abort()
+  }, [page, active, authError])
 
   useEffect(() => {
     if (!active || authError) return
@@ -263,6 +326,15 @@ function App() {
             }
           : d,
       )
+      if (e.event === 'stream.reconciled') {
+        loadSlice(['streams'], ctrl.signal)
+          .then((slice) => {
+            if (!ctrl.signal.aborted) {
+              setData((prev) => (prev ? { ...prev, ...slice } : prev))
+            }
+          })
+          .catch(() => {})
+      }
     }
     function connect() {
       const reconnect = (err?: unknown) => {

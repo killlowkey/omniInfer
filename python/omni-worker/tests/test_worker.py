@@ -617,3 +617,76 @@ def test_bugfix_regressions(client, tmp_path, monkeypatch):
             },
         )
         assert r.status_code == 400
+
+
+def test_zero_copy_frame_inference_and_artifact_sync(tmp_path, monkeypatch):
+    import asyncio
+    import hashlib
+    from omni_worker.artifacts import ArtifactSyncer
+    from omni_worker.engines import Registry
+    from omni_worker.schemas import AlgorithmSpec
+
+    # 1. Zero-copy _frame skips JPEG decode completely for MockEngine / Registry
+    reg = Registry()
+    frame = np.full((120, 160, 3), 80, np.uint8)
+    out = reg.infer(AlgorithmSpec(**MOCK), {"_frame": frame, "annotate": False})
+    assert out["frame_width"] == 160 and out["frame_height"] == 120
+    assert len(out["detections"]) == 1
+
+    # 2. ArtifactSyncer pulls weight delta by SHA-256 and skips when already up-to-date
+    monkeypatch.setenv("OMNI_WEIGHTS_DIR", str(tmp_path / "weights"))
+    payload = b"FAKE-ONNX-WEIGHT-BYTES"
+    digest = hashlib.sha256(payload).hexdigest()
+    downloads = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal downloads
+        if request.url.path == "/internal/artifacts/manifest":
+            return httpx.Response(
+                200,
+                json={
+                    "version": 3,
+                    "weights": [
+                        {"name": "synced.onnx", "sha256": digest, "size": len(payload)}
+                    ],
+                    "plugins": [],
+                },
+            )
+        if request.url.path == "/internal/artifacts/weights/synced.onnx":
+            downloads += 1
+            return httpx.Response(200, content=payload)
+        return httpx.Response(404)
+
+    syncer = ArtifactSyncer()
+
+    async def run_sync():
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as ac:
+            r1 = await syncer.sync_if_needed(
+                3,
+                client=ac,
+                server_url="http://control-plane",
+                auth_header="Bearer secret",
+                registry=reg,
+                on_weight_changed=lambda _p: None,
+                inspect_weight=lambda p: {"name": p.name, "size": p.stat().st_size},
+                requested_weight="synced.onnx",
+            )
+            r2 = await syncer.sync_if_needed(
+                3,
+                client=ac,
+                server_url="http://control-plane",
+                auth_header="Bearer secret",
+                registry=reg,
+                on_weight_changed=lambda _p: None,
+                inspect_weight=lambda p: {"name": p.name, "size": p.stat().st_size},
+            )
+            return r1, r2
+
+    r1, r2 = asyncio.run(run_sync())
+    assert r1["synced"] is True
+    assert r1["updated_weights"] == ["synced.onnx"]
+    assert r1["weight"]["size"] == len(payload)
+    assert r2["synced"] is False
+    assert downloads == 1
+    assert (tmp_path / "weights" / "synced.onnx").read_bytes() == payload

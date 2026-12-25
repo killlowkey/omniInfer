@@ -17,3 +17,4 @@ hex.workspace = true
 omni-core.workspace = true
 omni-storage.workspace = true
 tokio.workspace = true
+tracing.workspace = true

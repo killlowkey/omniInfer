@@ -1,0 +1,193 @@
+use super::*;
+use std::collections::HashMap;
+
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct ReconcileReport {
+    pub checked: usize,
+    pub recovered: usize,
+    pub stopped_stale: usize,
+}
+
+pub fn start_background_tasks(app: App) {
+    // 1. Periodic atomic metrics flusher (every 5s)
+    let flush_db = app.db.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let db = flush_db.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || db.flush_counters()).await {
+                tracing::warn!(error = %e, "metrics counter flush join error");
+            }
+        }
+    });
+
+    // 2. Periodic background janitor for bounded audit collections (every 60s)
+    let janitor_db = app.db.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let db = janitor_db.clone();
+            match tokio::task::spawn_blocking(move || db.prune_all(500)).await {
+                Ok(Ok(removed)) if removed > 0 => {
+                    tracing::debug!(removed, "storage janitor pruned expired audit records");
+                }
+                Ok(Err(e)) => tracing::warn!(error = %e, "storage janitor prune failed"),
+                Err(e) => tracing::warn!(error = %e, "storage janitor task failed"),
+                _ => {}
+            }
+        }
+    });
+
+    // 3. Control-plane <-> Worker stream state reconciler (every 10s)
+    let rec_app = app;
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let report = rec_app.reconcile_streams().await;
+            if report.recovered > 0 || report.stopped_stale > 0 {
+                tracing::info!(
+                    checked = report.checked,
+                    recovered = report.recovered,
+                    stopped_stale = report.stopped_stale,
+                    "stream reconciliation completed"
+                );
+            }
+        }
+    });
+}
+
+impl App {
+    /// Reconciles persisted `running=true` streams against live worker heartbeats and their
+    /// reported `active_stream_ids`. Automatically recovers streams lost to worker restarts
+    /// and clears stale state when a worker goes offline.
+    pub async fn reconcile_streams(&self) -> ReconcileReport {
+        let mut report = ReconcileReport::default();
+        let Ok(streams) = self.db.list("streams") else {
+            return report;
+        };
+        let Ok(nodes) = self.db.list("nodes") else {
+            return report;
+        };
+        let ts = now();
+        let node_map: HashMap<String, Value> = nodes
+            .into_iter()
+            .filter_map(|n| Some((n["id"].as_str()?.to_owned(), n)))
+            .collect();
+
+        for s in streams {
+            if s["running"] != true {
+                continue;
+            }
+            let Some(sid) = s["id"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            report.checked += 1;
+
+            let assigned_nid = s["node_id"].as_str().map(str::to_owned);
+            let node = assigned_nid.as_deref().and_then(|nid| node_map.get(nid));
+            let is_online = node.is_some_and(|n| {
+                ts.saturating_sub(n["seen"].as_u64().unwrap_or_default()) <= 30
+                    && n["disabled_until"].as_u64().unwrap_or_default() <= ts
+            });
+
+            if !is_online {
+                self.mark_stream_reconciled_stopped(&sid, assigned_nid.as_deref(), "node_offline")
+                    .await;
+                report.stopped_stale += 1;
+                continue;
+            }
+
+            let Some(node) = node else {
+                continue;
+            };
+            // Only treat `active_stream_ids` as authoritative if the worker reports it.
+            let Some(active_ids) = node.get("active_stream_ids").and_then(Value::as_array) else {
+                continue;
+            };
+            let present = active_ids.iter().any(|v| v.as_str() == Some(sid.as_str()));
+            if present {
+                continue;
+            }
+
+            // Worker is online but does not have this stream running (e.g. worker restarted).
+            // Attempt automatic self-healing re-dispatch once.
+            let recovered = self.try_recover_stream_on_node(&s, node).await;
+            if recovered {
+                report.recovered += 1;
+                let _ = self.emit(
+                    "stream.reconciled",
+                    json!({
+                        "stream_id": sid,
+                        "node_id": assigned_nid,
+                        "action": "recovered",
+                    }),
+                    None,
+                );
+            } else {
+                self.mark_stream_reconciled_stopped(
+                    &sid,
+                    assigned_nid.as_deref(),
+                    "worker_restart_recovery_failed",
+                )
+                .await;
+                report.stopped_stale += 1;
+            }
+        }
+        report
+    }
+
+    async fn try_recover_stream_on_node(&self, stream: &Value, node: &Value) -> bool {
+        let Ok(aid) = field(stream, "algorithm_id") else {
+            return false;
+        };
+        let Ok(algorithm) = self.db.get("algorithms", aid) else {
+            return false;
+        };
+        let Ok((source_config, _)) = devices::resolve_stream_source(self, stream) else {
+            return false;
+        };
+        let mut body = stream.clone();
+        body["algorithm"] = algorithm;
+        if let Some(cfg) = source_config {
+            body["source_config"] = cfg;
+        }
+        self.post(node, "/streams/start", &body).await.is_ok()
+    }
+
+    async fn mark_stream_reconciled_stopped(
+        &self,
+        sid: &str,
+        expected_node: Option<&str>,
+        reason: &str,
+    ) {
+        let _guard = self.stream_lock.lock().await;
+        let Ok(mut current) = self.db.get("streams", sid) else {
+            return;
+        };
+        if current["running"] != true || current["node_id"].as_str() != expected_node {
+            return;
+        }
+        current["running"] = json!(false);
+        current["node_id"] = Value::Null;
+        if self.db.put("streams", &current).is_ok() {
+            self.streams.set_running(sid, false, None);
+            let _ = self.emit(
+                "stream.reconciled",
+                json!({
+                    "stream_id": sid,
+                    "node_id": expected_node,
+                    "action": "stopped",
+                    "reason": reason,
+                }),
+                None,
+            );
+        }
+    }
+}

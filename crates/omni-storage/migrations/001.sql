@@ -10,6 +10,15 @@ CREATE TABLE IF NOT EXISTS resources(
 CREATE INDEX IF NOT EXISTS idx_deliveries_pending
   ON resources(kind, json_extract(body, '$.status'), json_extract(body, '$.next'))
   WHERE kind = 'deliveries';
+CREATE INDEX IF NOT EXISTS idx_devices_gb_id
+  ON resources(kind, json_extract(body, '$.gb_device_id'))
+  WHERE kind = 'devices';
+CREATE INDEX IF NOT EXISTS idx_streams_device_id
+  ON resources(kind, json_extract(body, '$.device_id'))
+  WHERE kind = 'streams';
+CREATE INDEX IF NOT EXISTS idx_jobs_status
+  ON resources(kind, json_extract(body, '$.status'))
+  WHERE kind = 'jobs';
 CREATE TABLE IF NOT EXISTS counters(kind TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS kb_chunks(
   id INTEGER PRIMARY KEY, kb TEXT NOT NULL, document TEXT NOT NULL, title TEXT NOT NULL,

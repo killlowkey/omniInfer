@@ -1,10 +1,11 @@
 use super::*;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::Query;
 use axum::response::sse::{Event, Sse};
 use omni_orchestrator::Graph;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use tokio::io::AsyncReadExt;
 const CONFIG: [&str; 7] = [
     "models",
     "algorithms",
@@ -416,19 +417,32 @@ pub async fn remove(State(app): State<App>, Path((kind, key)): Path<(String, Str
     Ok(Json(json!({"ok":true})))
 }
 pub async fn heartbeat(State(app): State<App>, Json(mut node): Json<Value>) -> Api {
-    let key = field(&node, "id")?;
-    validate_slug(key)?;
+    let key = field(&node, "id")?.to_owned();
+    validate_slug(&key)?;
     // Internal worker heartbeats are authenticated by OMNI_WORKER_TOKEN and commonly use private/pod IPs.
     validate_url_opts(field(&node, "url")?, &["http", "https"], true)?;
-    if let Ok(old) = app.db.get("nodes", key) {
+    if let Ok(old) = app.db.get("nodes", &key) {
         node["disabled_until"] = old["disabled_until"].clone();
     }
     node["seen"] = json!(now());
     app.db.put("nodes", &node)?;
-    if let Ok(gb_cfg) = app.db.get("meta", "gb28181_config") {
-        return Ok(Json(json!({"gb28181_config": gb_cfg})));
+
+    // Passively merge GB28181 live device snapshots carried in heartbeat (if any).
+    if let Some(live_devs) = node["gb28181"]["devices"].as_array() {
+        devices::merge_heartbeat_gb_devices(&app, &key, live_devs);
     }
-    Ok(Json(json!({})))
+
+    let mut resp = json!({
+        "artifact_version": app.artifacts.version(),
+    });
+    if let Ok(mut gb_cfg) = app.db.get("meta", "gb28181_config") {
+        let ingress = gb_cfg["ingress_node_id"].as_str().unwrap_or("").trim();
+        if !ingress.is_empty() && ingress != key.as_str() {
+            gb_cfg["enabled"] = json!(false);
+        }
+        resp["gb28181_config"] = gb_cfg;
+    }
+    Ok(Json(resp))
 }
 pub async fn reload(State(app): State<App>) -> Api {
     let mut plugins = std::collections::BTreeSet::new();
@@ -522,11 +536,11 @@ pub async fn deploy(
         match app.db.get("nodes", n) {
             Ok(node) => {
                 if let Err(e) = app.post(&node, "/unload", &json!({"model": spec})).await {
-                    eprintln!("unload {key} from node {n} failed (clearing state): {e}");
+                    tracing::warn!(model = %key, node = %n, error = %e, "unload failed, clearing local state");
                 }
             }
             Err(e) => {
-                eprintln!("unload {key}: node {n} missing (clearing state): {e}");
+                tracing::warn!(model = %key, node = %n, error = %e, "unload node missing, clearing local state");
             }
         }
     }
@@ -570,13 +584,11 @@ pub(crate) async fn start_or_stop_stream(
             match app.db.get("nodes", node_id) {
                 Ok(node) => {
                     if let Err(e) = app.post(&node, "/streams/stop", &json!({"id": key})).await {
-                        eprintln!(
-                            "stream {key} stop on node {node_id} failed (forcing local stop): {e}"
-                        );
+                        tracing::warn!(stream = %key, node = %node_id, error = %e, "stream stop on node failed, forcing local stop");
                     }
                 }
                 Err(e) => {
-                    eprintln!("stream {key}: node {node_id} missing (forcing local stop): {e}");
+                    tracing::warn!(stream = %key, node = %node_id, error = %e, "stream node missing, forcing local stop");
                 }
             }
         }
@@ -671,7 +683,7 @@ pub async fn events(State(app): State<App>) -> Response {
     .keep_alive(Default::default())
     .into_response()
 }
-fn validate_weight_name(name: &str) -> anyhow::Result<String> {
+pub(crate) fn validate_weight_name(name: &str) -> anyhow::Result<String> {
     let trimmed = name.trim();
     ensure!(
         !trimmed.is_empty()
@@ -704,8 +716,16 @@ fn live_workers(app: &App) -> anyhow::Result<Vec<Value>> {
     ))
 }
 pub async fn list_weights(State(app): State<App>) -> Api {
-    let workers = live_workers(&app)?;
     let mut merged: std::collections::BTreeMap<String, Value> = Default::default();
+    let store = app.artifacts.clone();
+    if let Ok(stored) = tokio::task::spawn_blocking(move || store.list_weights()).await {
+        for item in stored {
+            if let Some(name) = item["name"].as_str() {
+                merged.insert(name.to_owned(), item);
+            }
+        }
+    }
+    let workers = live_workers(&app)?;
     for node in workers {
         let Ok(resp) = app.get(&node, "/weights").await else {
             continue;
@@ -730,64 +750,109 @@ pub async fn list_weights(State(app): State<App>) -> Api {
 pub async fn upload_weight(
     State(app): State<App>,
     Query(params): Query<HashMap<String, String>>,
-    body: Bytes,
+    body: Body,
 ) -> Api {
     let raw_name = params
         .get("name")
         .map(String::as_str)
         .context("missing name query parameter")?;
     let name = validate_weight_name(raw_name)?;
-    if body.is_empty() {
-        return Err(anyhow::anyhow!("empty weight file").into());
-    }
+    let stored = app.artifacts.save_weight_stream(&name, body).await?;
+    let version = app.artifacts.version();
+    let weight_path = app.artifacts.weight_path(&name);
+
+    // Notify live workers to pull from control plane; fall back to streaming from disk
+    // for legacy/mock workers that do not expose `/artifacts/sync`.
     let workers = live_workers(&app)?;
-    if workers.is_empty() {
-        return Err(Error::upstream(anyhow::anyhow!("no live worker")));
-    }
-    let mut last_result = Value::Null;
+    let mut synced_meta = stored;
     for node in workers {
         let base = field(&node, "url")?.trim_end_matches('/');
-        let response = app
+        let sync_res = app
             .client
-            .post(format!("{base}/weights"))
-            .query(&[("name", &name)])
+            .post(format!("{base}/artifacts/sync"))
             .bearer_auth(&app.worker)
-            .header("content-type", "application/octet-stream")
-            .body(body.clone())
+            .json(&json!({"version": version, "weight": name}))
             .send()
-            .await
-            .map_err(|e| Error::upstream(e.without_url().into()))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let detail = response.text().await.unwrap_or_default();
-            return Err(Error::upstream(anyhow::anyhow!(
-                "worker upload failed ({status}): {detail}"
-            )));
+            .await;
+        match sync_res {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<Value>().await
+                    && let Some(meta) = v.get("weight").filter(|w| w.is_object())
+                {
+                    synced_meta = meta.clone();
+                }
+            }
+            Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
+                // Stream from disk without buffering the full file in RAM.
+                if let Ok(mut file) = tokio::fs::File::open(&weight_path).await {
+                    let file_stream = async_stream::stream! {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            match file.read(&mut buf).await {
+                                Ok(0) => break,
+                                Ok(n) => yield Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(&buf[..n])),
+                                Err(e) => {
+                                    yield Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    let push = app
+                        .client
+                        .post(format!("{base}/weights"))
+                        .query(&[("name", &name)])
+                        .bearer_auth(&app.worker)
+                        .header("content-type", "application/octet-stream")
+                        .body(reqwest::Body::wrap_stream(file_stream))
+                        .send()
+                        .await;
+                    if let Ok(r) = push {
+                        if !r.status().is_success() {
+                            let status = r.status();
+                            let detail = r.text().await.unwrap_or_default();
+                            return Err(Error::upstream(anyhow::anyhow!(
+                                "worker upload failed ({status}): {detail}"
+                            )));
+                        }
+                        if let Ok(v) = r.json::<Value>().await {
+                            synced_meta = v;
+                        }
+                    }
+                }
+            }
+            Ok(resp) => {
+                tracing::warn!(
+                    node = %node["id"].as_str().unwrap_or(""),
+                    status = %resp.status(),
+                    "worker artifact sync returned error; will retry on heartbeat"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    node = %node["id"].as_str().unwrap_or(""),
+                    error = %e.without_url(),
+                    "worker artifact sync unreachable; will retry on heartbeat"
+                );
+            }
         }
-        last_result = response
-            .json::<Value>()
-            .await
-            .map_err(|e| Error::upstream(e.into()))?;
     }
-    Ok(Json(last_result))
+    Ok(Json(synced_meta))
 }
 pub async fn delete_weight(State(app): State<App>, Path(name): Path<String>) -> Api {
     let safe = validate_weight_name(&name)?;
+    let mut deleted = app.artifacts.delete_weight(&safe).await?;
     let workers = live_workers(&app)?;
-    if workers.is_empty() {
-        return Err(Error::upstream(anyhow::anyhow!("no live worker")));
-    }
-    let mut deleted = false;
     for node in workers {
         let base = field(&node, "url")?.trim_end_matches('/');
-        let response = app
+        if let Ok(response) = app
             .client
             .delete(format!("{base}/weights/{safe}"))
             .bearer_auth(&app.worker)
             .send()
             .await
-            .map_err(|e| Error::upstream(e.without_url().into()))?;
-        if response.status().is_success() {
+            && response.status().is_success()
+        {
             deleted = true;
         }
     }

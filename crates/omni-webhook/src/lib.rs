@@ -7,7 +7,7 @@ use sha2::Sha256;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -144,16 +144,26 @@ impl SinkAdapter for reqwest::Client {
     }
 }
 #[derive(Clone)]
-pub struct Outbox(pub Sqlite);
+pub struct Outbox {
+    pub db: Sqlite,
+    wake: Arc<Notify>,
+}
 impl Outbox {
+    pub fn new(db: Sqlite) -> Self {
+        Self {
+            db,
+            wake: Arc::new(Notify::new()),
+        }
+    }
     pub fn enqueue(&self, hook: &str, event: &Value) -> Result<Value> {
-        self.0.get("webhooks", hook)?;
+        self.db.get("webhooks", hook)?;
         let d = json!({"id":id(),"created":now(),"next":now(),"webhook_id":hook,"event":field(event,"event")?,"payload":event,"attempts":0,"status":"pending"});
-        self.0.put("deliveries", &d)?;
+        self.db.put("deliveries", &d)?;
+        self.wake.notify_one();
         Ok(d)
     }
     pub fn publish(&self, event: &Value) -> Result<()> {
-        for hook in self.0.list("webhooks")? {
+        for hook in self.db.list("webhooks")? {
             if hook["events"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|s| s == "*" || s == &event["event"]))
@@ -164,11 +174,11 @@ impl Outbox {
         Ok(())
     }
     pub fn retry(&self, delivery: &str) -> Result<Value> {
-        let prev = self.0.get("deliveries", delivery)?;
+        let prev = self.db.get("deliveries", delivery)?;
         self.enqueue(field(&prev, "webhook_id")?, &prev["payload"])
     }
     async fn deliver(&self, sink: &impl SinkAdapter, mut d: Value) -> Result<()> {
-        let result = match self.0.get("webhooks", field(&d, "webhook_id")?) {
+        let result = match self.db.get("webhooks", field(&d, "webhook_id")?) {
             Ok(hook) => sink.send(&hook, &d).await,
             Err(e) => Err(e),
         };
@@ -188,9 +198,9 @@ impl Outbox {
                 }
             }
         }
-        self.0.put("deliveries", &d)?;
+        self.db.put("deliveries", &d)?;
         if d["status"] != "pending" {
-            self.0.count(field(&d, "status")?)?;
+            self.db.count(field(&d, "status")?)?;
         }
         Ok(())
     }
@@ -198,12 +208,13 @@ impl Outbox {
         let sem = Arc::new(Semaphore::new(16));
         let in_flight = Arc::new(Mutex::new(HashSet::<String>::new()));
         loop {
-            let pending = self.0.with(|db| {
+            let pending = self.db.with_read(|db| {
                 let mut stmt = db.prepare("SELECT body FROM resources WHERE kind='deliveries' AND json_extract(body,'$.status')='pending' AND json_extract(body,'$.next')<=? ORDER BY rowid LIMIT 16")?;
                 let rows = stmt.query_map([now()], |r| r.get::<_, String>(0))?;
                 rows.map(|v| Ok(serde_json::from_str::<Value>(&v?)?))
                     .collect::<Result<Vec<_>>>()
             });
+            let mut dispatched = false;
             match pending {
                 Ok(rows) => {
                     for row in rows {
@@ -221,13 +232,14 @@ impl Outbox {
                                 break;
                             };
                             set.insert(did.clone());
+                            dispatched = true;
                             let client = client.clone();
                             let out = self.clone();
                             let in_flight = in_flight.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 if let Err(e) = out.deliver(&client, row).await {
-                                    eprintln!("delivery audit write failed: {e:?}");
+                                    tracing::warn!(error = ?e, "delivery audit write failed");
                                 }
                                 if let Ok(mut set) = in_flight.lock() {
                                     set.remove(&did);
@@ -236,9 +248,16 @@ impl Outbox {
                         }
                     }
                 }
-                Err(e) => eprintln!("outbox: {e}"),
+                Err(e) => tracing::warn!(error = %e, "outbox poll failed"),
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            if dispatched {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            } else {
+                tokio::select! {
+                    () = self.wake.notified() => {},
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {},
+                }
+            }
         }
     }
 }
@@ -287,15 +306,15 @@ async fn retries_are_durable() {
             anyhow::bail!("offline")
         }
     }
-    let q = Outbox(Sqlite::open(":memory:").unwrap());
-    q.0.put("webhooks", &json!({"id":"x","events":["foo"]}))
+    let q = Outbox::new(Sqlite::open(":memory:").unwrap());
+    q.db.put("webhooks", &json!({"id":"x","events":["foo"]}))
         .unwrap();
     q.publish(&json!({"event":"foo"})).unwrap();
     for i in 1..=4 {
-        q.deliver(&Fail, q.0.list("deliveries").unwrap().remove(0))
+        q.deliver(&Fail, q.db.list("deliveries").unwrap().remove(0))
             .await
             .unwrap();
-        let row = q.0.list("deliveries").unwrap().remove(0);
+        let row = q.db.list("deliveries").unwrap().remove(0);
         assert_eq!(row["attempts"], i);
         assert_eq!(row["status"], if i == 4 { "failed" } else { "pending" });
     }

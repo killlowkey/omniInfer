@@ -96,14 +96,11 @@ impl App {
         let clean = strip_heavy_images(&data);
         let e = json!({"id":id(),"event":name,"created":now(),"data":clean});
         self.db.put("events", &e)?;
-        let _ = self.db.prune("events", 500);
         let _ = self.events.send(e.clone());
         if let Some(hook) = target {
             self.outbox.enqueue(hook, &e)?;
-            let _ = self.db.prune("deliveries", 500);
         } else if name != "alert.filtered" {
             self.outbox.publish(&e)?;
-            let _ = self.db.prune("deliveries", 500);
         }
         if name == "alert.confirmed" {
             self.db.count("alerts")?;
@@ -115,7 +112,15 @@ impl App {
         let vectors = self
             .vectors(config["embedding_model"].as_str(), &[q.into()])
             .await?;
-        SqliteHybridVectorStore(self.db.clone()).search(kb, q, &vectors[0], k)
+        let db = self.db.clone();
+        let kb_owned = kb.to_owned();
+        let q_owned = q.to_owned();
+        let vec0 = vectors.into_iter().next().context("missing query vector")?;
+        tokio::task::spawn_blocking(move || {
+            SqliteHybridVectorStore(db).search(&kb_owned, &q_owned, &vec0, k)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("kb search task failed: {e}"))?
     }
     pub async fn answer(
         &self,
@@ -169,7 +174,6 @@ impl App {
                     "runs",
                     &json!({"id":run_id,"created":now(),"result":persisted}),
                 )?;
-                let _ = self.db.prune("runs", 500);
                 if persisted["filtered"] == true {
                     self.emit("alert.filtered", persisted.clone(), None)?;
                 } else if persisted["confirmed"] == true
@@ -187,7 +191,6 @@ impl App {
             Err(e) => {
                 let fail = json!({"id":run_id,"pipeline_id":pipeline,"created":now(),"error":format!("{e:#}")});
                 self.db.put("runs", &fail)?;
-                let _ = self.db.prune("runs", 500);
                 self.emit("pipeline.failed", fail, None)?;
                 Err(e)
             }
@@ -310,7 +313,7 @@ pub async fn documents(
     Json(v): Json<Value>,
 ) -> Api {
     let config = app.db.get("knowledge-bases", &kb)?;
-    let title = field(&v, "title")?;
+    let title = field(&v, "title")?.to_owned();
     let chunks = Paragraphs {
         size: v["chunk_size"].as_u64().unwrap_or(512) as usize,
         overlap: v["overlap"].as_u64().unwrap_or(48) as usize,
@@ -320,19 +323,35 @@ pub async fn documents(
         .vectors(config["embedding_model"].as_str(), &chunks)
         .await?;
     let doc = id();
-    SqliteHybridVectorStore(app.db).add(&kb, &doc, title, &chunks, &vectors)?;
-    Ok(Json(json!({"id":doc,"chunks":chunks.len()})))
+    let chunk_count = chunks.len();
+    let db = app.db.clone();
+    let doc_id = doc.clone();
+    tokio::task::spawn_blocking(move || {
+        SqliteHybridVectorStore(db).add(&kb, &doc_id, &title, &chunks, &vectors)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("kb add task failed: {e}"))??;
+    Ok(Json(json!({"id":doc,"chunks":chunk_count})))
 }
 pub async fn list_documents(State(app): State<App>, Path(kb): Path<String>) -> Api {
     app.db.get("knowledge-bases", &kb)?;
-    Ok(Json(json!(SqliteHybridVectorStore(app.db).documents(&kb)?)))
+    let db = app.db.clone();
+    let docs = tokio::task::spawn_blocking(move || SqliteHybridVectorStore(db).documents(&kb))
+        .await
+        .map_err(|e| anyhow::anyhow!("kb list task failed: {e}"))??;
+    Ok(Json(json!(docs)))
 }
 pub async fn delete_document(
     State(app): State<App>,
     Path((kb, doc_id)): Path<(String, String)>,
 ) -> Api {
     app.db.get("knowledge-bases", &kb)?;
-    let removed = SqliteHybridVectorStore(app.db).delete_document(&kb, &doc_id)?;
+    let db = app.db.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        SqliteHybridVectorStore(db).delete_document(&kb, &doc_id)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("kb delete task failed: {e}"))??;
     if removed == 0 {
         return Err(anyhow::anyhow!("document not found").into());
     }
@@ -340,7 +359,11 @@ pub async fn delete_document(
 }
 pub async fn chunks(State(app): State<App>, Path(kb): Path<String>) -> Api {
     app.db.get("knowledge-bases", &kb)?;
-    Ok(Json(json!(SqliteHybridVectorStore(app.db).chunks(&kb)?)))
+    let db = app.db.clone();
+    let rows = tokio::task::spawn_blocking(move || SqliteHybridVectorStore(db).chunks(&kb))
+        .await
+        .map_err(|e| anyhow::anyhow!("kb chunks task failed: {e}"))??;
+    Ok(Json(json!(rows)))
 }
 pub async fn search(
     State(app): State<App>,
@@ -384,7 +407,6 @@ pub async fn job(
     let mut job =
         json!({"id":id(),"owner":user.id,"status":"pending","created":now(),"pipeline_id":pid});
     app.db.put("jobs", &job)?;
-    let _ = app.db.prune("jobs", 500);
     let response = job.clone();
     tokio::spawn(async move {
         let _permit = permit;
@@ -408,7 +430,7 @@ pub async fn job(
             .put("jobs", &job)
             .and_then(|_| app.emit(event_name, job, user.app["callback_id"].as_str()))
         {
-            eprintln!("job audit: {e}")
+            tracing::warn!(error = %e, "job audit write failed");
         }
     });
     Ok(Json(response))
@@ -442,7 +464,7 @@ pub async fn trigger(State(app): State<App>, Json(v): Json<Value>) -> Api {
     tokio::spawn(async move {
         let _permit = permit;
         if let Err(e) = app.run(&pid, v["input"].clone(), Some(aid)).await {
-            eprintln!("stream pipeline: {e:#}")
+            tracing::warn!(pipeline = %pid, error = %e, "stream pipeline failed");
         }
     });
     Ok(Json(json!({"ok":true})))

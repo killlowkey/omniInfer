@@ -166,6 +166,7 @@ export type OnvifDiscovered = {
 
 export type Gb28181Config = {
   enabled: boolean
+  ingress_node_id?: string
   sip_id: string
   sip_domain: string
   listen_host: string
@@ -911,6 +912,29 @@ export async function streamChat({
   }
 }
 
+export type BootstrapSummary = {
+  counts: Record<string, number>
+  nodes: Worker[]
+  metrics: Record<string, number>
+  streams_summary: ClusterStreamSummary
+  recent_events: Log[]
+  artifact_version: number
+}
+
+export function getBootstrap(signal?: AbortSignal) {
+  return request<BootstrapSummary>('bootstrap', undefined, signal)
+}
+
+export async function loadSlice<K extends keyof Data>(
+  keys: readonly K[],
+  signal?: AbortSignal,
+): Promise<Pick<Data, K>> {
+  const pairs = await Promise.all(
+    keys.map(async (k) => [k, await request<Data[typeof k]>(k, undefined, signal)] as const),
+  )
+  return Object.fromEntries(pairs) as Pick<Data, K>
+}
+
 export async function load(signal: AbortSignal): Promise<Data> {
   const keys = [
     'models',
@@ -927,10 +951,7 @@ export async function load(signal: AbortSignal): Promise<Data> {
     'jobs',
     'metrics',
   ] as const
-  const pairs = await Promise.all(
-    keys.map(async (k) => [k, await request<Data[typeof k]>(k, undefined, signal)]),
-  )
-  return Object.fromEntries(pairs) as Data
+  return loadSlice(keys, signal)
 }
 
 export async function eventStream(

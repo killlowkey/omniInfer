@@ -20,6 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import hal
+from .artifacts import ArtifactSyncer
 from .engines import (
     Data,
     Registry,
@@ -161,18 +162,35 @@ def address(name: str, default: str) -> str:
     return value
 
 
+_CONTROL_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_control_client() -> httpx.AsyncClient:
+    global _CONTROL_CLIENT
+    if _CONTROL_CLIENT is None or _CONTROL_CLIENT.is_closed:
+        _CONTROL_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=4.0))
+    return _CONTROL_CLIENT
+
+
+async def _close_control_client() -> None:
+    global _CONTROL_CLIENT
+    if _CONTROL_CLIENT is not None and not _CONTROL_CLIENT.is_closed:
+        await _CONTROL_CLIENT.aclose()
+    _CONTROL_CLIENT = None
+
+
 async def send(path: str, payload: Data) -> Data:
     server = address("OMNI_SERVER_URL", "http://127.0.0.1:8080")
-    async with httpx.AsyncClient(timeout=4) as client:
-        response = await client.post(
-            server + path, headers={"Authorization": auth()}, json=payload
-        )
-        response.raise_for_status()
-        try:
-            body = response.json()
-            return body if isinstance(body, dict) else {}
-        except ValueError:
-            return {}
+    client = _get_control_client()
+    response = await client.post(
+        server + path, headers={"Authorization": auth()}, json=payload
+    )
+    response.raise_for_status()
+    try:
+        body = response.json()
+        return body if isinstance(body, dict) else {}
+    except ValueError:
+        return {}
 
 
 async def _send_void(path: str, payload: Data) -> None:
@@ -187,8 +205,17 @@ async def _emit_device_event(path: str, payload: Data) -> None:
     await send(path, enriched)
 
 
+def _on_synced_weight_changed(registry: Registry, dest: Path) -> None:
+    _evict_weight_info_cache(dest)
+    registry.clear_cache()
+    reset_local_detector()
+
+
 async def heartbeat(
-    registry: Registry, streams: Streams, gb28181: Gb28181Server
+    registry: Registry,
+    streams: Streams,
+    gb28181: Gb28181Server,
+    syncer: ArtifactSyncer,
 ) -> None:
     while True:
         start = asyncio.get_running_loop().time()
@@ -196,6 +223,7 @@ async def heartbeat(
             devices = await asyncio.to_thread(hal.devices)
             caps = await asyncio.to_thread(hal.runtime_capabilities)
             st = streams.stats()
+            gb_payload = {**gb28181.status(), "devices": gb28181.list_devices()}
             resp = await send(
                 "/internal/heartbeat",
                 {
@@ -207,17 +235,32 @@ async def heartbeat(
                     "plugins": sorted(registry.plugins),
                     "capabilities": caps,
                     "active_streams": st["active_streams"],
+                    "active_stream_ids": streams.active_realtime_ids(),
                     "max_streams": st["max_streams"],
                     "processed_frames": st["processed_frames"],
-                    "gb28181": gb28181.status(),
+                    "gb28181": gb_payload,
                 },
             )
-            if isinstance(resp, dict) and isinstance(resp.get("gb28181_config"), dict):
-                desired = Gb28181Config.from_dict(resp["gb28181_config"])
-                if desired != gb28181.config or (
-                    desired.enabled and not gb28181.running
-                ):
-                    await gb28181.configure(desired)
+            if isinstance(resp, dict):
+                if isinstance(resp.get("gb28181_config"), dict):
+                    desired = Gb28181Config.from_dict(resp["gb28181_config"])
+                    if desired != gb28181.config or (
+                        desired.enabled and not gb28181.running
+                    ):
+                        await gb28181.configure(desired)
+                art_ver = resp.get("artifact_version")
+                if isinstance(art_ver, int) and art_ver > syncer.synced_version:
+                    await syncer.sync_if_needed(
+                        art_ver,
+                        client=_get_control_client(),
+                        server_url=address("OMNI_SERVER_URL", "http://127.0.0.1:8080"),
+                        auth_header=auth(),
+                        registry=registry,
+                        on_weight_changed=lambda p: _on_synced_weight_changed(
+                            registry, p
+                        ),
+                        inspect_weight=_inspect_weight,
+                    )
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).warning(
                 "heartbeat failed (%s)", type(exc).__name__
@@ -229,6 +272,8 @@ async def heartbeat(
 async def lifespan(app: FastAPI):
     registry = Registry()
     app.state.registry = registry
+    syncer = ArtifactSyncer()
+    app.state.artifact_syncer = syncer
     gb28181 = Gb28181Server(emit_event=_emit_device_event)
     app.state.gb28181 = gb28181
     if gb28181.config.enabled:
@@ -240,7 +285,7 @@ async def lifespan(app: FastAPI):
             )
     streams = Streams(registry, _send_void, gb28181=gb28181)
     app.state.streams = streams
-    task = asyncio.create_task(heartbeat(registry, streams, gb28181))
+    task = asyncio.create_task(heartbeat(registry, streams, gb28181, syncer))
     try:
         yield
     finally:
@@ -248,6 +293,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(task, return_exceptions=True)
         await streams.close_all()
         await gb28181.stop()
+        await _close_control_client()
         await close_shared_http_clients()
         await asyncio.to_thread(reset_local_detector)
         await asyncio.to_thread(registry.clear_cache)
@@ -434,6 +480,27 @@ async def delete_plugin(name: str):
         return JSONResponse({"detail": str(exc)}, status_code=404)
 
 
+@app.post("/artifacts/sync")
+async def sync_artifacts(body: Annotated[Data, Body()] = ...):
+    version = int(body.get("version") or 0) if isinstance(body, dict) else 0
+    requested_weight = (
+        str(body.get("weight") or "").strip() or None
+        if isinstance(body, dict)
+        else None
+    )
+    return await app.state.artifact_syncer.sync_if_needed(
+        version,
+        client=_get_control_client(),
+        server_url=address("OMNI_SERVER_URL", "http://127.0.0.1:8080"),
+        auth_header=auth(),
+        registry=app.state.registry,
+        on_weight_changed=lambda p: _on_synced_weight_changed(app.state.registry, p),
+        inspect_weight=_inspect_weight,
+        requested_weight=requested_weight,
+        force=True,
+    )
+
+
 @app.get("/weights")
 async def list_weights():
     def scan() -> list[Data]:
@@ -559,7 +626,7 @@ async def stream_snapshot(
     key: str,
     raw: Annotated[bool, Query()] = False,
 ):
-    snap = app.state.streams.snapshot(key, raw=raw)
+    snap = await asyncio.to_thread(app.state.streams.snapshot, key, raw=raw)
     if snap is None:
         return Response(status_code=404)
     return snap

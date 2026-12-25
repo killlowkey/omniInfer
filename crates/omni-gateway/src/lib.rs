@@ -1,10 +1,12 @@
 mod admin;
+mod artifacts;
 mod auth;
 mod cluster;
 mod devices;
 mod dispatch;
 mod flows;
 mod protocol;
+mod reconciler;
 mod spec;
 #[cfg(test)]
 mod tests;
@@ -80,13 +82,15 @@ pub struct App {
     client: reqwest::Client,
     stream_client: reqwest::Client,
     outbox: Outbox,
-    outbox_started: Arc<AtomicBool>,
+    bg_started: Arc<AtomicBool>,
     events: broadcast::Sender<Value>,
     buckets: Arc<Mutex<HashMap<String, auth::Bucket>>>,
     app_cache: AppCache,
     stream_lock: Arc<tokio::sync::Mutex<()>>,
     bg_semaphore: Arc<Semaphore>,
     streams: ShardedStreamRegistry,
+    sim_streams: ShardedStreamRegistry,
+    artifacts: artifacts::ArtifactStore,
 }
 impl App {
     pub fn new(path: &str, admin: String, worker: String) -> anyhow::Result<Self> {
@@ -95,9 +99,10 @@ impl App {
             "distinct credentials required"
         );
         let db = Sqlite::open(path)?;
+        let artifacts = artifacts::ArtifactStore::new(path)?;
         let app = Self {
-            outbox: Outbox(db.clone()),
-            outbox_started: Arc::new(AtomicBool::new(false)),
+            outbox: Outbox::new(db.clone()),
+            bg_started: Arc::new(AtomicBool::new(false)),
             db,
             admin,
             worker,
@@ -117,10 +122,15 @@ impl App {
             stream_lock: Default::default(),
             bg_semaphore: Arc::new(Semaphore::new(32)),
             streams: ShardedStreamRegistry::new(),
+            sim_streams: ShardedStreamRegistry::new(),
+            artifacts,
         };
         app.seed()?;
         app.hydrate_streams()?;
         Ok(app)
+    }
+    pub fn flush_counters(&self) -> anyhow::Result<()> {
+        self.db.flush_counters()
     }
     pub(crate) fn invalidate_app_cache(&self) {
         if let Ok(mut cache) = self.app_cache.write() {
@@ -247,11 +257,12 @@ impl App {
     }
     pub fn router(self, web: &str) -> Router {
         if self
-            .outbox_started
+            .bg_started
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
             tokio::spawn(self.outbox.clone().run(self.client.clone()));
+            reconciler::start_background_tasks(self.clone());
         }
         let weights = Router::new()
             .route(
@@ -259,9 +270,10 @@ impl App {
                 get(admin::list_weights).post(admin::upload_weight),
             )
             .route("/api/v1/weights/{name}", delete(admin::delete_weight))
-            .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
+            .layer(DefaultBodyLimit::max(artifacts::MAX_WEIGHT_BYTES))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::guard));
         let protected = Router::new()
+            .route("/api/v1/bootstrap", get(cluster::bootstrap))
             .route("/api/v1/engines", get(cluster::engines))
             .route("/api/v1/plugins", get(cluster::list_plugins))
             .route(
@@ -336,6 +348,15 @@ impl App {
             .route("/internal/heartbeat", post(admin::heartbeat))
             .route("/internal/trigger", post(flows::trigger))
             .route("/internal/device-event", post(devices::device_event))
+            .route("/internal/artifacts/manifest", get(artifacts::get_manifest))
+            .route(
+                "/internal/artifacts/weights/{name}",
+                get(artifacts::download_weight),
+            )
+            .route(
+                "/internal/artifacts/plugins/{name}",
+                get(artifacts::download_plugin),
+            )
             .route("/open/v1/kb/{id}/search", post(flows::search))
             .route("/open/v1/algorithms/{id}/infer", post(admin::test))
             .route("/open/v1/pipelines/{id}/run", post(flows::run))
@@ -353,6 +374,7 @@ impl App {
             .route("/metrics", get(cluster::prometheus_metrics))
             .route("/openapi.json", get(spec::openapi))
             .fallback_service(tower_http::services::ServeDir::new(web))
+            .layer(tower_http::trace::TraceLayer::new_for_http())
             .with_state(self)
     }
 }

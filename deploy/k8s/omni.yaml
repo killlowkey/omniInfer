@@ -59,6 +59,8 @@ spec:
           envFrom:
             - secretRef: {name: omni-keys}
           env:
+            - name: OMNI_DATA_DIR
+              value: "/data"
             - name: OMNI_ALLOW_PRIVATE_URLS
               value: "0"
             - name: OMNI_ALLOW_PLUGIN_EDIT
@@ -147,7 +149,8 @@ spec:
             initialDelaySeconds: 15
             periodSeconds: 20
       volumes:
-        # Use a ReadWriteMany (RWX) PVC in production to share uploaded weights across replicas.
+        # Workers pull weights automatically from the control plane's pull-based artifact store
+        # (/internal/artifacts/*) on boot and heartbeat version updates, so emptyDir works with HPA.
         # Built-in plugins live in /app/plugins/algorithms inside the worker image (do not shadow with an emptyDir).
         - name: weights
           emptyDir: {}

@@ -1,9 +1,72 @@
 use super::*;
 use axum::extract::Query;
 use axum::http::header;
-use omni_scheduler::{StreamEntry, StreamFilter, build_ring_from_nodes, node_distribution_json};
+use omni_scheduler::{
+    ClusterStreamStats, StreamEntry, StreamFilter, build_ring_from_nodes, node_distribution_json,
+};
 use std::collections::BTreeMap;
 use std::time::Instant;
+
+fn combined_stream_stats(app: &App) -> ClusterStreamStats {
+    let real = app.streams.stats();
+    let sim = app.sim_streams.stats();
+    let mut by_node = real.by_node;
+    for (k, v) in sim.by_node {
+        *by_node.entry(k).or_default() += v;
+    }
+    let mut by_region = real.by_region;
+    for (k, v) in sim.by_region {
+        *by_region.entry(k).or_default() += v;
+    }
+    let mut by_engine = real.by_engine;
+    for (k, v) in sim.by_engine {
+        *by_engine.entry(k).or_default() += v;
+    }
+    ClusterStreamStats {
+        total_streams: real.total_streams + sim.total_streams,
+        running_streams: real.running_streams + sim.running_streams,
+        real_streams: real.real_streams,
+        simulated_streams: sim.simulated_streams,
+        real_running_streams: real.real_running_streams,
+        realtime_streams: real.realtime_streams + sim.realtime_streams,
+        multiplexed_streams: real.multiplexed_streams + sim.multiplexed_streams,
+        aggregate_fps: ((real.aggregate_fps + sim.aggregate_fps) * 10.0).round() / 10.0,
+        by_node,
+        by_region,
+        by_engine,
+    }
+}
+
+/// Single-request lightweight console bootstrap summary (replaces 13-endpoint polling storms).
+pub async fn bootstrap(State(app): State<App>) -> Api {
+    let stats = combined_stream_stats(&app);
+    let metrics = app.db.metrics()?;
+    let nodes = app.db.list("nodes")?;
+    let recent_events = app.db.list_limit("events", 50)?;
+    let counts = json!({
+        "models": app.db.count_kind("models")?,
+        "algorithms": app.db.count_kind("algorithms")?,
+        "knowledge-bases": app.db.count_kind("knowledge-bases")?,
+        "pipelines": app.db.count_kind("pipelines")?,
+        "streams": app.db.count_kind("streams")?,
+        "apps": app.db.count_kind("apps")?,
+        "webhooks": app.db.count_kind("webhooks")?,
+        "devices": app.db.count_kind("devices")?,
+        "nodes": nodes.len(),
+        "events": app.db.count_kind("events")?,
+        "deliveries": app.db.count_kind("deliveries")?,
+        "runs": app.db.count_kind("runs")?,
+        "jobs": app.db.count_kind("jobs")?,
+    });
+    Ok(Json(json!({
+        "counts": counts,
+        "nodes": nodes,
+        "metrics": metrics,
+        "streams_summary": node_distribution_json(&stats),
+        "recent_events": recent_events,
+        "artifact_version": app.artifacts.version(),
+    })))
+}
 
 /// Returns the complete global + domestic inference engine catalog merged with live worker capabilities.
 pub async fn engines(State(app): State<App>) -> Api {
@@ -180,12 +243,14 @@ pub async fn save_plugin(
         }
         last_resp = parsed;
     }
+    let _ = app.artifacts.save_plugin_source(&name, code).await;
     Ok(Json(last_resp))
 }
 
 /// Deletes a custom Python algorithm plugin across all live workers.
 pub async fn delete_plugin(State(app): State<App>, Path(name): Path<String>) -> Api {
     admin::validate_slug(&name)?;
+    let _ = app.artifacts.delete_plugin_source(&name).await;
     let workers = omni_scheduler::SchedulerBackend::rank(
         &omni_scheduler::LocalPoolScheduler,
         &app.db.list("nodes")?,
@@ -265,7 +330,7 @@ fn all_cluster_nodes(app: &App) -> anyhow::Result<Vec<Value>> {
 pub async fn overview(State(app): State<App>) -> Api {
     let ts = now();
     let mut nodes = all_cluster_nodes(&app)?;
-    let stats = app.streams.stats();
+    let stats = combined_stream_stats(&app);
 
     let mut online_nodes = 0usize;
     let mut real_online_nodes = 0usize;
@@ -390,7 +455,7 @@ pub async fn remove_cluster_node(State(app): State<App>, Path(nid): Path<String>
     }
     let nodes = all_cluster_nodes(&app)?;
     let ring = build_ring_from_nodes(&nodes, now());
-    let (running, migrated) = app.streams.rebalance(&ring);
+    let (running, migrated) = app.sim_streams.rebalance(&ring);
     Ok(Json(
         json!({"deleted": nid, "running_streams": running, "migrated": migrated}),
     ))
@@ -407,9 +472,9 @@ pub async fn rebalance(State(app): State<App>) -> Api {
             "no online nodes in cluster".into(),
         ));
     }
-    let (running, migrated) = app.streams.rebalance(&ring);
+    let (running, migrated) = app.sim_streams.rebalance(&ring);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let stats = app.streams.stats();
+    let stats = combined_stream_stats(&app);
     Ok(Json(json!({
         "running_streams": running,
         "migrated_streams": migrated,
@@ -511,8 +576,8 @@ pub async fn benchmark(State(app): State<App>, Json(body): Json<Value>) -> Api {
     let nodes = all_cluster_nodes(&app)?;
     let ring = build_ring_from_nodes(&nodes, ts);
 
-    // Clear previous non-persisted cluster streams before running benchmark
-    app.streams.clear_non_persisted();
+    // Clear previous simulated cluster streams before running benchmark (real streams untouched)
+    app.sim_streams.clear_non_persisted();
 
     let engines = [
         "ascend_cann",
@@ -557,12 +622,12 @@ pub async fn benchmark(State(app): State<App>, Json(body): Json<Value>) -> Api {
     let route_ms = t_route.elapsed().as_secs_f64() * 1000.0;
 
     let t_insert = Instant::now();
-    let inserted = app.streams.batch_upsert_non_persisted(batch);
+    let inserted = app.sim_streams.batch_upsert_non_persisted(batch);
     let register_ms = t_insert.elapsed().as_secs_f64() * 1000.0;
 
     // Measure paginated query latency across 100k+ streams
     let t_query = Instant::now();
-    let sample_page = app.streams.page(
+    let sample_page = app.sim_streams.page(
         &StreamFilter {
             region: Some("华东工厂".into()),
             status: Some("running".into()),
@@ -576,15 +641,15 @@ pub async fn benchmark(State(app): State<App>, Json(body): Json<Value>) -> Api {
     // Measure failover consistent-hash rebalance latency (simulating 1 node failover)
     let failover_ring = build_ring_from_nodes(&nodes[1..], ts);
     let t_rebal = Instant::now();
-    let (_, failover_migrated) = app.streams.rebalance(&failover_ring);
+    let (_, failover_migrated) = app.sim_streams.rebalance(&failover_ring);
     let rebalance_ms = t_rebal.elapsed().as_secs_f64() * 1000.0;
 
     // Restore full-cluster assignment
-    app.streams.rebalance(&ring);
-    let stats = app.streams.stats();
+    app.sim_streams.rebalance(&ring);
+    let stats = combined_stream_stats(&app);
 
     if !keep {
-        app.streams.clear_non_persisted();
+        app.sim_streams.clear_non_persisted();
     }
 
     let total_ms = (route_ms + register_ms).max(0.1);
@@ -616,7 +681,7 @@ pub struct StreamPageQuery {
     pub engine: Option<String>,
 }
 
-/// Paginated high-speed query over 100,000+ concurrent streams.
+/// Paginated high-speed query over real + simulated cluster streams.
 pub async fn streams_page(State(app): State<App>, Query(q): Query<StreamPageQuery>) -> Api {
     let filter = StreamFilter {
         query: q.q,
@@ -625,16 +690,46 @@ pub async fn streams_page(State(app): State<App>, Query(q): Query<StreamPageQuer
         region: q.region,
         engine: q.engine,
     };
-    let page = app
-        .streams
-        .page(&filter, q.page.unwrap_or(1), q.page_size.unwrap_or(50));
-    let stats = app.streams.stats();
+    let page_num = q.page.unwrap_or(1).clamp(1, 100_000);
+    let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
+    let skip = page_num.saturating_sub(1).saturating_mul(page_size);
+
+    let real_all = app.streams.page(&filter, 1, 200);
+    let real_total = real_all.total;
+
+    let mut items = Vec::with_capacity(page_size);
+    if skip < real_all.items.len() {
+        items.extend(real_all.items.into_iter().skip(skip).take(page_size));
+    }
+
+    let sim_total;
+    let sim_running;
+    if items.len() < page_size {
+        let sim_skip = skip.saturating_sub(real_total);
+        let sim_page_num = (sim_skip / page_size) + 1;
+        let sim_offset = sim_skip % page_size;
+        let need = page_size - items.len();
+        let p1 = app.sim_streams.page(&filter, sim_page_num, page_size);
+        sim_total = p1.total;
+        sim_running = p1.running_total;
+        items.extend(p1.items.into_iter().skip(sim_offset).take(need));
+        if items.len() < page_size && sim_offset > 0 {
+            let p2 = app.sim_streams.page(&filter, sim_page_num + 1, page_size);
+            items.extend(p2.items.into_iter().take(page_size - items.len()));
+        }
+    } else {
+        let p_meta = app.sim_streams.page(&filter, 1, 1);
+        sim_total = p_meta.total;
+        sim_running = p_meta.running_total;
+    }
+
+    let stats = combined_stream_stats(&app);
     Ok(Json(json!({
-        "items": page.items,
-        "total": page.total,
-        "running_total": page.running_total,
-        "page": page.page,
-        "page_size": page.page_size,
+        "items": items,
+        "total": real_total + sim_total,
+        "running_total": real_all.running_total + sim_running,
+        "page": page_num,
+        "page_size": page_size,
         "summary": node_distribution_json(&stats),
     })))
 }
@@ -748,15 +843,15 @@ pub async fn streams_batch_create(State(app): State<App>, Json(body): Json<Value
         ));
     }
 
-    let created = app.streams.batch_upsert_non_persisted(entries);
-    let stats = app.streams.stats();
+    let created = app.sim_streams.batch_upsert_non_persisted(entries);
+    let stats = combined_stream_stats(&app);
     Ok(Json(json!({
         "created": created,
         "summary": node_distribution_json(&stats),
     })))
 }
 
-/// Bulk action (`start`, `stop`, `clear_cluster`) across cluster streams.
+/// Bulk action (`start`, `stop`, `clear_cluster`) across real or simulated cluster streams.
 pub async fn streams_batch_action(State(app): State<App>, Json(body): Json<Value>) -> Api {
     let action = field(&body, "action")?;
     let ids: Option<Vec<String>> = body["ids"].as_array().map(|arr| {
@@ -768,9 +863,35 @@ pub async fn streams_batch_action(State(app): State<App>, Json(body): Json<Value
     let ring = build_ring_from_nodes(&nodes, now());
 
     let affected = match action {
-        "start" => app.streams.batch_set_running(ids.as_deref(), true, &ring),
-        "stop" => app.streams.batch_set_running(ids.as_deref(), false, &ring),
-        "clear_cluster" => app.streams.clear_non_persisted(),
+        "start" | "stop" => {
+            let start = action == "start";
+            if let Some(id_list) = ids {
+                let mut real_ids = Vec::new();
+                let mut sim_ids = Vec::new();
+                for sid in id_list {
+                    if app.streams.get(&sid).is_some() {
+                        real_ids.push(sid);
+                    } else {
+                        sim_ids.push(sid);
+                    }
+                }
+                let mut count = 0usize;
+                for sid in real_ids {
+                    if admin::start_or_stop_stream(&app, &sid, start).await.is_ok() {
+                        count += 1;
+                    }
+                }
+                if !sim_ids.is_empty() {
+                    count += app
+                        .sim_streams
+                        .batch_set_running(Some(&sim_ids), start, &ring);
+                }
+                count
+            } else {
+                app.sim_streams.batch_set_running(None, start, &ring)
+            }
+        }
+        "clear_cluster" => app.sim_streams.clear_non_persisted(),
         _ => {
             return Err(Error(
                 StatusCode::BAD_REQUEST,
@@ -778,7 +899,7 @@ pub async fn streams_batch_action(State(app): State<App>, Json(body): Json<Value
             ));
         }
     };
-    let stats = app.streams.stats();
+    let stats = combined_stream_stats(&app);
     Ok(Json(json!({
         "action": action,
         "affected": affected,
@@ -788,7 +909,7 @@ pub async fn streams_batch_action(State(app): State<App>, Json(body): Json<Value
 
 /// Prometheus metrics exposition for industrial Grafana/Alertmanager integration.
 pub async fn prometheus_metrics(State(app): State<App>) -> Response {
-    let stats = app.streams.stats();
+    let stats = combined_stream_stats(&app);
     let ts = now();
     let real_nodes = app.db.list("nodes").unwrap_or_default();
     let real_online = real_nodes

@@ -209,7 +209,7 @@ class Sampler:
             raise OSError("failed to decode ONVIF snapshot JPEG")
         return self._resize_if_needed(frame)
 
-    def read_frame(self) -> tuple[np.ndarray, str] | None:
+    def read_frame(self) -> np.ndarray | None:
         with self.lock:
             if self.closed:
                 return None
@@ -303,7 +303,7 @@ class Sampler:
             self.count += 1
             return self._finalize_frame(frame)
 
-    def _finalize_frame(self, frame: np.ndarray) -> tuple[np.ndarray, str] | None:
+    def _finalize_frame(self, frame: np.ndarray) -> np.ndarray | None:
         if self.stream.diff:
             gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 48))
             previous, self.prev = self.prev, gray
@@ -312,11 +312,11 @@ class Sampler:
                 and cv2.absdiff(gray, previous).mean() / 255 < self.stream.diff
             ):
                 return None
-        return frame, encode(frame)
+        return frame
 
     def read(self) -> str | None:
-        item = self.read_frame()
-        return None if item is None else item[1]
+        frame = self.read_frame()
+        return None if frame is None else encode(frame)
 
     def close(self) -> None:
         with self.lock:
@@ -360,7 +360,8 @@ class Streams:
         self.gb28181 = gb28181
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.snapshots: dict[str, Data] = {}
-        self.raw_images: dict[str, str] = {}
+        self.raw_frames: dict[str, tuple[int, np.ndarray, list[Data], list[Any] | None, str, bool]] = {}
+        self._encoded_cache: dict[tuple[str, bool], tuple[int, str]] = {}
         self.mux_streams: dict[str, Stream] = {}
         self.mux_gen: dict[str, int] = {}
         self.mux_heap: list[tuple[float, int, str]] = []
@@ -369,15 +370,31 @@ class Streams:
         self.realtime_frames: int = 0
         self.lock = asyncio.Lock()
 
+    def active_realtime_ids(self) -> list[str]:
+        return sorted(self.tasks.keys())
+
     def snapshot(self, key: str, *, raw: bool = False) -> Data | None:
         if key in self.snapshots:
-            snap = self.snapshots[key]
-            if raw:
-                return {
-                    **snap,
-                    "image": self.raw_images.get(key) or snap.get("image"),
-                    "annotated": False,
-                }
+            snap = dict(self.snapshots[key])
+            frame_state = self.raw_frames.get(key)
+            if frame_state is not None:
+                seq, frame, tracked, roi, hud, want_annotate = frame_state
+                use_annotated = (not raw) and want_annotate
+                cache_key = (key, use_annotated)
+                cached = self._encoded_cache.get(cache_key)
+                if cached is not None and cached[0] == seq:
+                    img = cached[1]
+                elif use_annotated:
+                    annotated = annotate_frame(frame, tracked, roi, hud)
+                    img = encode(annotated, 82)
+                    self._encoded_cache[cache_key] = (seq, img)
+                else:
+                    img = encode(frame)
+                    self._encoded_cache[cache_key] = (seq, img)
+                snap["image"] = img
+                snap["annotated"] = use_annotated
+            elif raw:
+                snap["annotated"] = False
             return snap
         if key in self.mux_streams:
             s = self.mux_streams[key]
@@ -415,7 +432,9 @@ class Streams:
 
     def _detach(self, key: str) -> asyncio.Task[None] | None:
         self.snapshots.pop(key, None)
-        self.raw_images.pop(key, None)
+        self.raw_frames.pop(key, None)
+        self._encoded_cache.pop((key, True), None)
+        self._encoded_cache.pop((key, False), None)
         self.mux_streams.pop(key, None)
         self.mux_gen.pop(key, None)
         return self.tasks.pop(key, None)
@@ -592,16 +611,15 @@ class Streams:
                             gb_dev, gb_ch = parse_gb28181_url(s.url, s.source_config)
                             gb_session = await self.gb28181.start_play(gb_dev, gb_ch)
                         sampler = await asyncio.to_thread(Sampler, s, gb_session)
-                    captured = await asyncio.to_thread(sampler.read_frame)
-                    if captured is not None:
-                        frame, image = captured
+                    frame = await asyncio.to_thread(sampler.read_frame)
+                    if frame is not None:
                         frames_sampled += 1
                         self.realtime_frames += 1
                         result = await asyncio.to_thread(
                             self.registry.infer,
                             s.algorithm,
                             {
-                                "image": image,
+                                "_frame": frame,
                                 "annotate": False,
                                 "roi": s.roi or s.algorithm.roi,
                                 "classes": s.classes or s.algorithm.classes,
@@ -633,35 +651,32 @@ class Streams:
                             score = float(raw_score)
                         else:
                             score = det_score
-                        display_image = image
-                        if s.annotate:
-                            lat = result.get("latency_ms", 0.0)
-                            hud = (
-                                f"{s.id.upper()[:20]} | {s.algorithm.engine.upper()} "
-                                f"| {len(tracked)} objs | {lat}ms"
-                            )
-                            annotated = await asyncio.to_thread(
-                                annotate_frame,
-                                frame,
-                                tracked,
-                                s.roi or s.algorithm.roi,
-                                hud,
-                            )
-                            display_image = await asyncio.to_thread(
-                                encode, annotated, 82
-                            )
-                        self.raw_images[s.id] = image
+                        lat = result.get("latency_ms", 0.0)
+                        roi_eff = s.roi or s.algorithm.roi
+                        hud = (
+                            f"{s.id.upper()[:20]} | {s.algorithm.engine.upper()} "
+                            f"| {len(tracked)} objs | {lat}ms"
+                        )
+                        # Store raw frame reference for lazy on-demand snapshot JPEG encoding.
+                        self.raw_frames[s.id] = (
+                            frames_sampled,
+                            frame,
+                            tracked,
+                            roi_eff,
+                            hud,
+                            bool(s.annotate),
+                        )
                         self.snapshots[s.id] = {
                             "id": s.id,
                             "running": True,
                             "mode": "realtime",
-                            "image": display_image,
+                            "image": None,
                             "annotated": bool(s.annotate),
                             "frame_width": w,
                             "frame_height": h,
                             "detections": tracked,
                             "score": score,
-                            "latency_ms": result.get("latency_ms"),
+                            "latency_ms": lat,
                             "engine": result.get("engine", s.algorithm.engine),
                             "frames_sampled": frames_sampled,
                             "triggers": triggers,
@@ -669,15 +684,22 @@ class Streams:
                             "error": None,
                         }
                         if score >= s.threshold and start >= next_event:
+                            # Encode JPEG only when actually triggering an alert pipeline.
+                            raw_b64 = await asyncio.to_thread(encode, frame)
                             trigger_input: Data = {
-                                "image": image,
+                                "image": raw_b64,
                                 "detections": tracked,
                                 "score": score,
                                 "frame_width": w,
                                 "frame_height": h,
                             }
                             if s.annotate:
-                                trigger_input["annotated_image"] = display_image
+                                annotated = await asyncio.to_thread(
+                                    annotate_frame, frame, tracked, roi_eff, hud
+                                )
+                                trigger_input["annotated_image"] = await asyncio.to_thread(
+                                    encode, annotated, 82
+                                )
                             await self.send(
                                 "/internal/trigger",
                                 {
