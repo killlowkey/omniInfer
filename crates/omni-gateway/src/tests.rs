@@ -377,6 +377,55 @@ async fn weights_proxy_and_vlm_json_extraction() {
 }
 
 #[tokio::test]
+async fn batch_action_keeps_explicit_selection_scoped() {
+    let app = new_app();
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("{base}/api/v1/streams/{path}"))
+            .header(header::COOKIE, &cookie)
+            .json(&body)
+            .send()
+    };
+    post("batch", json!({"count": 2, "auto_start": true}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    for body in [
+        json!({"action":"stop","ids":"cam-000001"}),
+        json!({"action":"stop","ids":null}),
+        json!({"action":"stop","ids":["cam-000001",42]}),
+        json!({"action":"stop","ids":["cam-000001"," "]}),
+        json!({"action":"clear_cluster","ids":["cam-000001"]}),
+    ] {
+        let response = post("batch-action", body).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(app.sim_streams.stats().running_streams, 2);
+    }
+
+    for (body, affected, running) in [
+        (json!({"action":"stop","ids":[]}), 0, 2),
+        (
+            json!({"action":"stop","ids":["cam-000001","cam-000001"]}),
+            1,
+            1,
+        ),
+        (json!({"action":"start"}), 2, 2),
+        (json!({"action":"clear_cluster"}), 2, 0),
+    ] {
+        let response = post("batch-action", body).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result = response.json::<Value>().await.unwrap();
+        assert_eq!(result["affected"], affected);
+        assert_eq!(app.sim_streams.stats().running_streams, running);
+    }
+}
+
+#[tokio::test]
 async fn cluster_100k_streams_engines_and_metrics() {
     let app = new_app();
     let base = serve(app.clone().router("web/dist")).await;

@@ -871,30 +871,41 @@ pub async fn streams_batch_create(State(app): State<App>, Json(body): Json<Value
 /// Bulk action (`start`, `stop`, `clear_cluster`) across real or simulated cluster streams.
 pub async fn streams_batch_action(State(app): State<App>, Json(body): Json<Value>) -> Api {
     let action = field(&body, "action")?;
-    let ids: Option<Vec<String>> = body["ids"].as_array().map(|arr| {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect()
-    });
-    let nodes = all_cluster_nodes(&app)?;
-    let ring = build_ring_from_nodes(&nodes, now());
+    // Only an omitted selection authorizes an operation on all simulated streams.
+    let ids = body.get("ids");
 
     let affected = match action {
         "start" | "stop" => {
             let start = action == "start";
+            let nodes = all_cluster_nodes(&app)?;
+            let ring = build_ring_from_nodes(&nodes, now());
             if let Some(id_list) = ids {
+                let invalid_ids = || {
+                    Error(
+                        StatusCode::BAD_REQUEST,
+                        "ids must be an array of non-empty strings".into(),
+                    )
+                };
+                let mut seen = HashSet::new();
                 let mut real_ids = Vec::new();
                 let mut sim_ids = Vec::new();
-                for sid in id_list {
-                    if app.streams.get(&sid).is_some() {
+                for value in id_list.as_array().ok_or_else(invalid_ids)? {
+                    let sid = value
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(invalid_ids)?;
+                    if !seen.insert(sid) {
+                        continue;
+                    }
+                    if app.streams.get(sid).is_some() {
                         real_ids.push(sid);
                     } else {
-                        sim_ids.push(sid);
+                        sim_ids.push(sid.to_owned());
                     }
                 }
                 let mut count = 0usize;
                 for sid in real_ids {
-                    if admin::start_or_stop_stream(&app, &sid, start).await.is_ok() {
+                    if admin::start_or_stop_stream(&app, sid, start).await.is_ok() {
                         count += 1;
                     }
                 }
@@ -907,6 +918,12 @@ pub async fn streams_batch_action(State(app): State<App>, Json(body): Json<Value
             } else {
                 app.sim_streams.batch_set_running(None, start, &ring)
             }
+        }
+        "clear_cluster" if ids.is_some() => {
+            return Err(Error(
+                StatusCode::BAD_REQUEST,
+                "clear_cluster does not accept ids".into(),
+            ));
         }
         "clear_cluster" => app.sim_streams.clear_non_persisted(),
         _ => {
