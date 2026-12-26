@@ -298,7 +298,7 @@ const STATUS_BADGE: Record<
 }
 
 const STATUS_FILTERS: readonly { value: string; label: string }[] = [
-  { value: '', label: '全部' },
+  { value: '', label: '全部状态' },
   { value: 'pending', label: '待人工处置' },
   { value: 'confirmed', label: '已人工确认' },
   { value: 'false_positive', label: '已标误报' },
@@ -306,7 +306,7 @@ const STATUS_FILTERS: readonly { value: string; label: string }[] = [
 ]
 
 const TRIAGE_FILTERS: readonly { value: string; label: string }[] = [
-  { value: '', label: '全部' },
+  { value: '', label: '全部 AI 结论' },
   { value: 'confirmed', label: 'VLM 确认真警' },
   { value: 'direct_confirmed', label: '高置信直出' },
   { value: 'filtered', label: 'VLM 过滤' },
@@ -1320,6 +1320,8 @@ export default function AlertsPanel() {
     ) : hasFreshStats && stats ? (
       stats.pending > 0 ? (
         <StatusDot tone="warning" pulse label={`${stats.pending} 条待处置`} />
+      ) : stats.screened === 0 ? (
+        <StatusDot tone="neutral" label="暂无告警" />
       ) : (
         <StatusDot tone="success" label="全部已处置" />
       )
@@ -1405,7 +1407,7 @@ export default function AlertsPanel() {
     <div className="stack">
       <PageHeader
         title="告警复核"
-        description="支持自然语言以文搜告警、证据框联动核查与一键反哺数据飞轮"
+        description="用文字或图片查找告警，核对证据并标记真警或误报"
         status={headerStatus}
         secondaryActions={
           <>
@@ -1483,16 +1485,12 @@ export default function AlertsPanel() {
         </div>
       )}
 
-      {/* Single-Row Calm Filter Bar */}
       <div ref={listTopRef} className="stack-sm scroll-anchor">
         <FilterBar
+          className="alert-filters"
           left={
-            <form
-              onSubmit={handleSearchSubmit}
-              className="row"
-              style={{ gap: 8, flex: '1 1 320px', flexWrap: 'nowrap' }}
-            >
-              <div style={{ position: 'relative', flex: 1, minWidth: 180 }}>
+            <form onSubmit={handleSearchSubmit} className="alert-search" role="search">
+              <div className="alert-search-field">
                 <Search
                   size={14}
                   style={{
@@ -1519,7 +1517,8 @@ export default function AlertsPanel() {
                       setPage(1)
                     }
                   }}
-                  placeholder="以文搜图：如 白色衣服、手持手机、未戴安全帽…"
+                  aria-label="告警搜索词"
+                  placeholder="以文搜图，如白衣、未戴安全帽"
                   style={{ width: '100%', paddingLeft: 32, paddingRight: searchInput ? 28 : 10 }}
                 />
                 {searchInput && (
@@ -1576,7 +1575,7 @@ export default function AlertsPanel() {
               >
                 {STATUS_FILTERS.map((f) => (
                   <option key={`st-${f.value || 'all'}`} value={f.value}>
-                    状态：{f.label}
+                    {f.label}
                   </option>
                 ))}
               </select>
@@ -1591,7 +1590,7 @@ export default function AlertsPanel() {
               >
                 {TRIAGE_FILTERS.map((f) => (
                   <option key={`tr-${f.value || 'all'}`} value={f.value}>
-                    结论：{f.label}
+                    {f.label}
                   </option>
                 ))}
               </select>
@@ -1603,7 +1602,7 @@ export default function AlertsPanel() {
                   setStreamFilter(e.target.value)
                   setPage(1)
                 }}
-                style={{ maxWidth: 170 }}
+                className="alert-stream-filter"
               >
                 <option value="">全部点位</option>
                 {data.streams.map((s) => (
@@ -1712,7 +1711,7 @@ export default function AlertsPanel() {
                 </span>
               )}
             </div>
-            <div className="row" style={{ gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+            <div className="row" style={{ gap: 6 }}>
               <button
                 type="button"
                 className="btn-sm"
@@ -1825,7 +1824,7 @@ export default function AlertsPanel() {
                   : '可尝试换用更简洁的场景描述，或放宽筛选条件'
                 : hasAnyFilter
                   ? '当前筛选组合下没有告警记录，可重置筛选查看全部'
-                  : '启动视频流分析任务后，触发的异常告警将汇集于此'
+                  : '启动视频流分析后，可在这里复核告警'
             }
             action={
               isSearchActive ? (

@@ -818,7 +818,7 @@ export default function Overview() {
             key: 'calls',
             label: '推理调用总量',
             value: totalCalls.toLocaleString(),
-            unit: `${totalRequests.toLocaleString()} 请求`,
+            unit: `次 · 总请求 ${totalRequests.toLocaleString()}`,
             sub: `视觉 ${algoCalls} · 对话 ${chatCalls} · 嵌入 ${embedCalls}`,
             icon: <Activity size={14} />,
             href: '#models',

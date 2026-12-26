@@ -352,6 +352,8 @@ function App() {
   const [passwordModal, setPasswordModal] = useState(false)
   const [spotlightOpen, setSpotlightOpen] = useState(false)
   const [menu, setMenu] = useState(false)
+  const menuTrigger = useRef<HTMLButtonElement>(null)
+  const menuClose = useRef<HTMLButtonElement>(null)
   const [railCollapsed, setRailCollapsed] = useState<boolean>(readRailCollapsed)
   const [railTip, setRailTip] = useState<{ text: string; top: number; left: number } | null>(null)
   const [theme, setThemeState] = useState<ThemePref>(readThemePref)
@@ -450,6 +452,28 @@ function App() {
   useEffect(() => {
     document.documentElement.dataset.rail = railCollapsed ? 'collapsed' : 'expanded'
   }, [railCollapsed])
+
+  useEffect(() => {
+    if (!menu) return
+    if (!authUser) {
+      setMenu(false)
+      return
+    }
+    const mobile = window.matchMedia('(max-width: 860px)')
+    const close = () => setMenu(false)
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close()
+      event.stopPropagation()
+    }
+    mobile.addEventListener('change', close)
+    window.addEventListener('keydown', onKey, true)
+    menuClose.current?.focus()
+    return () => {
+      mobile.removeEventListener('change', close)
+      window.removeEventListener('keydown', onKey, true)
+      if (mobile.matches && !hasOpenOverlay()) menuTrigger.current?.focus()
+    }
+  }, [menu, authUser])
 
   useEffect(() => {
     applyTheme(theme)
@@ -858,12 +882,15 @@ function App() {
   return (
     <>
       {authUser && (
-        <header className="topbar">
+        <header className="topbar" inert={menu}>
           <div className="topbar-left">
             <button
               type="button"
               className="icon-btn mobile-menu-btn"
+              ref={menuTrigger}
               aria-label="展开导航"
+              aria-expanded={menu}
+              aria-controls="main-navigation"
               onClick={() => setMenu(true)}
             >
               <Menu />
@@ -964,11 +991,12 @@ function App() {
       )}
 
       {authUser && menu && (
-        <button type="button" className="shade" aria-label="收起导航" onClick={() => setMenu(false)} />
+        <div className="shade" aria-hidden="true" onClick={() => setMenu(false)} />
       )}
 
       {authUser && (
         <aside
+          id="main-navigation"
           className={`rail ${menu ? 'open' : ''} ${railCollapsed && !menu ? 'collapsed' : ''}`}
           aria-label="主导航"
         >
@@ -980,6 +1008,7 @@ function App() {
             <button
               type="button"
               className="icon-btn rail-close"
+              ref={menuClose}
               onClick={() => setMenu(false)}
               aria-label="关闭导航"
             >
@@ -1067,7 +1096,7 @@ function App() {
         </div>
       )}
 
-      <div className={`shell-main ${authUser ? '' : 'shell-main-auth'}`}>
+      <div className={`shell-main ${authUser ? '' : 'shell-main-auth'}`} inert={menu}>
         {!authChecked ? (
           <div className="surface row" style={{ justifyContent: 'center', padding: 64 }}>
             <LoaderCircle className="animate-spin" />

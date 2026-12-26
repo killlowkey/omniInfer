@@ -2167,7 +2167,7 @@ export default function Flows() {
             {dirty && <Badge tone="warning">未保存</Badge>}
 
             {/* Persistent real-time validation status badge & issue locator */}
-            <div ref={validationWrapRef} style={{ position: 'relative' }}>
+            <div ref={validationWrapRef} className="studio-validation">
               <button
                 type="button"
                 className="btn-sm"
@@ -2222,8 +2222,6 @@ export default function Flows() {
                     position: 'absolute',
                     top: 'calc(100% + 6px)',
                     left: 0,
-                    width: 340,
-                    maxWidth: '86vw',
                     maxHeight: 320,
                     overflowY: 'auto',
                     background: 'var(--surface)',
@@ -2604,6 +2602,7 @@ export default function Flows() {
                 setEdges((es) => addEdge(newEdge, es))
               }}
               fitView
+              minZoom={0.1}
               fitViewOptions={{ padding: 0.18, maxZoom: 1.05 }}
               deleteKeyCode={null}
             >

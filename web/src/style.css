@@ -3771,6 +3771,7 @@ dialog.modal::backdrop {
   border-radius: var(--radius-lg);
   overflow: hidden;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto 1fr;
   box-shadow: var(--shadow-card);
 }
@@ -3790,6 +3791,14 @@ dialog.modal::backdrop {
   display: grid;
   grid-template-columns: 210px minmax(0, 1fr) 320px;
   height: max(540px, calc(100dvh - 166px));
+}
+
+.studio-validation {
+  position: relative;
+}
+
+.studio-validation [role='dialog'] {
+  width: 340px;
 }
 
 .studio-palette {
@@ -3851,6 +3860,7 @@ dialog.modal::backdrop {
 }
 
 .studio-canvas {
+  container-type: inline-size;
   position: relative;
   background: var(--surface-2);
   min-height: 500px;
@@ -3982,6 +3992,13 @@ dialog.modal::backdrop {
 
 .studio-canvas .react-flow__minimap-mask {
   fill: var(--fill-2);
+}
+
+/* Leave the zoom and fit controls reachable when the canvas is narrow. */
+@container (max-width: 450px) {
+  .studio-canvas .react-flow__minimap {
+    display: none;
+  }
 }
 
 .studio-canvas .react-flow__attribution {
@@ -4140,11 +4157,12 @@ dialog.modal::backdrop {
   min-height: 100dvh;
   display: grid;
   place-items: center;
-  padding: 24px;
+  padding: 24px 16px;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .auth-card {
-  width: min(400px, 92vw);
+  width: min(400px, 100%);
   background: var(--surface);
   border: 1px solid var(--sep);
   border-radius: 24px;
@@ -4152,6 +4170,16 @@ dialog.modal::backdrop {
   box-shadow: var(--shadow-float);
   display: grid;
   gap: 20px;
+}
+
+.auth-card .form-actions {
+  border: 0;
+  padding-top: 6px;
+}
+
+.auth-card button[type='submit'] {
+  width: 100%;
+  min-height: 40px;
 }
 
 .auth-hero {
@@ -4197,7 +4225,7 @@ dialog.modal::backdrop {
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--ink-3);
+  color: var(--muted);
   cursor: pointer;
 }
 
@@ -4220,7 +4248,7 @@ dialog.modal::backdrop {
   backdrop-filter: blur(4px);
   border: 0;
   border-radius: 0;
-  z-index: 25;
+  z-index: 44;
 }
 
 /* ==========================================================================
@@ -5008,10 +5036,17 @@ dialog.modal::backdrop {
     top: 0;
     width: 240px !important;
     transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform 200ms var(--ease), visibility 0s 200ms;
     z-index: 45;
   }
   .rail.open {
     transform: none;
+    visibility: visible;
+    transition-delay: 0s;
+  }
+  body:has(.rail.open) {
+    overflow: hidden;
   }
   .rail-mobile-head {
     display: flex;
@@ -5096,6 +5131,27 @@ dialog.modal::backdrop {
   .plugin-sidebar {
     border-right: 0;
     border-bottom: 1px solid var(--sep);
+  }
+  .studio-palette {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto auto;
+    grid-auto-flow: column;
+    gap: 8px;
+    padding: 12px;
+  }
+  .studio-bar > .row {
+    position: relative;
+    flex-basis: 100%;
+  }
+  .studio-validation {
+    position: static;
+  }
+  .studio-validation [role='dialog'] {
+    max-width: 100%;
+  }
+  .palette-item {
+    padding: 6px;
+    gap: 5px;
   }
   .plugin-list {
     max-height: 200px;
@@ -5490,7 +5546,10 @@ dialog.modal::backdrop {
 }
 
 @media (max-width: 365px) {
-  .topbar-brand strong {
+  .topbar .topbar-brand strong {
+    display: none;
+  }
+  .palette-item > svg {
     display: none;
   }
 }
@@ -6151,6 +6210,8 @@ dialog.modal::backdrop {
 /* Sticky new-events banner for real-time feeds */
 .feed-buffer-bar {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -6366,7 +6427,7 @@ dialog.modal::backdrop {
 /* Flat Hairline-Divided MetricStrip (Vercel / Linear Style) */
 .metric-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   background: var(--surface);
   border: 1px solid var(--sep);
   border-radius: var(--radius-lg);
@@ -6378,7 +6439,10 @@ dialog.modal::backdrop {
   position: relative;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
+  align-items: stretch;
+  justify-content: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
   gap: 6px;
   padding: 15px 18px;
   min-width: 0;
@@ -6411,6 +6475,7 @@ dialog.modal::backdrop {
 
 .metric-cell.is-active {
   background: var(--accent-soft);
+  border-color: var(--sep);
 }
 
 .metric-cell.is-active::after {
@@ -6437,7 +6502,8 @@ dialog.modal::backdrop {
 .metric-cell-val {
   display: flex;
   align-items: baseline;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 3px 5px;
   font-size: 24px;
   line-height: 1.15;
   font-weight: 700;
@@ -6471,9 +6537,8 @@ dialog.modal::backdrop {
 .metric-cell-sub {
   font-size: 11.5px;
   color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.45;
+  text-wrap: balance;
 }
 
 /* Single-Row Calm FilterBar */
@@ -6501,6 +6566,26 @@ dialog.modal::backdrop {
 
 .filter-bar-left {
   flex: 1 1 320px;
+}
+
+.alert-filters .filter-bar-left {
+  flex-basis: 440px;
+}
+
+.alert-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.alert-search-field {
+  position: relative;
+}
+
+.alert-stream-filter {
+  max-width: min(170px, 100%);
 }
 
 /* Progressive Disclosure CollapsibleSection */
@@ -6580,6 +6665,7 @@ dialog.modal::backdrop {
   display: grid;
   gap: 5px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .funnel-step:last-child {
@@ -6625,7 +6711,7 @@ dialog.modal::backdrop {
 /* Calm Alert Card Grid */
 .alert-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(296px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(296px, 100%), 1fr));
   gap: 14px;
 }
 
@@ -6782,17 +6868,17 @@ dialog.modal::backdrop {
 }
 
 /* Responsive refinements for new primitives */
-@media (max-width: 960px) {
-  .metric-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .metric-cell {
-    border-bottom: 1px solid var(--sep);
-  }
+@media (max-width: 1000px) {
+  .metric-strip,
   .funnel-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .funnel-step {
+  .metric-cell:nth-child(even),
+  .funnel-step:nth-child(even) {
+    border-right: 0;
+  }
+  .metric-cell:nth-child(-n + 2),
+  .funnel-step:nth-child(-n + 2) {
     border-bottom: 1px solid var(--sep);
   }
 }
@@ -6804,12 +6890,32 @@ dialog.modal::backdrop {
   .page-wrap {
     padding: 16px 16px 36px;
   }
-  .metric-strip,
-  .funnel-strip {
-    grid-template-columns: 1fr;
-  }
   .metric-cell,
   .funnel-step {
-    border-right: 0;
+    padding: 12px;
+    gap: 4px;
+  }
+  .metric-cell-val {
+    font-size: 21px;
+  }
+  .alert-filters .filter-bar-right,
+  .alert-search {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+  .alert-search-field,
+  .alert-stream-filter {
+    grid-column: 1 / -1;
+  }
+  .alert-filters select {
+    width: 100%;
+    max-width: 100%;
+    padding-inline: 8px;
+    font-size: 12.5px;
+    text-overflow: ellipsis;
+  }
+  .alert-filters :is(select, input[type='text'], button:not(.icon-btn)) {
+    min-height: 38px;
   }
 }

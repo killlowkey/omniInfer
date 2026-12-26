@@ -126,6 +126,33 @@ function click(el) {
   })
 }
 
+test('empty alert history and high-risk filters show distinct, reversible states', async () => {
+  setFetch(async (url) => {
+    if (url.startsWith('/api/v1/alerts/stats')) {
+      return jsonResponse(Object.fromEntries(
+        Object.entries(STATS).map(([key, value]) => [key, typeof value === 'number' ? 0 : value]),
+      ))
+    }
+    return jsonResponse({ items: [], total: 0, page: 1, page_size: 12 })
+  })
+  await renderPanel()
+  assert.match(text(document.querySelector('.page-header')), /暂无告警/)
+  assert.ok(document.querySelector('[role="search"] input[aria-label="告警搜索词"]'))
+  const status = document.querySelector('select[aria-label="按处置状态筛选"]')
+  const conclusion = document.querySelector('select[aria-label="按 AI 结论筛选"]')
+  click(byText('button', '高危待复核'))
+  await act(async () => { await flush(6) })
+  assert.equal(status.value, 'pending')
+  assert.equal(conclusion.value, 'confirmed')
+  assert.equal(text(status.selectedOptions[0]), '待人工处置')
+  assert.equal(text(conclusion.selectedOptions[0]), 'VLM 确认真警')
+
+  click(byText('button', '重置筛选条件'))
+  await act(async () => { await flush(6) })
+  assert.equal(text(status.selectedOptions[0]), '全部状态')
+  assert.equal(text(conclusion.selectedOptions[0]), '全部 AI 结论')
+})
+
 test('stats 500 does not block list; retry stats recovers without touching list', async () => {
   let statsCalls = 0
   let listCalls = 0
