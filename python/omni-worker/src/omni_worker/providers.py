@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 from .engines import (
     OnnxEngine,
     decode,
+    encode,
     find_default_onnx_weight,
     validate_external_url,
     validate_key_env,
@@ -300,9 +301,110 @@ def _extract_message_text(msg: Any) -> str:
     return content if isinstance(content, str) else ""
 
 
+def _vlm_max_image_side() -> int:
+    raw = os.getenv("OMNI_VLM_MAX_IMAGE_SIDE", "").strip()
+    if raw.isdigit():
+        return int(raw)
+    if raw == "0":
+        return 0
+    return 640
+
+
+def _downscale_image_data_url(url: str, max_side: int, quality: int = 78) -> str:
+    if max_side <= 0 or not url.startswith("data:image/") or ";base64," not in url:
+        return url
+    _, payload = url.split(";base64,", 1)
+    if not payload.strip():
+        return url
+    try:
+        frame = decode(payload)
+    except Exception:  # noqa: BLE001 - leave un-decodable/mock URIs untouched
+        return url
+    h, w = frame.shape[:2]
+    cur_max = max(h, w)
+    if cur_max <= max_side:
+        return url
+    scale = max_side / float(cur_max)
+    resized = cv2.resize(
+        frame,
+        (max(1, round(w * scale)), max(1, round(h * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+    return f"data:image/jpeg;base64,{encode(resized, quality)}"
+
+
+def _downscale_messages_images(
+    messages: list[dict[str, Any]], max_side: int, quality: int = 78
+) -> list[dict[str, Any]]:
+    if max_side <= 0:
+        return messages
+    changed = False
+    out_msgs: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            out_msgs.append(msg)
+            continue
+        msg_changed = False
+        new_blocks: list[Any] = []
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "image_url":
+                new_blocks.append(block)
+                continue
+            img_val = block.get("image_url")
+            if isinstance(img_val, dict):
+                url = str(img_val.get("url", ""))
+                new_url = _downscale_image_data_url(url, max_side, quality)
+                if new_url != url:
+                    new_blocks.append({**block, "image_url": {**img_val, "url": new_url}})
+                    msg_changed = True
+                else:
+                    new_blocks.append(block)
+            elif isinstance(img_val, str):
+                new_url = _downscale_image_data_url(img_val, max_side, quality)
+                if new_url != img_val:
+                    new_blocks.append({**block, "image_url": new_url})
+                    msg_changed = True
+                else:
+                    new_blocks.append(block)
+            else:
+                new_blocks.append(block)
+        if msg_changed:
+            changed = True
+            out_msgs.append({**msg, "content": new_blocks})
+        else:
+            out_msgs.append(msg)
+    return out_msgs if changed else messages
+
+
+def _messages_have_data_images(messages: list[dict[str, Any]]) -> bool:
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "image_url":
+                continue
+            img_val = block.get("image_url")
+            url = (
+                str(img_val.get("url", ""))
+                if isinstance(img_val, dict)
+                else (img_val if isinstance(img_val, str) else "")
+            )
+            if url.startswith("data:image/") and ";base64," in url:
+                return True
+    return False
+
+
 class OpenAIAdapter(LlmProviderAdapter):
-    def options(self, c: Chat) -> dict[str, Any]:
+    def options(self, c: Chat, *, downscale_images: bool = True) -> dict[str, Any]:
         opts = super().options(c)
+        if downscale_images:
+            max_side = _vlm_max_image_side()
+            if max_side > 0 and _messages_have_data_images(opts["messages"]):
+                opts["messages"] = _downscale_messages_images(
+                    opts["messages"], max_side, quality=78
+                )
         if c.response_format is not None:
             opts["response_format"] = c.response_format
         reasoning_effort = c.reasoning_effort
@@ -314,6 +416,8 @@ class OpenAIAdapter(LlmProviderAdapter):
             reasoning_effort = "none"
         if reasoning_effort is not None:
             opts["reasoning_effort"] = reasoning_effort
+        if self.spec.engine == "ollama" and reasoning_effort == "none":
+            opts["extra_body"] = {"think": False, "keep_alive": "30m"}
         return opts
 
     def client(self) -> openai.AsyncOpenAI:
@@ -366,54 +470,108 @@ class OpenAIAdapter(LlmProviderAdapter):
 
         endpoint_key = (str(self.spec.base_url or self.spec.engine), self.name)
         unsupported = _get_unsupported_params(endpoint_key)
-        initial = dict(opts)
+        cur = dict(opts)
         if "reasoning_effort" in unsupported:
-            initial.pop("reasoning_effort", None)
-        rf = initial.get("response_format")
-        if isinstance(rf, dict) and rf.get("type") == "json_schema" and "json_schema" in unsupported:
-            if "response_format" in unsupported:
-                initial.pop("response_format", None)
-            else:
-                initial["response_format"] = {"type": "json_object"}
-        elif "response_format" in unsupported:
-            initial.pop("response_format", None)
-
-        candidates: list[tuple[str | None, dict[str, Any]]] = [(None, initial)]
-        if "reasoning_effort" in initial:
-            no_effort = {k: v for k, v in initial.items() if k != "reasoning_effort"}
-            candidates.append(("reasoning_effort", no_effort))
-        rf_cur = candidates[-1][1].get("response_format")
-        if isinstance(rf_cur, dict) and rf_cur.get("type") == "json_schema":
-            downgraded = {
-                **candidates[-1][1],
-                "response_format": {"type": "json_object"},
-            }
-            candidates.append(("json_schema", downgraded))
-        if "response_format" in initial:
-            plain = {
+            cur.pop("reasoning_effort", None)
+        if "extra_body" in unsupported:
+            cur.pop("extra_body", None)
+        elif isinstance(cur.get("extra_body"), dict):
+            eb = {
                 k: v
-                for k, v in initial.items()
-                if k not in ("reasoning_effort", "response_format")
+                for k, v in cur["extra_body"].items()
+                if k not in unsupported
             }
-            if all(c != plain for _, c in candidates):
-                candidates.append(("response_format", plain))
+            if eb:
+                cur["extra_body"] = eb
+            else:
+                cur.pop("extra_body", None)
+        rf = cur.get("response_format")
+        if (
+            isinstance(rf, dict)
+            and rf.get("type") == "json_schema"
+            and "json_schema" in unsupported
+        ):
+            if "response_format" in unsupported:
+                cur.pop("response_format", None)
+            else:
+                cur["response_format"] = {"type": "json_object"}
+        elif "response_format" in unsupported:
+            cur.pop("response_format", None)
 
-        last_err: Exception | None = None
-        for idx, (dropped_flag, candidate) in enumerate(candidates):
+        dropped_flags: list[str] = []
+        while True:
             try:
-                res = await client.chat.completions.create(**candidate, stream=stream)
-                if dropped_flag is not None:
-                    _mark_unsupported_param(endpoint_key, dropped_flag)
+                res = await client.chat.completions.create(**cur, stream=stream)
+                for flag in dropped_flags:
+                    _mark_unsupported_param(endpoint_key, flag)
                 return res
             except openai.BadRequestError as exc:
-                last_err = exc
-                if idx + 1 >= len(candidates):
+                msg = str(exc).lower()
+                next_flag: str | None = None
+                if (
+                    "think" in msg
+                    and isinstance(cur.get("extra_body"), dict)
+                    and "think" in cur["extra_body"]
+                ):
+                    eb = {k: v for k, v in cur["extra_body"].items() if k != "think"}
+                    if eb:
+                        cur["extra_body"] = eb
+                    else:
+                        cur.pop("extra_body", None)
+                    next_flag = "think"
+                elif (
+                    "keep_alive" in msg
+                    and isinstance(cur.get("extra_body"), dict)
+                    and "keep_alive" in cur["extra_body"]
+                ):
+                    eb = {
+                        k: v for k, v in cur["extra_body"].items() if k != "keep_alive"
+                    }
+                    if eb:
+                        cur["extra_body"] = eb
+                    else:
+                        cur.pop("extra_body", None)
+                    next_flag = "keep_alive"
+                elif "extra_body" in msg and "extra_body" in cur:
+                    cur.pop("extra_body", None)
+                    next_flag = "extra_body"
+                elif "reasoning_effort" in msg and "reasoning_effort" in cur:
+                    cur.pop("reasoning_effort", None)
+                    next_flag = "reasoning_effort"
+                elif (
+                    ("json_schema" in msg or "schema" in msg)
+                    and isinstance(cur.get("response_format"), dict)
+                    and cur["response_format"].get("type") == "json_schema"
+                ):
+                    cur["response_format"] = {"type": "json_object"}
+                    next_flag = "json_schema"
+                elif "reasoning_effort" in cur:
+                    cur.pop("reasoning_effort", None)
+                    next_flag = "reasoning_effort"
+                elif "extra_body" in cur:
+                    cur.pop("extra_body", None)
+                    next_flag = "extra_body"
+                elif (
+                    isinstance(cur.get("response_format"), dict)
+                    and cur["response_format"].get("type") == "json_schema"
+                ):
+                    cur["response_format"] = {"type": "json_object"}
+                    next_flag = "json_schema"
+                elif "response_format" in cur:
+                    cur.pop("response_format", None)
+                    next_flag = "response_format"
+
+                if next_flag is None:
                     raise
-        assert last_err is not None
-        raise last_err
+                dropped_flags.append(next_flag)
 
     async def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]:
-        opts = self.options(c)
+        opts = self.options(c, downscale_images=False)
+        max_side = _vlm_max_image_side()
+        if max_side > 0 and _messages_have_data_images(opts["messages"]):
+            opts["messages"] = await asyncio.to_thread(
+                _downscale_messages_images, opts["messages"], max_side, 78
+            )
         async with self._use_client() as client:
             if c.stream:
                 chunks = await self._create_completion(client, opts, stream=True)

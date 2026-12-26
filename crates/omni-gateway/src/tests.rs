@@ -1899,9 +1899,13 @@ async fn vlm_analyze_sends_structured_json_and_handles_thinking_output() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0]["reasoning_effort"], "none");
     assert_eq!(reqs[0]["response_format"]["type"], "json_schema");
-    let prompt_text = reqs[0]["messages"][0]["content"][0]["text"]
-        .as_str()
+    let user_msg = reqs[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
         .unwrap();
+    let prompt_text = user_msg["content"][0]["text"].as_str().unwrap();
     assert!(prompt_text.contains("检测："));
     assert!(!prompt_text.contains("输入：null"));
     assert!(!prompt_text.contains("复核：null"));
@@ -2097,8 +2101,10 @@ async fn alerts_evidence_semantic_search_flywheel_negative_memory_and_zero_shot(
                     let seen_c = seen_c.clone();
                     let idx_c = idx_c.clone();
                     async move {
-                        let txt = body["messages"][0]["content"][0]["text"]
-                            .as_str()
+                        let txt = body["messages"]
+                            .as_array()
+                            .and_then(|msgs| msgs.iter().find(|m| m["role"] == "user"))
+                            .and_then(|m| m["content"][0]["text"].as_str())
                             .unwrap_or("")
                             .to_owned();
                         seen_c.lock().unwrap().push(txt);
@@ -2745,8 +2751,10 @@ async fn self_contained_stream_modes_and_hybrid_compounding() {
                 let vcb = vcb.clone();
                 async move {
                     vc.fetch_add(1, Ordering::SeqCst);
-                    let img_cnt = req["messages"][0]["content"]
+                    let img_cnt = req["messages"]
                         .as_array()
+                        .and_then(|msgs| msgs.iter().find(|m| m["role"] == "user"))
+                        .and_then(|m| m["content"].as_array())
                         .map(|arr| {
                             arr.iter()
                                 .filter(|b| b["type"].as_str() == Some("image_url"))
@@ -3287,11 +3295,11 @@ async fn alert_semantic_search_uses_llm_rerank_and_polarity_guard() {
     let client = reqwest::Client::new();
     let cookie = admin_cookie(&app);
 
-    // 1. Paraphrased semantic query succeeds via LLM rerank
+    // 1. Paraphrased semantic query succeeds via explicit LLM rerank
     let res: Value = client
         .post(format!("{base}/api/v1/alerts/search"))
         .header(header::COOKIE, &cookie)
-        .json(&json!({"query": "画面里有人在走动"}))
+        .json(&json!({"query": "画面里有人在走动", "rerank": true}))
         .send()
         .await
         .unwrap()
@@ -3308,7 +3316,7 @@ async fn alert_semantic_search_uses_llm_rerank_and_polarity_guard() {
     let neg_res: Value = client
         .post(format!("{base}/api/v1/alerts/search"))
         .header(header::COOKIE, &cookie)
-        .json(&json!({"query": "未带安全帽"}))
+        .json(&json!({"query": "未带安全帽", "rerank": true}))
         .send()
         .await
         .unwrap()
@@ -3387,7 +3395,7 @@ async fn alert_semantic_search_caches_rerank_and_cools_down_failing_llm() {
         let r: Value = client
             .post(format!("{base}/api/v1/alerts/search"))
             .header(header::COOKIE, &cookie)
-            .json(&json!({"query": "仓库有人搬运"}))
+            .json(&json!({"query": "仓库有人搬运", "rerank": true}))
             .send()
             .await
             .unwrap()
@@ -3403,7 +3411,7 @@ async fn alert_semantic_search_caches_rerank_and_cools_down_failing_llm() {
     let fail_r: Value = client
         .post(format!("{base}/api/v1/alerts/search"))
         .header(header::COOKIE, &cookie)
-        .json(&json!({"query": "触发故障"}))
+        .json(&json!({"query": "触发故障", "rerank": true}))
         .send()
         .await
         .unwrap()
@@ -3418,7 +3426,7 @@ async fn alert_semantic_search_caches_rerank_and_cools_down_failing_llm() {
     let cooled: Value = client
         .post(format!("{base}/api/v1/alerts/search"))
         .header(header::COOKIE, &cookie)
-        .json(&json!({"query": "仓库入口人员"}))
+        .json(&json!({"query": "仓库入口人员", "rerank": true}))
         .send()
         .await
         .unwrap()
@@ -3432,4 +3440,743 @@ async fn alert_semantic_search_caches_rerank_and_cools_down_failing_llm() {
         calls_after_fail,
         "cooldown should skip failing LLM"
     );
+}
+
+#[tokio::test]
+async fn visual_search_matches_color_clothing_phone_and_rejects_wrong_color() {
+    let app = new_app();
+    let ts = now();
+
+    let white_and_phone = json!({
+        "id": "al_white_phone",
+        "stream_id": "cam_office",
+        "stream_name": "办公区通道",
+        "pipeline_id": "security",
+        "created": ts,
+        "triage_result": "confirmed",
+        "status": "pending",
+        "risk_level": "medium",
+        "small_model": {
+            "score": 0.91,
+            "detections": [
+                {"label": "person", "score": 0.91},
+                {"label": "cell phone", "score": 0.84}
+            ]
+        },
+        "visual_index": {
+            "objects": ["person", "cell phone"],
+            "object_zh": ["人", "手机"],
+            "colors": ["白色", "黑色"],
+            "person_attributes": [
+                {"upper_color": "白色", "lower_color": "黑色", "has_phone": true, "has_bag": false}
+            ],
+            "tags": ["人", "手机", "白色衣服", "白色上衣", "白衣", "黑色裤子", "手持手机"],
+            "caption": "画面中可见1人（穿白色上衣、黑色下装，疑似手持手机），可见物体：人、手机"
+        },
+        "vlm_review": null
+    });
+    let black_and_phone = json!({
+        "id": "al_black_phone",
+        "stream_id": "cam_office",
+        "stream_name": "办公区通道",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(30),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {
+            "score": 0.72,
+            "detections": [
+                {"label": "person", "score": 0.72},
+                {"label": "cell phone", "score": 0.65}
+            ]
+        },
+        "visual_index": {
+            "objects": ["person", "cell phone"],
+            "object_zh": ["人", "手机"],
+            "colors": ["黑色"],
+            "person_attributes": [
+                {"upper_color": "黑色", "lower_color": "黑色", "has_phone": true, "has_bag": false}
+            ],
+            "tags": ["人", "手机", "黑色衣服", "黑色上衣", "黑衣", "手持手机"],
+            "caption": "画面中可见1人（穿黑色上衣、黑色下装，疑似手持手机），可见物体：人、手机"
+        },
+        "vlm_review": null
+    });
+    let white_only = json!({
+        "id": "al_white_only",
+        "stream_id": "cam_gate",
+        "stream_name": "园区大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(60),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {
+            "score": 0.63,
+            "detections": [{"label": "person", "score": 0.63}]
+        },
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色", "蓝色"],
+            "person_attributes": [
+                {"upper_color": "白色", "lower_color": "蓝色", "has_phone": false, "has_bag": false}
+            ],
+            "tags": ["人", "白色衣服", "白色上衣", "白衣", "蓝色裤子"],
+            "caption": "画面中可见1人（穿白色上衣、蓝色下装），可见物体：人"
+        },
+        "vlm_review": null
+    });
+    let layered_jacket = json!({
+        "id": "al_layered_white",
+        "stream_id": "cam_gate",
+        "stream_name": "园区大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(90),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {
+            "score": 0.68,
+            "detections": [{"label": "person", "score": 0.68}]
+        },
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["黑色", "白色"],
+            "person_attributes": [
+                {"upper_color": "黑色", "secondary_upper_color": "白色", "lower_color": "黑色", "has_phone": false, "has_bag": false}
+            ],
+            "tags": ["人", "黑色上衣", "白色内搭"],
+            "caption": "画面中可见1人（穿黑色外套、白色内搭）"
+        },
+        "vlm_review": null
+    });
+    for a in [&white_and_phone, &black_and_phone, &white_only, &layered_jacket] {
+        app.db.put("alerts", a).unwrap();
+        app.index_alert_record(a).unwrap();
+    }
+
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    // 1. "白色衣服" / "穿白衣" / "白T恤" must hit white_and_phone, white_only & layered_jacket (secondary_upper_color), NEVER black_and_phone
+    for q in ["白色衣服", "穿白衣", "白T恤"] {
+        let res: Value = client
+            .post(format!("{base}/api/v1/alerts/search"))
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"query": q}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(res["search_mode"], "visual_hybrid");
+        assert_eq!(res["visual_indexed"], 4);
+        assert!(res["latency_ms"].as_u64().is_some());
+        let ids: Vec<&str> = res["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"al_white_phone"), "query {q} missed al_white_phone: {res}");
+        assert!(ids.contains(&"al_white_only"), "query {q} missed al_white_only: {res}");
+        assert!(ids.contains(&"al_layered_white"), "query {q} missed al_layered_white: {res}");
+        assert!(!ids.contains(&"al_black_phone"), "query {q} falsely matched black shirt: {res}");
+        assert!(
+            res["items"][0]["search_reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "missing search_reason for {q}: {res}"
+        );
+    }
+
+    // 2. "手机" hits phone alerts only
+    let phone_res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "手机"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let phone_ids: Vec<&str> = phone_res["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
+    assert!(phone_ids.contains(&"al_white_phone"));
+    assert!(phone_ids.contains(&"al_black_phone"));
+    assert!(!phone_ids.contains(&"al_white_only"));
+
+    // 3. Compound query "白色衣服 手机" ranks full match FIRST with strictly higher score than partial hits
+    let comp_res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "白色衣服 手机"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = comp_res["items"].as_array().unwrap();
+    assert!(items.len() >= 2, "expected multiple scored results: {comp_res}");
+    assert_eq!(items[0]["id"], "al_white_phone");
+    let top_score = items[0]["search_score"].as_f64().unwrap();
+    let second_score = items[1]["search_score"].as_f64().unwrap();
+    assert!(
+        top_score - second_score >= 0.15,
+        "expected differentiated compound scores (top={top_score}, second={second_score}): {comp_res}"
+    );
+    assert!(
+        items[0]["search_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("白色") && r.contains("手机")),
+        "expected reason to explain both features: {}",
+        items[0]["search_reason"]
+    );
+}
+
+#[tokio::test]
+async fn alerts_reindex_backfills_visual_index_from_worker_describe() {
+    let describe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dc_srv = describe_calls.clone();
+    let worker = serve(Router::new().route(
+        "/vision/describe",
+        post(move |Json(body): Json<Value>| {
+            let dc = dc_srv.clone();
+            async move {
+                dc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(body["image"].as_str().is_some_and(|s| !s.is_empty()));
+                // Must NOT forward plugin-filtered `small_model.detections` so worker runs full COCO 80-class detection.
+                assert!(
+                    body.get("detections").is_none(),
+                    "reindex must omit filtered detections, got: {body}"
+                );
+                Json(json!({
+                    "objects": ["person", "cell phone"],
+                    "object_zh": ["人", "手机"],
+                    "colors": ["白色", "黑色"],
+                    "person_attributes": [
+                        {"upper_color": "白色", "lower_color": "黑色", "has_phone": true, "has_bag": false}
+                    ],
+                    "tags": ["人", "手机", "白色衣服", "白色上衣", "白衣", "手持手机"],
+                    "caption": "画面中可见1人穿白色上衣手持手机",
+                    "latency_ms": 9.5
+                }))
+            }
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_desc", "url": worker, "seen": now(), "capabilities": ["onnx", "mock"]}),
+        )
+        .unwrap();
+
+    // Save legacy alert lacking visual_index with full.jpg on disk
+    let full_url = app
+        .artifacts
+        .save_evidence_base64("al_legacy_vis", "full.jpg", "AQIDBA==")
+        .unwrap();
+    let legacy = json!({
+        "id": "al_legacy_vis",
+        "stream_id": "cam_legacy",
+        "stream_name": "老旧摄像头",
+        "pipeline_id": "security",
+        "created": now(),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "medium",
+        "small_model": {"score": 0.77, "detections": [{"label": "person", "score": 0.77}]},
+        "evidence": {"full": full_url},
+        "vlm_review": null
+    });
+    app.db.put("alerts", &legacy).unwrap();
+    app.index_alert_record(&legacy).unwrap();
+
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    // Unauthenticated request rejected (admin auth required)
+    let unauth = client
+        .post(format!("{base}/api/v1/alerts/reindex"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Before reindex, searching "白色衣服" finds nothing
+    let before: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "白色衣服"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(before["total"], 0);
+
+    // Reindex backfills visual_index
+    let reidx: Value = client
+        .post(format!("{base}/api/v1/alerts/reindex"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"force": false, "limit": 100}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reidx["ok"], true);
+    assert_eq!(reidx["processed"], 1);
+    assert_eq!(reidx["updated"], 1);
+    assert_eq!(reidx["failed"], 0);
+    assert!(reidx["latency_ms"].as_u64().is_some());
+    assert_eq!(describe_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Immediately searchable after reindex
+    let after: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "白色衣服"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after["search_mode"], "visual_hybrid");
+    assert_eq!(after["total"], 1);
+    assert_eq!(after["items"][0]["id"], "al_legacy_vis");
+
+    // Second reindex with force=false skips already-indexed alert
+    let reidx2: Value = client
+        .post(format!("{base}/api/v1/alerts/reindex"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"force": false, "limit": 100}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reidx2["updated"], 0);
+    assert_eq!(reidx2["skipped"], 1);
+    assert_eq!(describe_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn vlm_review_uses_batch_crop_compact_prompt_system_and_persists_scene_tags() {
+    let crop_batch_req = Arc::new(Mutex::new(None::<Value>));
+    let crop_batch_srv = crop_batch_req.clone();
+    let chat_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let chat_reqs_srv = chat_reqs.clone();
+
+    let worker = serve(
+        Router::new()
+            .route(
+                "/crop/batch",
+                post(move |Json(body): Json<Value>| {
+                    let cbr = crop_batch_srv.clone();
+                    async move {
+                        let count = body["boxes"].as_array().map_or(0, Vec::len);
+                        *cbr.lock().unwrap() = Some(body);
+                        let imgs: Vec<&str> = (0..count).map(|_| "AQIDBA==").collect();
+                        Json(json!({"images": imgs}))
+                    }
+                }),
+            )
+            .route(
+                "/chat",
+                post(move |Json(body): Json<Value>| {
+                    let cr = chat_reqs_srv.clone();
+                    async move {
+                        cr.lock().unwrap().push(body);
+                        Json(json!({
+                            "text": "{\"confirmed\": true, \"description\": \"车间通道人员未戴安全帽\", \"reason\": \"清晰无安全帽\", \"risk_level\": \"high\", \"confidence\": 0.91, \"scene_tags\": [\"白色上衣\", \"手持手机\", \"车间通道\"]}",
+                            "input_tokens": 95,
+                            "output_tokens": 35
+                        }))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_batch", "url": worker, "seen": now(), "capabilities": ["ollama", "onnx"]}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "pipelines",
+            &json!({
+                "id": "batch_vlm_pipe",
+                "nodes": [
+                    {"id": "0", "type": "input"},
+                    {"id": "1", "type": "roi_crop"},
+                    {"id": "2", "type": "vlm_analyze", "model": "ollama-qwen3-vl", "prompt": "复核安全帽"}
+                ],
+                "edges": [
+                    {"source": "0", "target": "1"},
+                    {"source": "1", "target": "2"}
+                ]
+            }),
+        )
+        .unwrap();
+
+    // 3 detections where #2 overlaps #1 heavily -> default max_crops=2 picks #1 and #3 (non-overlapping)
+    let input = json!({
+        "stream_id": "cam_dedup",
+        "stream_name": "车间通道",
+        "score": 0.72,
+        "image": "AQIDBA==",
+        "detections": [
+            {"label": "no_helmet", "score": 0.723456789012345, "box": [120.123456789, 40.2, 210.8, 180.9], "dwell_sec": 5.2},
+            {"label": "no_helmet", "score": 0.70, "box": [122.0, 42.0, 208.0, 178.0]},
+            {"label": "cell phone", "score": 0.61, "box": [320.0, 100.0, 380.0, 160.0]}
+        ]
+    });
+
+    let r1 = app.run("batch_vlm_pipe", input.clone(), None).await.unwrap();
+    assert_eq!(r1["confirmed"], true);
+
+    // Check /crop/batch payload
+    let batch_payload = crop_batch_req.lock().unwrap().clone().unwrap();
+    assert_eq!(batch_payload["max_side"], 384);
+    assert_eq!(batch_payload["boxes"].as_array().unwrap().len(), 2);
+
+    // Check /chat payload: system prompt, max_tokens=320, reasoning_effort=none, compact detections, scene_tags schema
+    let reqs = chat_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["max_tokens"], 320);
+    assert_eq!(reqs[0]["temperature"], 0.1);
+    assert_eq!(reqs[0]["reasoning_effort"], "none");
+    assert_eq!(reqs[0]["messages"][0]["role"], "system");
+    let sys_txt = reqs[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(sys_txt.contains("scene_tags"));
+    assert!(sys_txt.contains("海报"));
+    let user_txt = reqs[0]["messages"][1]["content"][0]["text"].as_str().unwrap();
+    assert!(user_txt.contains("1. no_helmet 72% [120,40,211,181] 停留5.2s"), "got: {user_txt}");
+    assert!(!user_txt.contains("0.723456789012345"), "raw float leaked: {user_txt}");
+    assert_eq!(
+        reqs[0]["response_format"]["json_schema"]["schema"]["properties"]["scene_tags"]["type"],
+        "string"
+    );
+    drop(reqs);
+
+    // Verify scene_tags persisted into vlm_review & visual_index & searchable
+    let alert_id = r1["alert_id"].as_str().unwrap();
+    let alert = app.db.get("alerts", alert_id).unwrap();
+    assert_eq!(alert["vlm_review"]["scene_tags"], json!(["白色上衣", "手持手机", "车间通道"]));
+    assert!(
+        alert["visual_index"]["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "白色上衣")
+    );
+
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+    let sres: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, admin_cookie(&app))
+        .json(&json!({"query": "白色上衣"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sres["total"], 1);
+    assert_eq!(sres["items"][0]["id"], alert_id);
+
+    // Repeating identical stream trigger within dedup window reuses cached VLM result (no 2nd /chat)
+    let r2 = app.run("batch_vlm_pipe", input, None).await.unwrap();
+    assert_eq!(r2["confirmed"], true);
+    assert_eq!(r2["vlm_dedup_hit"], true);
+    assert_eq!(chat_reqs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn default_alert_search_skips_slow_llm_and_returns_fast() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let cc_srv = chat_calls.clone();
+    let worker = serve(Router::new().route(
+        "/chat",
+        post(move || {
+            let cc = cc_srv.clone();
+            async move {
+                cc.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Json(json!({"text": "{\"results\":[]}"}))
+            }
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_slow", "url": worker, "seen": now(), "capabilities": ["ollama"]}),
+        )
+        .unwrap();
+    let a = json!({
+        "id": "al_fast_1",
+        "stream_id": "cam_f",
+        "stream_name": "快速检索测试点位",
+        "pipeline_id": "security",
+        "created": now(),
+        "triage_result": "confirmed",
+        "status": "pending",
+        "risk_level": "high",
+        "small_model": {"score": 0.85, "detections": [{"label": "no_helmet", "score": 0.85}]},
+        "vlm_review": {"model": "ollama-qwen3-vl", "confirmed": true, "description": "发现未戴安全帽工人"}
+    });
+    app.db.put("alerts", &a).unwrap();
+    app.index_alert_record(&a).unwrap();
+
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    let t0 = std::time::Instant::now();
+    let res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "未戴安全帽"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(elapsed_ms < 500, "default search should be fast, took {elapsed_ms}ms");
+    assert_eq!(res["search_mode"], "lexical_hybrid");
+    assert_eq!(res["total"], 1);
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 0, "default search must not call slow LLM");
+
+    // Opt-in rerank=true respects strict 1800ms timeout and falls back gracefully
+    let t1 = std::time::Instant::now();
+    let rerank_res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "未戴安全帽", "rerank": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rerank_elapsed_ms = t1.elapsed().as_millis();
+    assert!(rerank_elapsed_ms < 3000, "rerank should time out at ~1800ms, took {rerank_elapsed_ms}ms");
+    assert_eq!(rerank_res["search_mode"], "lexical_hybrid");
+    assert_eq!(rerank_res["total"], 1);
+}
+
+#[tokio::test]
+async fn open_vocab_vlm_caption_string_scene_tags_and_compound_chinese_queries() {
+    // 1. normalize_scene_tags accepts both comma-separated strings (qwen3-vl:2b safe) and arrays
+    assert_eq!(
+        flows::normalize_scene_tags(Some(&json!("白色上衣，手持手机、红色凳子; 办公室\n白色上衣"))),
+        vec!["白色上衣", "手持手机", "红色凳子", "办公室"]
+    );
+    assert_eq!(
+        flows::normalize_scene_tags(Some(&json!(["戴眼镜", " 笔记本电脑 ", "戴眼镜"]))),
+        vec!["戴眼镜", "笔记本电脑"]
+    );
+
+    // 2. Mock worker supports both fast local /vision/describe and array-free VLM /chat captioning
+    let vlm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let vc_srv = vlm_calls.clone();
+    let seen_schema = Arc::new(Mutex::new(None::<Value>));
+    let ss_srv = seen_schema.clone();
+    let worker = serve(
+        Router::new()
+            .route(
+                "/vision/describe",
+                post(|| async {
+                    Json(json!({
+                        "objects": ["person", "cell phone"],
+                        "object_zh": ["人", "手机"],
+                        "colors": ["白色", "黑色"],
+                        "person_attributes": [
+                            {"upper_color": "白色", "lower_color": "黑色", "has_phone": true, "has_bag": false}
+                        ],
+                        "tags": ["人", "手机", "白色衣服", "白色上衣", "白衣", "手持手机"],
+                        "caption": "画面中可见1人穿白色上衣手持手机"
+                    }))
+                }),
+            )
+            .route(
+                "/chat",
+                post(move |Json(body): Json<Value>| {
+                    let vc = vc_srv.clone();
+                    let ss = ss_srv.clone();
+                    async move {
+                        vc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(body["max_tokens"], 180);
+                        assert_eq!(body["reasoning_effort"], "none");
+                        assert_eq!(body["temperature"], 0.1);
+                        *ss.lock().unwrap() = Some(body["response_format"]["json_schema"]["schema"].clone());
+                        Json(json!({
+                            "text": "{\"scene\":\"会议室\",\"people\":\"一名穿白色衣服拿着手机的人\",\"objects\":\"红色凳子,数字会议系统,电脑\"}",
+                            "input_tokens": 90,
+                            "output_tokens": 42
+                        }))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_vlm_cap", "url": worker, "seen": now(), "capabilities": ["ollama", "onnx"]}),
+        )
+        .unwrap();
+
+    let full_url = app
+        .artifacts
+        .save_evidence_base64("al_openvocab", "full.jpg", "AQIDBA==")
+        .unwrap();
+    let alert = json!({
+        "id": "al_openvocab",
+        "stream_id": "cam_meet",
+        "stream_name": "三楼会议室",
+        "pipeline_id": "security",
+        "created": now(),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.78, "detections": [{"label": "person", "score": 0.78}]},
+        "evidence": {"full": full_url},
+        "vlm_review": null
+    });
+    let distractor = json!({
+        "id": "al_only_person",
+        "stream_id": "cam_meet",
+        "stream_name": "三楼会议室",
+        "pipeline_id": "security",
+        "created": now(),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.70, "detections": [{"label": "person", "score": 0.70}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["黑色"],
+            "person_attributes": [
+                {"upper_color": "黑色", "lower_color": "黑色", "has_phone": false, "has_bag": false}
+            ],
+            "tags": ["人", "黑色衣服", "黑色上衣"],
+            "caption": "画面中可见1人穿黑色上衣",
+            "vlm_caption": "走廊；一名穿黑衣走过的人；可见：墙面",
+            "vlm_indexed": true
+        },
+        "vlm_review": null
+    });
+    app.db.put("alerts", &alert).unwrap();
+    app.index_alert_record(&alert).unwrap();
+    app.db.put("alerts", &distractor).unwrap();
+    app.index_alert_record(&distractor).unwrap();
+
+    // 3. Reindex runs local /vision/describe sync and queues background VLM captioning
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    let reidx: Value = client
+        .post(format!("{base}/api/v1/alerts/reindex"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"force": false, "limit": 100}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reidx["ok"], true);
+    assert_eq!(reidx["updated"], 1);
+    assert_eq!(reidx["vlm_queued"], 1);
+
+    // Wait briefly for the spawned background VLM caption task to persist
+    for _ in 0..40 {
+        let cur = app.db.get("alerts", "al_openvocab").unwrap();
+        if cur["visual_index"]["vlm_indexed"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let updated_alert = app.db.get("alerts", "al_openvocab").unwrap();
+    assert_eq!(updated_alert["visual_index"]["vlm_indexed"], true);
+    assert!(
+        updated_alert["visual_index"]["vlm_caption"]
+            .as_str()
+            .is_some_and(|s| s.contains("红色凳子") && s.contains("数字会议系统"))
+    );
+    assert_eq!(vlm_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Verify array-free JSON schema was sent to VLM
+    let schema = seen_schema.lock().unwrap().clone().unwrap();
+    assert_eq!(schema["properties"]["scene"]["type"], "string");
+    assert_eq!(schema["properties"]["people"]["type"], "string");
+    assert_eq!(schema["properties"]["objects"]["type"], "string");
+
+    // 4. Compound Chinese & open-vocab queries match accurately and rank al_openvocab FIRST
+    for q in [
+        "拿着手机的人",
+        "穿白色衣服拿着手机的人",
+        "红色凳子",
+        "数字会议系统",
+    ] {
+        let res: Value = client
+            .post(format!("{base}/api/v1/alerts/search"))
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"query": q}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(res["search_mode"], "visual_hybrid", "query={q}");
+        let items = res["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "query {q} returned no hits: {res}");
+        assert_eq!(items[0]["id"], "al_openvocab", "query {q} ranked wrong top item: {res}");
+        if items.len() > 1 {
+            let top = items[0]["search_score"].as_f64().unwrap();
+            let second = items[1]["search_score"].as_f64().unwrap();
+            assert!(
+                top > second,
+                "query {q} expected top ({top}) > second ({second}): {res}"
+            );
+        }
+    }
 }

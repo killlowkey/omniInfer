@@ -177,6 +177,27 @@ export type AlertEvidence = {
   crops?: string[]
 }
 
+export type AlertPersonAttribute = {
+  upper_color?: string
+  lower_color?: string
+  has_phone?: boolean
+  has_bag?: boolean
+  box?: number[]
+}
+
+export type AlertVisualIndex = {
+  objects?: string[]
+  object_zh?: string[]
+  colors?: string[]
+  person_attributes?: AlertPersonAttribute[]
+  tags?: string[]
+  caption?: string
+  vlm_caption?: string
+  vlm_indexed?: boolean
+}
+
+export type AlertSearchMode = 'visual_hybrid' | 'lexical_hybrid' | 'llm_rerank' | string
+
 export type AlertRecord = {
   id: string
   run_id: string
@@ -211,10 +232,12 @@ export type AlertRecord = {
     risk_level?: string
     description: string
     reason?: string
+    scene_tags?: string[]
     latency_ms: number
     input_tokens: number
     output_tokens: number
   } | null
+  visual_index?: AlertVisualIndex | null
   answer?: string
   evidence?: AlertEvidence
   human_feedback?: {
@@ -2012,16 +2035,41 @@ export function searchAlertsSemantic(
     stream_id?: string
     triage_result?: string
     status?: string
+    rerank?: boolean
   },
   signal?: AbortSignal,
 ) {
   return request<{
     query: string
-    search_mode?: 'llm_rerank' | 'lexical_hybrid'
+    search_mode?: AlertSearchMode
     rerank_model?: string | null
+    latency_ms?: number
+    visual_indexed?: number
     total: number
     items: AlertRecord[]
   }>('alerts/search', body, signal)
+}
+
+export type ReindexAlertVisualsResponse = {
+  ok: boolean
+  processed: number
+  updated: number
+  skipped: number
+  failed: number
+  latency_ms?: number
+  vlm_queued?: number
+}
+
+export function reindexAlertVisuals(
+  body?: { force?: boolean; limit?: number },
+  signal?: AbortSignal,
+) {
+  return request<ReindexAlertVisualsResponse>(
+    'alerts/reindex',
+    body ?? {},
+    signal,
+    'POST',
+  )
 }
 
 export function listFeedbackSamples(params?: {

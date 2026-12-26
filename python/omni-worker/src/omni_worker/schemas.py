@@ -105,6 +105,23 @@ class Crop(BaseModel):
     image: str
     box: tuple[float, float, float, float]
     pad_ratio: float = Field(default=0.0, ge=0.0, le=0.5)
+    max_side: int = Field(default=384, ge=32, le=2048)
+
+
+class CropBatch(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    image: str
+    boxes: list[tuple[float, float, float, float]] = Field(
+        default_factory=list, max_length=64
+    )
+    pad_ratio: float = Field(default=0.15, ge=0.0, le=0.5)
+    max_side: int = Field(default=384, ge=32, le=2048)
+
+
+class VisionDescribe(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    image: str
+    detections: list[dict[str, Any]] | None = None
 
 
 AnalysisMode = Literal["small_only", "hybrid", "large_only"]

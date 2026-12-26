@@ -82,10 +82,13 @@ class Plugin(AlgorithmPlugin):
         )
         for cnt in fire_contours:
             area = cv2.contourArea(cnt)
-            if area < min_fire_area:
+            # Ignore full-frame uniform orange wash (>= 80% of frame)
+            if area < min_fire_area or area >= frame_area * 0.80:
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
-            conf = min(0.98, 0.55 + (area / frame_area) * 8.0)
+            # Calibrate score modestly so large ambient glows don't max out at 0.98
+            ratio = area / frame_area
+            conf = min(0.92, 0.48 + ratio * 6.0) if ratio <= 0.45 else 0.72
             detections.append(
                 {
                     "label": "fire",
@@ -109,7 +112,7 @@ class Plugin(AlgorithmPlugin):
             if area < min_smoke_area or area >= frame_area * 0.85:
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
-            conf = min(0.95, 0.50 + (area / frame_area) * 4.0)
+            conf = min(0.90, 0.46 + (area / frame_area) * 3.5)
             detections.append(
                 {
                     "label": "smoke",
@@ -117,6 +120,33 @@ class Plugin(AlgorithmPlugin):
                     "box": [float(x), float(y), float(x + bw), float(y + bh)],
                 }
             )
+
+        # Deduplicate strongly overlapping same-label bounding boxes
+        deduped: list[Data] = []
+        for cand in sorted(
+            detections, key=lambda d: float(d.get("score", 0.0)), reverse=True
+        ):
+            cb = cand["box"]
+            c_area = max(1e-6, (cb[2] - cb[0]) * (cb[3] - cb[1]))
+            duplicate = False
+            for kept in deduped:
+                if kept["label"] != cand["label"]:
+                    continue
+                kb = kept["box"]
+                ix1 = max(cb[0], kb[0])
+                iy1 = max(cb[1], kb[1])
+                ix2 = min(cb[2], kb[2])
+                iy2 = min(cb[3], kb[3])
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                if inter <= 0.0:
+                    continue
+                k_area = max(1e-6, (kb[2] - kb[0]) * (kb[3] - kb[1]))
+                if inter / max(1e-6, c_area + k_area - inter) >= 0.55:
+                    duplicate = True
+                    break
+            if not duplicate:
+                deduped.append(cand)
+        detections = deduped
 
         allowed = data.get("classes") or self.spec.classes
         if allowed:

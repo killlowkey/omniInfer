@@ -28,6 +28,232 @@ fn strip_heavy_images(v: &Value) -> Value {
     out
 }
 
+pub(crate) struct VlmDedupEntry {
+    created: Instant,
+    primary_box: Option<[f64; 4]>,
+    confirmed: bool,
+    description: Value,
+    reason: Option<String>,
+    risk_level: Option<String>,
+    vlm_confidence: Option<f64>,
+    scene_tags: Vec<String>,
+}
+
+/// Bounded short-term stream-level cache to avoid hammering the VLM on identical static scenes.
+/// Controlled by `OMNI_VLM_DEDUP_SEC` (default 12s, `0` disables). Never applies without `stream_id`.
+#[derive(Default)]
+pub(crate) struct VlmReviewCache {
+    entries: HashMap<String, VlmDedupEntry>,
+}
+
+impl VlmReviewCache {
+    const MAX_ENTRIES: usize = 512;
+
+    fn window() -> Duration {
+        let secs = std::env::var("OMNI_VLM_DEDUP_SEC")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(12);
+        Duration::from_secs(secs.min(120))
+    }
+
+    fn get(&mut self, key: &str, primary_box: Option<[f64; 4]>) -> Option<&VlmDedupEntry> {
+        let window = Self::window();
+        if window.is_zero() {
+            return None;
+        }
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|e| e.created.elapsed() > window);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let entry = self.entries.get(key)?;
+        match (entry.primary_box, primary_box) {
+            (Some(a), Some(b)) if box_iou(&a, &b) >= 0.65 => Some(entry),
+            (None, None) => Some(entry),
+            _ => None,
+        }
+    }
+
+    fn insert(&mut self, key: String, entry: VlmDedupEntry) {
+        let window = Self::window();
+        if window.is_zero() {
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.retain(|_, v| v.created.elapsed() <= window);
+            if self.entries.len() >= Self::MAX_ENTRIES
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.created)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, entry);
+    }
+}
+
+fn parse_box(val: &Value) -> Option<[f64; 4]> {
+    let arr = val.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let coords = [
+        arr[0].as_f64()?,
+        arr[1].as_f64()?,
+        arr[2].as_f64()?,
+        arr[3].as_f64()?,
+    ];
+    if coords.iter().all(|v| v.is_finite()) && coords[2] > coords[0] && coords[3] > coords[1] {
+        Some(coords)
+    } else {
+        None
+    }
+}
+
+fn box_iou(a: &[f64; 4], b: &[f64; 4]) -> f64 {
+    let x1 = a[0].max(b[0]);
+    let y1 = a[1].max(b[1]);
+    let x2 = a[2].min(b[2]);
+    let y2 = a[3].min(b[3]);
+    let inter = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+    let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    inter / (area_a + area_b - inter).max(f64::EPSILON)
+}
+
+fn select_diverse_crop_boxes(dets: &[Value], max_crops: usize) -> Vec<Value> {
+    let mut ranked: Vec<(f64, [f64; 4], &Value)> = dets
+        .iter()
+        .filter_map(|d| {
+            let bval = d.get("box")?;
+            let coords = parse_box(bval)?;
+            let score = d.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+            Some((score, coords, bval))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut chosen: Vec<[f64; 4]> = Vec::with_capacity(max_crops);
+    let mut out: Vec<Value> = Vec::with_capacity(max_crops);
+    for (_, coords, bval) in ranked {
+        if chosen.len() >= max_crops {
+            break;
+        }
+        if chosen.iter().all(|c| box_iou(c, &coords) < 0.5) {
+            chosen.push(coords);
+            out.push(bval.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn format_detections_compact(val: &Value) -> String {
+    let Some(dets) = val.as_array() else {
+        return val.to_string();
+    };
+    if dets.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(dets.len().min(12));
+    for (idx, d) in dets.iter().take(12).enumerate() {
+        let label = d["label"].as_str().unwrap_or("unknown");
+        let mut parts = vec![format!("{}. {label}", idx + 1)];
+        if let Some(sc) = d["score"].as_f64().filter(|v| v.is_finite()) {
+            parts.push(format!("{}%", (sc.clamp(0.0, 1.0) * 100.0).round() as i64));
+        }
+        if let Some(b) = d.get("box").and_then(parse_box) {
+            parts.push(format!(
+                "[{},{},{},{}]",
+                b[0].round() as i64,
+                b[1].round() as i64,
+                b[2].round() as i64,
+                b[3].round() as i64
+            ));
+        }
+        if let Some(dwell) = d["dwell_sec"].as_f64().filter(|v| v.is_finite() && *v > 0.0) {
+            parts.push(format!("停留{dwell:.1}s"));
+        }
+        lines.push(parts.join(" "));
+    }
+    if dets.len() > 12 {
+        lines.push(format!("...共{}个目标", dets.len()));
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn normalize_scene_tags(raw: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_tag = |s: &str| {
+        if out.len() >= 12 {
+            return;
+        }
+        let cleaned: String = s.trim().trim_matches(|c| matches!(c, '"' | '\'' | '[' | ']')).trim().chars().take(24).collect();
+        if cleaned.is_empty() || out.iter().any(|x: &String| x == &cleaned) {
+            return;
+        }
+        out.push(cleaned);
+    };
+    match raw {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_tag(s);
+                }
+            }
+        }
+        Some(Value::String(text)) => {
+            for part in text.split(|c: char| matches!(c, ',' | '，' | '、' | ';' | '；' | '\n' | '\r' | '｜' | '|')) {
+                push_tag(part);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn vlm_dedup_key(stream_id: &str, model: &str, prompt: &str, state: &Value) -> (String, Option<[f64; 4]>) {
+    let mut labels: Vec<String> = state["detections"]
+        .as_array()
+        .map(|dets| {
+            dets.iter()
+                .filter_map(|d| d["label"].as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    labels.sort();
+    labels.dedup();
+    let primary_box = state["detections"]
+        .as_array()
+        .and_then(|dets| {
+            dets.iter()
+                .filter_map(|d| {
+                    let b = parse_box(d.get("box")?)?;
+                    let sc = d.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                    Some((sc, b))
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, b)| b)
+        });
+    let key = format!("{stream_id}\0{model}\0{}\0{}", prompt.trim(), labels.join(","));
+    (key, primary_box)
+}
+
+const VLM_REVIEW_SYSTEM_PROMPT: &str = "你是工业安防视觉复核专家。请严格遵循：\n\
+1. 一切以画面真实视觉事实为准，不得盲信小模型检测标签。\n\
+2. 警惕误报：排查海报/广告牌人物、显示器/电视屏幕画面、玻璃/水面倒影、树影/灯光阴影、正常办公或生活场景（如拿手机、穿白衣、坐着看电脑）。\n\
+3. 若提示中包含【历史防误报记忆】且当前场景匹配，必须判 confirmed=false。\n\
+4. 仅输出单个合法 JSON 对象，字段：confirmed(bool), description(简洁中文), reason(简短依据), risk_level(low|medium|high), confidence(0~1), scene_tags(逗号分隔的3~8个中文可见元素标签，含人物衣着颜色、手持物品如手机/工具、环境物体，不要重复)。";
+
 pub(crate) struct QueuedTrigger {
     pub stream_id: String,
     pub pipeline_id: String,
@@ -334,7 +560,14 @@ impl App {
                 || val.as_str().is_some_and(|s| s.trim().is_empty())
                 || val.as_array().is_some_and(Vec::is_empty);
             if !empty {
-                sections.push(format!("{label}：{val}"));
+                if vision && key == "detections" {
+                    let compact = format_detections_compact(val);
+                    if !compact.is_empty() {
+                        sections.push(format!("{label}：\n{compact}"));
+                    }
+                } else {
+                    sections.push(format!("{label}：{val}"));
+                }
             }
         }
         let text = sections.join("\n");
@@ -354,7 +587,7 @@ impl App {
                 content.push(json!({"type":"image_url","image_url":{"url":to_data_url(img)}}));
             }
             if let Some(crops) = state["crop_images"].as_array() {
-                for crop in crops.iter().take(3) {
+                for crop in crops.iter().take(4) {
                     if let Some(c) = crop.as_str() {
                         content
                             .push(json!({"type":"image_url","image_url":{"url":to_data_url(c)}}));
@@ -366,13 +599,26 @@ impl App {
                 content.push(json!({"type":"image_url","image_url":{"url":to_data_url(strip)}}));
             }
         }
+        let mut messages = Vec::with_capacity(2);
+        let mut system_prompt: Option<String> = None;
+        let mut extra_map = extra.as_object().cloned();
+        if let Some(src) = extra_map.as_mut()
+            && let Some(sys) = src.remove("system").and_then(|v| v.as_str().map(str::to_owned))
+            && !sys.trim().is_empty()
+        {
+            system_prompt = Some(sys);
+        }
+        if let Some(sys) = system_prompt {
+            messages.push(json!({"role": "system", "content": sys}));
+        }
+        messages.push(json!({"role": "user", "content": content}));
         let mut payload = json!({
             "model": model,
-            "messages": [{"role": "user", "content": content}],
+            "messages": messages,
             "max_tokens": 1024,
             "stream": false
         });
-        if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+        if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra_map.as_ref()) {
             for (k, v) in src {
                 dst.insert(k.clone(), v.clone());
             }
@@ -497,35 +743,53 @@ impl App {
             .as_str()
             .or_else(|| state["image"].as_str())
             .map(str::to_owned);
-        if let Some(img_str) = source_img {
-            if state["full_image"].is_null() {
-                state["full_image"] = json!(img_str);
+        let Some(img_str) = source_img else {
+            return;
+        };
+        if state["full_image"].is_null() {
+            state["full_image"] = json!(img_str);
+        }
+        let limit = max_crops.clamp(1, 4);
+        let boxes = state["detections"]
+            .as_array()
+            .map(|dets| select_diverse_crop_boxes(dets, limit))
+            .unwrap_or_default();
+        if boxes.is_empty() {
+            return;
+        }
+        let pad = pad_ratio.clamp(0.0, 0.5);
+        let mut crops: Vec<Value> = Vec::new();
+        // Fast path: single round-trip batch crop
+        if let Ok(batch) = self
+            .call_with_timeout(
+                &Value::Null,
+                "/crop/batch",
+                json!({
+                    "image": img_str,
+                    "boxes": boxes,
+                    "pad_ratio": pad,
+                    "max_side": 384,
+                }),
+                Duration::from_secs(10),
+            )
+            .await
+            && let Some(images) = batch["images"].as_array()
+        {
+            for img in images.iter().take(limit) {
+                if img.is_string() {
+                    crops.push(img.clone());
+                }
             }
-            let mut boxes: Vec<Value> = state["detections"]
-                .as_array()
-                .map(|dets| {
-                    dets.iter()
-                        .filter_map(|d| d.get("box"))
-                        .filter(|b| {
-                            b.as_array().is_some_and(|arr| {
-                                arr.len() == 4
-                                    && arr
-                                        .iter()
-                                        .all(|n| n.as_f64().is_some_and(f64::is_finite))
-                            })
-                        })
-                        .take(max_crops.clamp(1, 4))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut crops: Vec<Value> = Vec::new();
-            for bx in boxes.drain(..) {
+        }
+        // Smooth fallback to sequential /crop when worker lacks /crop/batch (e.g. 404 or error)
+        if crops.is_empty() {
+            for bx in boxes {
                 if let Ok(crop) = self
-                    .call(
+                    .call_with_timeout(
                         &Value::Null,
                         "/crop",
-                        json!({"image": img_str, "box": bx, "pad_ratio": pad_ratio.clamp(0.0, 0.5)}),
+                        json!({"image": img_str, "box": bx, "pad_ratio": pad, "max_side": 384}),
+                        Duration::from_secs(8),
                     )
                     .await
                     && crop["image"].is_string()
@@ -533,12 +797,12 @@ impl App {
                     crops.push(crop["image"].clone());
                 }
             }
-            if !crops.is_empty() {
-                if !keep_full {
-                    state["image"] = crops[0].clone();
-                }
-                state["crop_images"] = Value::Array(crops);
+        }
+        if !crops.is_empty() {
+            if !keep_full {
+                state["image"] = crops[0].clone();
             }
+            state["crop_images"] = Value::Array(crops);
         }
     }
 
@@ -548,17 +812,15 @@ impl App {
         prompt: &str,
         state: &mut Value,
     ) -> anyhow::Result<u64> {
-        let _vlm_permit = self
-            .vlm_semaphore
-            .acquire()
-            .await
-            .map_err(|_| anyhow::anyhow!("vlm concurrency limiter closed"))?;
-        let vlm_started = Instant::now();
-        let stream_id = state["stream_id"].as_str();
+        let stream_id = state["stream_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let algo_id = state["algorithm_id"]
             .as_str()
             .filter(|s| !s.is_empty());
-        let memories = self.negative_memories_for(stream_id, algo_id);
+        let memories = self.negative_memories_for(stream_id.as_deref(), algo_id);
         let mut base_prompt = prompt.to_owned();
         if !memories.is_empty() {
             base_prompt.push_str("\n\n【历史防误报记忆（以下场景已被人工确认为误报，若匹配请判 confirmed=false）】\n");
@@ -566,7 +828,46 @@ impl App {
                 base_prompt.push_str(&format!("{}. {m}\n", i + 1));
             }
         }
+
+        // Short-term stream-level dedup cache for repeated identical static scenes
+        let dedup_info = stream_id
+            .as_deref()
+            .map(|sid| vlm_dedup_key(sid, model, &base_prompt, state));
+        if let Some((ref key, primary_box)) = dedup_info
+            && let Ok(mut cache) = self.vlm_review_cache.lock()
+            && let Some(hit) = cache.get(key, primary_box)
+        {
+            state["confirmed"] = json!(hit.confirmed);
+            state["description"] = hit.description.clone();
+            if let Some(ref reason) = hit.reason {
+                state["reason"] = json!(reason);
+            }
+            if let Some(ref rl) = hit.risk_level {
+                state["risk_level"] = json!(rl);
+            }
+            if let Some(conf) = hit.vlm_confidence {
+                state["vlm_confidence"] = json!(conf);
+            }
+            if !hit.scene_tags.is_empty() {
+                state["scene_tags"] = json!(hit.scene_tags);
+            }
+            state["vlm_model"] = json!(model);
+            state["vlm_latency_ms"] = json!(0);
+            state["vlm_input_tokens"] = json!(0);
+            state["vlm_output_tokens"] = json!(0);
+            state["vlm_dedup_hit"] = json!(true);
+            return Ok(0);
+        }
+
+        let _vlm_permit = self
+            .vlm_semaphore
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("vlm concurrency limiter closed"))?;
+        let vlm_started = Instant::now();
         let opts = json!({
+            "system": VLM_REVIEW_SYSTEM_PROMPT,
+            "max_tokens": 320,
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
@@ -579,7 +880,8 @@ impl App {
                             "description": { "type": "string" },
                             "reason": { "type": "string" },
                             "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
-                            "confidence": { "type": "number" }
+                            "confidence": { "type": "number" },
+                            "scene_tags": { "type": "string" }
                         },
                         "required": ["confirmed", "description"]
                     }
@@ -624,27 +926,55 @@ impl App {
                 })
             })
             .context("expected boolean confirmed")?;
-        state["confirmed"] = json!(confirmed);
-        state["description"] = if result["description"].is_string() {
+        let description = if result["description"].is_string() {
             result["description"].clone()
         } else {
             json!(text.trim())
         };
-        if let Some(reason) = result["reason"].as_str() {
-            state["reason"] = json!(reason);
+        let reason = result["reason"].as_str().map(str::to_owned);
+        let risk_level = result["risk_level"]
+            .as_str()
+            .filter(|rl| matches!(*rl, "low" | "medium" | "high"))
+            .map(str::to_owned);
+        let vlm_confidence = result["confidence"].as_f64().map(|c| c.clamp(0.0, 1.0));
+        let scene_tags = normalize_scene_tags(result.get("scene_tags"));
+
+        state["confirmed"] = json!(confirmed);
+        state["description"] = description.clone();
+        if let Some(ref r) = reason {
+            state["reason"] = json!(r);
         }
-        if let Some(rl) = result["risk_level"].as_str()
-            && matches!(rl, "low" | "medium" | "high")
-        {
+        if let Some(ref rl) = risk_level {
             state["risk_level"] = json!(rl);
         }
-        if let Some(conf) = result["confidence"].as_f64() {
-            state["vlm_confidence"] = json!(conf.clamp(0.0, 1.0));
+        if let Some(conf) = vlm_confidence {
+            state["vlm_confidence"] = json!(conf);
+        }
+        if !scene_tags.is_empty() {
+            state["scene_tags"] = json!(scene_tags);
         }
         state["vlm_model"] = json!(model);
         state["vlm_latency_ms"] = json!(vlm_latency_ms);
         state["vlm_input_tokens"] = json!(resp.input_tokens);
         state["vlm_output_tokens"] = json!(resp.output_tokens);
+
+        if let Some((key, primary_box)) = dedup_info
+            && let Ok(mut cache) = self.vlm_review_cache.lock()
+        {
+            cache.insert(
+                key,
+                VlmDedupEntry {
+                    created: Instant::now(),
+                    primary_box,
+                    confirmed,
+                    description,
+                    reason,
+                    risk_level,
+                    vlm_confidence,
+                    scene_tags,
+                },
+            );
+        }
         Ok(vlm_latency_ms)
     }
 
@@ -793,7 +1123,7 @@ impl App {
                     let evidence_mode = vlm_cfg["evidence_mode"]
                         .as_str()
                         .unwrap_or("full_and_crops");
-                    let max_crops = vlm_cfg["max_crops"].as_u64().unwrap_or(3).clamp(1, 4) as usize;
+                    let max_crops = vlm_cfg["max_crops"].as_u64().unwrap_or(2).clamp(1, 4) as usize;
                     let pad_ratio = vlm_cfg["pad_ratio"].as_f64().unwrap_or(0.15).clamp(0.0, 0.5);
                     let decision_mode = vlm_cfg["decision_mode"].as_str().unwrap_or("vlm_veto");
                     let vlm_weight = vlm_cfg["vlm_weight"].as_f64().unwrap_or(0.6).clamp(0.0, 1.0);
@@ -1111,7 +1441,7 @@ impl NodeExecutor for Executor<'_> {
                 }
             }
             "roi_crop" => {
-                let max_crops = node["max_crops"].as_u64().unwrap_or(3).clamp(1, 4) as usize;
+                let max_crops = node["max_crops"].as_u64().unwrap_or(2).clamp(1, 4) as usize;
                 let pad_ratio = node["pad_ratio"].as_f64().unwrap_or(0.15).clamp(0.0, 0.5);
                 let keep_full = node["keep_full_image"].as_bool().unwrap_or(true);
                 app.execute_roi_crop(state, max_crops, pad_ratio, keep_full)

@@ -312,6 +312,25 @@ impl App {
     pub async fn call(&self, spec: &Value, path: &str, body: Value) -> anyhow::Result<Value> {
         Ok(self.dispatch(spec, path, &body).await?.json().await?)
     }
+    pub(crate) async fn call_with_timeout(
+        &self,
+        spec: &Value,
+        path: &str,
+        body: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        let resp = tokio::time::timeout(timeout, self.dispatch(spec, path, &body))
+            .await
+            .map_err(|_| anyhow::anyhow!("worker {path} timed out after {}ms", timeout.as_millis()))??;
+        Ok(tokio::time::timeout(timeout, resp.json())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "worker {path} body read timed out after {}ms",
+                    timeout.as_millis()
+                )
+            })??)
+    }
     pub async fn chat(&self, mut body: Value) -> anyhow::Result<reqwest::Response> {
         self.db.count("chat")?;
         let model_id = field(&body, "model")?.to_owned();

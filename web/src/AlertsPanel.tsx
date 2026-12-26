@@ -26,9 +26,12 @@ import {
   fetchEvidenceUrl,
   getAlertStats,
   listAlerts,
+  reindexAlertVisuals,
   searchAlertsSemantic,
   triageAlert,
+  type AlertPersonAttribute,
   type AlertRecord,
+  type AlertSearchMode,
   type AlertStats,
 } from './api'
 import {
@@ -181,6 +184,40 @@ const DECISION_LABEL: Record<string, string> = {
   consensus: '联合置信度',
 }
 
+const SEARCH_MODE_META: Record<string, { label: string; tone: 'indigo' | 'info' | 'neutral' }> = {
+  visual_hybrid: { label: '视觉特征混合检索', tone: 'indigo' },
+  llm_rerank: { label: '语义重排', tone: 'indigo' },
+  lexical_hybrid: { label: '词法混合', tone: 'neutral' },
+}
+
+function formatLatencyMs(ms: number): string {
+  const rounded = Math.round(ms * 10) / 10
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} ms`
+}
+
+function uniqueTags(tags?: string[], limit?: number): string[] {
+  if (!tags?.length) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of tags) {
+    const t = raw.trim()
+    if (!t || seen.has(t)) continue
+    seen.add(t)
+    out.push(t)
+    if (limit !== undefined && out.length >= limit) break
+  }
+  return out
+}
+
+function formatPersonAttr(attr: AlertPersonAttribute): string {
+  const parts: string[] = []
+  if (attr.upper_color) parts.push(`${attr.upper_color}上衣`)
+  if (attr.lower_color) parts.push(`${attr.lower_color}下装`)
+  if (attr.has_phone) parts.push('手持手机')
+  if (attr.has_bag) parts.push('携带包具')
+  return parts.join(' · ')
+}
+
 const STATUS_BADGE: Record<
   AlertRecord['status'],
   { label: string; tone: 'danger' | 'success' | 'warning' | 'info' | 'neutral' }
@@ -254,11 +291,14 @@ export default function AlertsPanel() {
   const [triageFilter, setTriageFilter] = useState<string>('')
   const [streamFilter, setStreamFilter] = useState<string>('')
 
-  // Semantic search ("以文搜告警")
+  // Semantic search ("以文搜图 / 以文搜告警")
   const [searchInput, setSearchInput] = useState('')
   const [semanticQuery, setSemanticQuery] = useState('')
   const [semanticActive, setSemanticActive] = useState(false)
-  const [semanticMode, setSemanticMode] = useState<'llm_rerank' | 'lexical_hybrid' | null>(null)
+  const [semanticMode, setSemanticMode] = useState<AlertSearchMode | null>(null)
+  const [semanticLatencyMs, setSemanticLatencyMs] = useState<number | null>(null)
+  const [semanticVisualIndexed, setSemanticVisualIndexed] = useState<number | null>(null)
+  const [reindexing, setReindexing] = useState(false)
 
   // Detail drawer & triage form
   const [selected, setSelected] = useState<AlertRecord | null>(null)
@@ -287,6 +327,7 @@ export default function AlertsPanel() {
   const reqSeqRef = useRef(0)
   const statsSeqRef = useRef(0)
   const statsAbortRef = useRef<AbortController | null>(null)
+  const reindexAbortRef = useRef<AbortController | null>(null)
   const drawerSessionRef = useRef(0)
   const selectedIdRef = useRef<string | null>(null)
   const deepLinkHandledRef = useRef(false)
@@ -446,6 +487,10 @@ export default function AlertsPanel() {
         setItems(res.items)
         setTotal(res.total)
         setSemanticMode(res.search_mode ?? null)
+        setSemanticLatencyMs(typeof res.latency_ms === 'number' ? res.latency_ms : null)
+        setSemanticVisualIndexed(
+          typeof res.visual_indexed === 'number' ? res.visual_indexed : null,
+        )
         setListError('')
         setCheckedIds(new Set())
         setResultMeta({ status: 'success', queryKey, reqSeq: seq })
@@ -455,6 +500,8 @@ export default function AlertsPanel() {
         setItems([])
         setTotal(0)
         setSemanticMode(null)
+        setSemanticLatencyMs(null)
+        setSemanticVisualIndexed(null)
         setCheckedIds(new Set())
         setListError(msg)
         setResultMeta({ status: 'error', queryKey, reqSeq: seq })
@@ -470,6 +517,7 @@ export default function AlertsPanel() {
     () => () => {
       abortListRequest()
       statsAbortRef.current?.abort()
+      reindexAbortRef.current?.abort()
     },
     [abortListRequest],
   )
@@ -549,9 +597,43 @@ export default function AlertsPanel() {
     setSemanticQuery('')
     setSemanticActive(false)
     setSemanticMode(null)
+    setSemanticLatencyMs(null)
+    setSemanticVisualIndexed(null)
     setCheckedIds(new Set())
     setPage(1)
   }
+
+  const handleReindexVisuals = useCallback(async () => {
+    if (reindexing) return
+    reindexAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    reindexAbortRef.current = ctrl
+    setReindexing(true)
+    try {
+      const res = await reindexAlertVisuals({}, ctrl.signal)
+      if (ctrl.signal.aborted) return
+      const parts = [`更新 ${res.updated} 条`]
+      if (res.skipped > 0) parts.push(`跳过 ${res.skipped} 条`)
+      if (res.failed > 0) parts.push(`失败 ${res.failed} 条`)
+      const vlmTail =
+        typeof res.vlm_queued === 'number' && res.vlm_queued > 0
+          ? `，后台 VLM 语义标注已入队 ${res.vlm_queued} 条`
+          : ''
+      notice(
+        `视觉索引补建完成：${parts.join('，')}${vlmTail}`,
+        res.failed > 0 && res.updated === 0 ? 'error' : 'success',
+      )
+      await latestLoadCurrentListRef.current()
+    } catch (err) {
+      if (ctrl.signal.aborted) return
+      notice(err instanceof Error ? err.message : '补建视觉索引失败', 'error')
+    } finally {
+      if (reindexAbortRef.current === ctrl) {
+        reindexAbortRef.current = null
+        setReindexing(false)
+      }
+    }
+  }, [reindexing, notice])
 
   const handleRefresh = () => {
     void loadCurrentList()
@@ -623,6 +705,9 @@ export default function AlertsPanel() {
           ...(typeof alert.search_score === 'number' ? { search_score: alert.search_score } : {}),
           ...(alert.search_reason ? { search_reason: alert.search_reason } : {}),
           ...(alert.matched_snippet ? { matched_snippet: alert.matched_snippet } : {}),
+          ...(!updated.visual_index && alert.visual_index
+            ? { visual_index: alert.visual_index }
+            : {}),
         }
 
         const sameListGen =
@@ -1201,10 +1286,13 @@ export default function AlertsPanel() {
                     if (!val.trim() && semanticActive) {
                       setSemanticActive(false)
                       setSemanticQuery('')
+                      setSemanticMode(null)
+                      setSemanticLatencyMs(null)
+                      setSemanticVisualIndexed(null)
                       setPage(1)
                     }
                   }}
-                  placeholder="以文搜告警，如「未戴安全帽」「夜间入侵」「烟火」…"
+                  placeholder="以文搜图：如 白色衣服、手持手机、未戴安全帽…"
                   style={{ width: '100%', paddingLeft: 32, paddingRight: searchInput ? 28 : 10 }}
                 />
                 {searchInput && (
@@ -1319,23 +1407,53 @@ export default function AlertsPanel() {
               <Sparkles size={14} />
               <span>
                 {loading ? (
-                  <>正在以文搜告警「<strong>{semanticQuery}</strong>」…</>
+                  <>正在以文搜图「<strong>{semanticQuery}</strong>」…</>
                 ) : listError ? (
-                  <>以文搜告警「<strong>{semanticQuery}</strong>」检索失败</>
+                  <>以文搜图「<strong>{semanticQuery}</strong>」检索失败</>
                 ) : listReady ? (
                   <>
-                    以文搜告警「<strong>{semanticQuery}</strong>」命中 <strong>{total}</strong> 条
+                    以文搜图「<strong>{semanticQuery}</strong>」命中 <strong>{total}</strong> 条
                     {hasAnyFilter ? '（已叠加筛选）' : ''}
                   </>
                 ) : (
-                  <>以文搜告警「<strong>{semanticQuery}</strong>」</>
+                  <>以文搜图「<strong>{semanticQuery}</strong>」</>
                 )}
               </span>
-              {listReady && semanticMode === 'llm_rerank' && <Badge tone="indigo">AI 语义精排</Badge>}
+              {listReady && semanticLatencyMs != null && (
+                <span className="muted mono" style={{ fontSize: 11.5 }}>
+                  {formatLatencyMs(semanticLatencyMs)}
+                </span>
+              )}
+              {listReady && semanticMode && (
+                <Badge tone={(SEARCH_MODE_META[semanticMode] ?? { tone: 'neutral' as const }).tone}>
+                  {(SEARCH_MODE_META[semanticMode] ?? { label: semanticMode }).label}
+                </Badge>
+              )}
+              {listReady && semanticVisualIndexed != null && (
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  视觉索引 {semanticVisualIndexed} 条
+                </span>
+              )}
             </div>
-            <button type="button" className="ghost btn-sm" onClick={clearSearch}>
-              <X size={13} /> 退出检索
-            </button>
+            <div className="row" style={{ gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn-sm"
+                disabled={reindexing}
+                title="为缺少视觉特征的历史告警补建索引，提升以文搜图召回率"
+                onClick={() => void handleReindexVisuals()}
+              >
+                {reindexing ? (
+                  <LoaderCircle size={13} className="animate-spin" />
+                ) : (
+                  <Sparkles size={13} />
+                )}
+                {reindexing ? '补建中…' : '补建视觉索引'}
+              </button>
+              <button type="button" className="ghost btn-sm" onClick={clearSearch}>
+                <X size={13} /> 退出检索
+              </button>
+            </div>
           </div>
         )}
 
@@ -1465,6 +1583,7 @@ export default function AlertsPanel() {
               const labels = Array.from(
                 new Set((a.small_model.detections ?? []).map((d) => localizeLabel(d.label))),
               ).slice(0, 3)
+              const visualTags = uniqueTags(a.visual_index?.tags, 3)
 
               return (
                 <article
@@ -1578,8 +1697,24 @@ export default function AlertsPanel() {
                     </div>
 
                     <p className="alert-card-desc">
-                      {a.vlm_review?.description || a.answer || '小模型触发'}
+                      {a.vlm_review?.description || a.answer || a.visual_index?.caption || '小模型触发'}
                     </p>
+
+                    {a.search_reason && (
+                      <div className="alert-search-reason" title={a.search_reason}>
+                        {a.search_reason}
+                      </div>
+                    )}
+
+                    {visualTags.length > 0 && (
+                      <div className="alert-visual-tags" aria-label="视觉标签">
+                        {visualTags.map((tag) => (
+                          <span key={tag} className="alert-visual-tag">
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
 
                     <div className="alert-card-foot">
                       <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
@@ -2020,6 +2155,15 @@ export default function AlertsPanel() {
                         理由：{selected.vlm_review.reason}
                       </div>
                     )}
+                    {selected.vlm_review.scene_tags && selected.vlm_review.scene_tags.length > 0 && (
+                      <div className="alert-visual-tags" style={{ marginTop: 2 }}>
+                        {uniqueTags(selected.vlm_review.scene_tags, 8).map((tag) => (
+                          <span key={tag} className="alert-visual-tag">
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="muted" style={{ fontSize: 12 }}>
@@ -2028,6 +2172,77 @@ export default function AlertsPanel() {
                 )}
               </div>
             </div>
+
+            {selected.visual_index &&
+              (selected.visual_index.vlm_caption ||
+                selected.visual_index.caption ||
+                (selected.visual_index.tags?.length ?? 0) > 0 ||
+                (selected.visual_index.person_attributes?.length ?? 0) > 0 ||
+                (selected.visual_index.colors?.length ?? 0) > 0 ||
+                (selected.visual_index.object_zh?.length ?? 0) > 0) && (
+                <div className="drawer-section" aria-label="视觉检索特征">
+                  <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <span className="drawer-section-title">视觉检索特征</span>
+                    <span className="muted" style={{ fontSize: 11 }}>
+                      用于核验以文搜图匹配依据
+                    </span>
+                  </div>
+                  {(() => {
+                    const vlmCap = selected.visual_index.vlm_caption?.trim()
+                    const baseCap = selected.visual_index.caption?.trim()
+                    if (vlmCap) {
+                      return (
+                        <div className="stack" style={{ gap: 4 }}>
+                          <div style={{ fontSize: 12.5, lineHeight: 1.5 }}>{vlmCap}</div>
+                          {baseCap && baseCap !== vlmCap && (
+                            <div className="muted" style={{ fontSize: 12, lineHeight: 1.45 }}>
+                              {baseCap}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    }
+                    if (baseCap) {
+                      return <div style={{ fontSize: 12.5, lineHeight: 1.5 }}>{baseCap}</div>
+                    }
+                    return null
+                  })()}
+                  {(selected.visual_index.person_attributes?.length ?? 0) > 0 && (
+                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      {selected.visual_index.person_attributes!.map((attr, idx) => {
+                        const summary = formatPersonAttr(attr)
+                        if (!summary) return null
+                        return (
+                          <span key={idx} className="alert-visual-attr">
+                            人员 #{idx + 1}：{summary}
+                          </span>
+                        )
+                      })}
+                    </div>
+                  )}
+                  {(() => {
+                    const drawerTags = uniqueTags(
+                      (selected.visual_index.tags?.length ?? 0) > 0
+                        ? selected.visual_index.tags
+                        : [
+                            ...(selected.visual_index.colors ?? []),
+                            ...(selected.visual_index.object_zh ?? []),
+                          ],
+                      16,
+                    )
+                    if (!drawerTags.length) return null
+                    return (
+                      <div className="alert-visual-tags">
+                        {drawerTags.map((tag) => (
+                          <span key={tag} className="alert-visual-tag">
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )
+                  })()}
+                </div>
+              )}
 
             {selected.answer && (
               <div className="surface" style={{ padding: 12 }}>

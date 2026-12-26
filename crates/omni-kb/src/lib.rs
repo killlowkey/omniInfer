@@ -363,9 +363,9 @@ impl VectorStore for SqliteHybridVectorStore {
 
         // Phase 2: pure CPU cosine similarity + RRF fusion completely outside any database lock.
         let mut ranks = BTreeMap::<i64, f64>::new();
-        let mut fts_set = BTreeSet::<i64>::new();
+        let mut fts_rank_map = BTreeMap::<i64, usize>::new();
         for (i, id) in fts_ids.into_iter().enumerate() {
-            fts_set.insert(id);
+            fts_rank_map.insert(id, i);
             ranks.insert(id, 1. / (61. + i as f64));
         }
         let mut cos_map = BTreeMap::<i64, f32>::new();
@@ -403,19 +403,19 @@ impl VectorStore for SqliteHybridVectorStore {
                 let sim = dot / (q_norm * item.norm).max(f32::EPSILON);
                 if sim > 0. {
                     cos_map.insert(item.id, sim);
-                    if fts_set.contains(&item.id) || sim >= 0.05 {
+                    if fts_rank_map.contains_key(&item.id) || sim >= 0.05 {
                         sims.push((item.id, sim));
                     }
                 }
             }
             sims.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (i, (id, _)) in sims.into_iter().take(100).enumerate() {
+            for (i, (id, _)) in sims.into_iter().take(200).enumerate() {
                 *ranks.entry(id).or_default() += 1. / (61. + i as f64);
             }
         }
         let mut hits: Vec<_> = ranks.into_iter().collect();
         hits.sort_by(|a, b| b.1.total_cmp(&a.1));
-        hits.truncate(limit.min(50));
+        hits.truncate(limit.min(200));
         if hits.is_empty() {
             return Ok(vec![]);
         }
@@ -446,7 +446,9 @@ impl VectorStore for SqliteHybridVectorStore {
                     let mut hit = by_id.remove(&id)?;
                     hit["score"] = json!(score);
                     hit["cosine"] = json!(cos_map.get(&id).copied().unwrap_or(0.0));
-                    hit["fts_matched"] = json!(fts_set.contains(&id));
+                    let fts_rank = fts_rank_map.get(&id).copied();
+                    hit["fts_matched"] = json!(fts_rank.is_some());
+                    hit["fts_rank"] = json!(fts_rank);
                     Some(hit)
                 })
                 .collect())

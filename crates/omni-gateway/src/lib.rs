@@ -237,6 +237,8 @@ pub struct App {
     artifacts: artifacts::ArtifactStore,
     embed_cache: Arc<Mutex<dispatch::EmbedCache>>,
     rerank_cache: Arc<Mutex<alerts::RerankCache>>,
+    alert_text_cache: Arc<Mutex<alerts::AlertTextCache>>,
+    vlm_review_cache: Arc<Mutex<flows::VlmReviewCache>>,
     logs: logging::LogHub,
     started_at: u64,
 }
@@ -359,6 +361,8 @@ impl App {
             artifacts,
             embed_cache: Default::default(),
             rerank_cache: Default::default(),
+            alert_text_cache: Default::default(),
+            vlm_review_cache: Default::default(),
             logs,
             started_at: now(),
         };
@@ -820,6 +824,7 @@ impl App {
             .route("/api/v1/alerts", get(alerts::list_alerts))
             .route("/api/v1/alerts/stats", get(alerts::alert_stats))
             .route("/api/v1/alerts/search", post(alerts::search_alerts))
+            .route("/api/v1/alerts/reindex", post(alerts::reindex_alerts))
             .route("/api/v1/alerts/batch-triage", post(alerts::batch_triage))
             .route("/api/v1/alerts/{id}", get(alerts::get_alert))
             .route("/api/v1/alerts/{id}/triage", post(alerts::triage_alert))

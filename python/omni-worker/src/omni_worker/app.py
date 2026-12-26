@@ -45,6 +45,7 @@ from .logging_utils import (
 from .onvif import OnvifClient, discover_onvif_devices
 from .providers import (
     LLM_ENGINES,
+    _get_local_detector,
     adapter,
     close_shared_http_clients,
     reset_local_detector,
@@ -54,6 +55,7 @@ from .schemas import (
     BatchInfer,
     Chat,
     Crop,
+    CropBatch,
     Embed,
     Gb28181CatalogReq,
     Gb28181ConfigReq,
@@ -67,8 +69,10 @@ from .schemas import (
     StreamBatchStart,
     StreamBatchStop,
     StreamMuxReq,
+    VisionDescribe,
 )
 from .streams import Streams
+from .vision_index import describe_frame_visuals
 
 ALLOWED_WEIGHT_EXTS = {
     ".onnx",
@@ -566,38 +570,83 @@ async def infer_batch(req: BatchInfer):
     return {"results": results, "batch_size": len(results)}
 
 
+def _crop_patch(
+    frame: Any,
+    box: tuple[float, float, float, float],
+    pad_ratio: float,
+    max_side: int,
+) -> str:
+    import cv2
+
+    h, w = frame.shape[:2]
+    rx1, ry1, rx2, ry2 = (float(v) for v in box)
+    x1f, x2f = min(rx1, rx2), max(rx1, rx2)
+    y1f, y2f = min(ry1, ry2), max(ry1, ry2)
+    if pad_ratio > 0.0:
+        pw_box = max(1.0, x2f - x1f)
+        ph_box = max(1.0, y2f - y1f)
+        x1f -= pw_box * pad_ratio
+        x2f += pw_box * pad_ratio
+        y1f -= ph_box * pad_ratio
+        y2f += ph_box * pad_ratio
+    x1, y1 = max(0, min(round(x1f), w - 1)), max(0, min(round(y1f), h - 1))
+    x2, y2 = max(x1 + 1, min(round(x2f), w)), max(y1 + 1, min(round(y2f), h))
+    patch = frame[y1:y2, x1:x2]
+    ph, pw = patch.shape[:2]
+    cur_max = max(ph, pw)
+    if max_side > 0 and cur_max > max_side:
+        scale = float(max_side) / float(cur_max)
+        patch = cv2.resize(
+            patch,
+            (max(1, round(pw * scale)), max(1, round(ph * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return encode(patch, 75)
+
+
 @app.post("/crop")
 async def crop(req: Crop):
     def run() -> str:
-        import cv2
-
         frame = decode(req.image)
-        h, w = frame.shape[:2]
-        rx1, ry1, rx2, ry2 = (float(v) for v in req.box)
-        x1f, x2f = min(rx1, rx2), max(rx1, rx2)
-        y1f, y2f = min(ry1, ry2), max(ry1, ry2)
-        if req.pad_ratio > 0.0:
-            pw_box = max(1.0, x2f - x1f)
-            ph_box = max(1.0, y2f - y1f)
-            x1f -= pw_box * req.pad_ratio
-            x2f += pw_box * req.pad_ratio
-            y1f -= ph_box * req.pad_ratio
-            y2f += ph_box * req.pad_ratio
-        x1, y1 = max(0, min(round(x1f), w - 1)), max(0, min(round(y1f), h - 1))
-        x2, y2 = max(x1 + 1, min(round(x2f), w)), max(y1 + 1, min(round(y2f), h))
-        patch = frame[y1:y2, x1:x2]
-        ph, pw = patch.shape[:2]
-        max_side = max(ph, pw)
-        if max_side > 640:
-            scale = 640.0 / max_side
-            patch = cv2.resize(
-                patch,
-                (max(1, round(pw * scale)), max(1, round(ph * scale))),
-                interpolation=cv2.INTER_AREA,
-            )
-        return encode(patch, 75)
+        return _crop_patch(frame, req.box, req.pad_ratio, req.max_side)
 
     return {"image": await asyncio.to_thread(run)}
+
+
+@app.post("/crop/batch")
+async def crop_batch(req: CropBatch):
+    def run() -> list[str]:
+        frame = decode(req.image)
+        return [
+            _crop_patch(frame, box, req.pad_ratio, req.max_side) for box in req.boxes
+        ]
+
+    return {"images": await asyncio.to_thread(run)}
+
+
+@app.post("/vision/describe")
+async def vision_describe(req: VisionDescribe):
+    def run() -> Data:
+        frame = decode(req.image)
+        dets = req.detections
+        if dets is None:
+            detector = _get_local_detector()
+            if detector is not None:
+                try:
+                    res = detector.infer(
+                        {"_frame": frame, "annotate": False, "threshold": 0.25}
+                    )
+                    dets = list(res.get("detections", []))
+                except Exception as exc:  # noqa: BLE001 - graceful fallback
+                    logging.getLogger(__name__).debug(
+                        "vision_describe detector fallback (%s)", type(exc).__name__
+                    )
+                    dets = []
+            else:
+                dets = []
+        return describe_frame_visuals(frame, dets)
+
+    return await asyncio.to_thread(run)
 
 
 @app.post("/load")

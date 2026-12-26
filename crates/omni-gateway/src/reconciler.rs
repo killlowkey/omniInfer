@@ -92,6 +92,37 @@ pub fn start_background_tasks(app: App) {
     // 2.5 Priority stream trigger queue worker (backpressure smoothing)
     tokio::spawn(flows::run_trigger_queue_worker(app.clone()));
 
+    // 2.6 Low-priority startup visual index backfill for legacy alerts missing `visual_index`
+    if !cfg!(test)
+        && std::env::var("OMNI_AUTO_REINDEX_VISUALS").ok().as_deref() != Some("0")
+    {
+        let backfill_app = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            for attempt in 0..6 {
+                if backfill_app.worker_for(&Value::Null).is_ok() {
+                    let summary = backfill_app.reindex_alert_visuals(false, 50).await;
+                    if summary["updated"].as_u64().unwrap_or(0) > 0
+                        || summary["failed"].as_u64().unwrap_or(0) > 0
+                    {
+                        tracing::info!(
+                            processed = summary["processed"].as_u64().unwrap_or(0),
+                            updated = summary["updated"].as_u64().unwrap_or(0),
+                            skipped = summary["skipped"].as_u64().unwrap_or(0),
+                            failed = summary["failed"].as_u64().unwrap_or(0),
+                            latency_ms = summary["latency_ms"].as_u64().unwrap_or(0),
+                            "startup visual alert index backfill completed"
+                        );
+                    }
+                    break;
+                }
+                if attempt < 5 {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }
+        });
+    }
+
     // 3. Control-plane <-> Worker stream state reconciler (every 10s)
     let rec_app = app;
     tokio::spawn(async move {

@@ -42,6 +42,7 @@ from .onvif import (
     sanitize_error,
 )
 from .schemas import AlgorithmSpec, Stream, StreamMuxItem
+from .vision_index import describe_frame_visuals
 
 
 def _effective_analysis_mode(s: Stream) -> str:
@@ -1372,24 +1373,34 @@ class Streams:
         if not mounts:
             if s.algorithm is None:
                 base_spec = self._build_base_engine_spec(s)
-                return self.registry.infer(
+                res = self.registry.infer(
                     base_spec,
                     {
                         "_frame": frame,
                         "annotate": False,
                         "roi": s.roi,
-                        "classes": s.classes,
+                        "classes": None,
                     },
                 )
-            return self.registry.infer(
+                all_dets = list(res.get("detections", []))
+                out = dict(res)
+                out["all_detections"] = all_dets
+                return out
+            # Keep full base detections prior to stream-level class filtering so visual_index retains
+            # secondary objects (e.g. cell phone, backpack) alongside primary alert targets.
+            res = self.registry.infer(
                 s.algorithm,
                 {
                     "_frame": frame,
                     "annotate": False,
                     "roi": s.roi or s.algorithm.roi,
-                    "classes": s.classes or s.algorithm.classes,
+                    "classes": s.algorithm.classes if s.algorithm.classes else None,
                 },
             )
+            all_dets = list(res.get("detections", []))
+            out = dict(res)
+            out["all_detections"] = all_dets
+            return out
 
         t0 = time.perf_counter()
         with self.registry.lock:
@@ -1479,6 +1490,7 @@ class Streams:
         det_score = max((float(d["score"]) for d in merged_dets), default=0.0)
         return {
             "detections": merged_dets,
+            "all_detections": list(base_dets) if base_dets is not None else list(merged_dets),
             "score": max(det_score, max_plugin_score),
             "engine": engine_label,
             "latency_ms": round(total_ms, 2),
@@ -1875,6 +1887,11 @@ class Streams:
                         self._infer_stream_frame, s, frame
                     )
                     raw_dets = list(result.get("detections", []))
+                    all_dets = (
+                        list(result["all_detections"])
+                        if isinstance(result.get("all_detections"), list)
+                        else list(raw_dets)
+                    )
                     mounts = _enabled_plugin_mounts(s)
                     # When plugins are mounted, each plugin already applied its own classes filter;
                     # only apply stream-level ROI & exclude_rois here.
@@ -1987,6 +2004,7 @@ class Streams:
                                 h,
                                 list(state.ring_buffer),
                                 start,
+                                all_detections=all_dets,
                             )
                         )
                 except asyncio.CancelledError:
@@ -2031,6 +2049,7 @@ class Streams:
         h: int,
         ring_frames: list[tuple[float, np.ndarray]] | None = None,
         now_ts: float | None = None,
+        all_detections: list[Data] | None = None,
     ) -> None:
         """Encodes compact trigger frame + temporal keyframes strip and posts /internal/trigger off the inference critical path."""
         s = state.stream
@@ -2038,10 +2057,13 @@ class Streams:
         try:
             compact = _resize_max_side(frame, 640)
             ch, cw = compact.shape[:2]
-            if (cw, ch) != (w, h) and w > 0 and h > 0:
+
+            def _scale_boxes(items: list[Data]) -> list[Data]:
+                if (cw, ch) == (w, h) or w <= 0 or h <= 0:
+                    return items
                 sx, sy = cw / float(w), ch / float(h)
-                scaled_dets: list[Data] = []
-                for det in tracked:
+                scaled: list[Data] = []
+                for det in items:
                     item = dict(det)
                     box = det.get("box")
                     if isinstance(box, (list, tuple)) and len(box) == 4:
@@ -2051,10 +2073,26 @@ class Streams:
                             float(box[2]) * sx,
                             float(box[3]) * sy,
                         ]
-                    scaled_dets.append(item)
-            else:
-                scaled_dets = tracked
+                    scaled.append(item)
+                return scaled
+
+            scaled_dets = _scale_boxes(tracked)
+            scaled_all_dets = _scale_boxes(
+                all_detections if all_detections is not None else tracked
+            )
             raw_b64 = await self._run_io_sync(encode, compact, 75)
+            visual_index: Data | None = None
+            try:
+                visual_index = await self._run_io_sync(
+                    describe_frame_visuals, compact, scaled_all_dets
+                )
+            except Exception as exc:  # noqa: BLE001 - best-effort visual indexing
+                log.debug(
+                    "stream %s visual_index skipped (%s): %s",
+                    s.id,
+                    type(exc).__name__,
+                    exc,
+                )
             strip_b64: str | None = None
             if ring_frames:
                 strip_b64 = await self._run_io_sync(
@@ -2080,6 +2118,8 @@ class Streams:
                 "active_plugins": list(state.active_plugins),
                 "max_dwell_sec": round(max_dwell, 2),
             }
+            if visual_index is not None:
+                trigger_input["visual_index"] = visual_index
             if state.plugin_results:
                 trigger_input["plugin_results"] = dict(state.plugin_results)
             if strip_b64:

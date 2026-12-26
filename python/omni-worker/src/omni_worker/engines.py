@@ -3,6 +3,7 @@ import base64
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import runpy
@@ -491,11 +492,34 @@ def _line_side(
 class IoUTracker:
     """Lightweight industrial multi-object tracker assigning persistent track_id, dwell time, and optional tripwire crossing."""
 
-    def __init__(self, iou_threshold: float = 0.28, max_age_sec: float = 2.5):
+    def __init__(
+        self,
+        iou_threshold: float = 0.28,
+        max_age_sec: float = 2.5,
+        ema_alpha: float = 0.6,
+        center_dist_factor: float = 1.6,
+    ):
         self.iou_threshold = iou_threshold
         self.max_age_sec = max_age_sec
+        self.ema_alpha = max(0.05, min(1.0, float(ema_alpha)))
+        self.center_dist_factor = max(0.0, float(center_dist_factor))
         self.next_id = 1
         self.tracks: dict[int, dict[str, Any]] = {}
+
+    @staticmethod
+    def _predict_box(
+        tr: dict[str, Any], now: float
+    ) -> tuple[list[float], float, float]:
+        box = tr["box"]
+        cx, cy = tr.get("center", ((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5))
+        vx, vy = tr.get("velocity", (0.0, 0.0))
+        dt = max(0.0, min(1.0, now - float(tr["seen"])))
+        dx, dy = vx * dt, vy * dt
+        return (
+            [box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy],
+            cx + dx,
+            cy + dy,
+        )
 
     def update(
         self,
@@ -539,17 +563,46 @@ class IoUTracker:
         out: list[Data] = []
         for det in ordered:
             box = [float(v) for v in det["box"]]
+            bw = max(1.0, box[2] - box[0])
+            bh = max(1.0, box[3] - box[1])
             cx, cy = (box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5
+            det_area = bw * bh
+            raw_score = float(det.get("score", 0.0))
             label = str(det["label"])
+
             best_tid: int | None = None
             best_iou = self.iou_threshold
+            best_dist_tid: int | None = None
+            best_dist = float("inf")
+
             for tid, tr in self.tracks.items():
                 if tid in matched_tracks or tr["label"] != label:
                     continue
-                score = _iou(box, tr["box"])
-                if score > best_iou:
-                    best_iou = score
+                pred_box, pred_cx, pred_cy = self._predict_box(tr, now)
+                iou_val = max(_iou(box, tr["box"]), _iou(box, pred_box))
+                if iou_val > best_iou:
+                    best_iou = iou_val
                     best_tid = tid
+                elif best_tid is None and self.center_dist_factor > 0.0:
+                    tr_box = tr["box"]
+                    tr_w = max(1.0, tr_box[2] - tr_box[0])
+                    tr_h = max(1.0, tr_box[3] - tr_box[1])
+                    tr_area = tr_w * tr_h
+                    area_ratio = det_area / max(1.0, tr_area)
+                    if 0.25 <= area_ratio <= 4.0:
+                        ref_size = max(bw, bh, tr_w, tr_h)
+                        if ref_size <= 200.0:
+                            dist = math.hypot(cx - pred_cx, cy - pred_cy)
+                            max_dist = max(
+                                12.0, min(160.0, ref_size * self.center_dist_factor)
+                            )
+                            if dist <= max_dist and dist < best_dist:
+                                best_dist = dist
+                                best_dist_tid = tid
+
+            if best_tid is None and best_dist_tid is not None:
+                best_tid = best_dist_tid
+
             crossed = False
             cross_dir: str | None = None
             if best_tid is None:
@@ -558,12 +611,17 @@ class IoUTracker:
                 self.tracks[best_tid] = {
                     "box": box,
                     "center": (cx, cy),
+                    "velocity": (0.0, 0.0),
+                    "ema_score": raw_score,
                     "label": label,
                     "first_seen": now,
                     "seen": now,
                 }
+                smoothed_score = raw_score
             else:
-                prev_cx, prev_cy = self.tracks[best_tid].get("center", (cx, cy))
+                tr = self.tracks[best_tid]
+                prev_cx, prev_cy = tr.get("center", (cx, cy))
+                dt = now - float(tr["seen"])
                 if line_pts is not None:
                     ax, ay, bx, by = line_pts
                     s1 = _line_side(prev_cx, prev_cy, ax, ay, bx, by)
@@ -573,11 +631,28 @@ class IoUTracker:
                         if want_dir == "both" or want_dir == d_name:
                             crossed = True
                             cross_dir = d_name
-                self.tracks[best_tid]["box"] = box
-                self.tracks[best_tid]["center"] = (cx, cy)
-                self.tracks[best_tid]["seen"] = now
+                if dt > 1e-4:
+                    inst_vx = max(-2000.0, min(2000.0, (cx - prev_cx) / dt))
+                    inst_vy = max(-2000.0, min(2000.0, (cy - prev_cy) / dt))
+                    pvx, pvy = tr.get("velocity", (0.0, 0.0))
+                    if pvx == 0.0 and pvy == 0.0:
+                        tr["velocity"] = (inst_vx, inst_vy)
+                    else:
+                        tr["velocity"] = (
+                            0.5 * pvx + 0.5 * inst_vx,
+                            0.5 * pvy + 0.5 * inst_vy,
+                        )
+                prev_ema = float(tr.get("ema_score", raw_score))
+                smoothed_score = (
+                    self.ema_alpha * raw_score + (1.0 - self.ema_alpha) * prev_ema
+                )
+                tr["ema_score"] = smoothed_score
+                tr["box"] = box
+                tr["center"] = (cx, cy)
+                tr["seen"] = now
             matched_tracks.add(best_tid)
             item = dict(det)
+            item["score"] = round(float(smoothed_score), 4)
             item["track_id"] = best_tid
             item["dwell_sec"] = round(
                 max(0.0, now - self.tracks[best_tid]["first_seen"]), 2
@@ -820,62 +895,66 @@ def _decode_yolo_outputs(
     rows, cols = arr.shape
     # Format 1: End-to-end NMS output [N, 6] -> [x1, y1, x2, y2, score, cls]
     if cols == 6:
-        out: list[tuple[float, float, float, float, float, int]] = []
-        for x1, y1, x2, y2, score, cls in arr:
-            if float(score) >= conf_thres:
-                out.append(
-                    (
-                        float(x1),
-                        float(y1),
-                        float(x2),
-                        float(y2),
-                        float(score),
-                        int(cls),
-                    )
-                )
-        out.sort(key=lambda item: item[4], reverse=True)
-        return out[:max_det]
+        kept = arr[arr[:, 4] >= conf_thres]
+        if kept.shape[0] == 0:
+            return []
+        order = np.argsort(-kept[:, 4])[:max_det]
+        return [
+            (
+                float(row[0]),
+                float(row[1]),
+                float(row[2]),
+                float(row[3]),
+                float(row[4]),
+                int(row[5]),
+            )
+            for row in kept[order]
+        ]
 
     # Format 2: YOLOv8 / YOLO11 [4 + C, N] where rows < cols (e.g. 84 x 8400)
     if rows >= 5 and rows < cols:
         preds = arr.T
         class_scores = preds[:, 4:]
-        class_ids = np.argmax(class_scores, axis=1)
-        scores = class_scores[np.arange(preds.shape[0]), class_ids]
-        mask = scores >= conf_thres
+        max_scores = class_scores.max(axis=1)
+        mask = max_scores >= conf_thres
         if not np.any(mask):
             return []
-        xywh = preds[mask, :4]
-        scores = scores[mask]
-        class_ids = class_ids[mask]
+        cand_preds = preds[mask]
+        cand_class_scores = cand_preds[:, 4:]
+        class_ids = np.argmax(cand_class_scores, axis=1)
+        scores = max_scores[mask]
+        xywh = cand_preds[:, :4]
+        half_w = xywh[:, 2] * 0.5
+        half_h = xywh[:, 3] * 0.5
         boxes = np.column_stack(
             [
-                xywh[:, 0] - xywh[:, 2] * 0.5,
-                xywh[:, 1] - xywh[:, 3] * 0.5,
-                xywh[:, 0] + xywh[:, 2] * 0.5,
-                xywh[:, 1] + xywh[:, 3] * 0.5,
+                xywh[:, 0] - half_w,
+                xywh[:, 1] - half_h,
+                xywh[:, 0] + half_w,
+                xywh[:, 1] + half_h,
             ]
         )
         return _nms_xyxy(boxes, scores, class_ids, conf_thres, iou_thres, max_det)
 
     # Format 3: YOLOv5 / YOLOX [N, 5 + C] (cx, cy, w, h, obj, cls...)
     if cols > 6:
-        obj = arr[:, 4:5]
-        class_scores = arr[:, 5:] * obj
-        class_ids = np.argmax(class_scores, axis=1)
-        scores = class_scores[np.arange(rows), class_ids]
-        mask = scores >= conf_thres
+        class_scores = arr[:, 5:] * arr[:, 4:5]
+        max_scores = class_scores.max(axis=1)
+        mask = max_scores >= conf_thres
         if not np.any(mask):
             return []
+        cand_class_scores = class_scores[mask]
+        class_ids = np.argmax(cand_class_scores, axis=1)
+        scores = max_scores[mask]
         xywh = arr[mask, :4]
-        scores = scores[mask]
-        class_ids = class_ids[mask]
+        half_w = xywh[:, 2] * 0.5
+        half_h = xywh[:, 3] * 0.5
         boxes = np.column_stack(
             [
-                xywh[:, 0] - xywh[:, 2] * 0.5,
-                xywh[:, 1] - xywh[:, 3] * 0.5,
-                xywh[:, 0] + xywh[:, 2] * 0.5,
-                xywh[:, 1] + xywh[:, 3] * 0.5,
+                xywh[:, 0] - half_w,
+                xywh[:, 1] - half_h,
+                xywh[:, 0] + half_w,
+                xywh[:, 1] + half_h,
             ]
         )
         return _nms_xyxy(boxes, scores, class_ids, conf_thres, iou_thres, max_det)
@@ -977,6 +1056,8 @@ class OnnxEngine(InferenceEngine):
         providers = _select_ort_providers(spec.device or "auto", available)
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.enable_mem_pattern = True
+        opts.enable_cpu_mem_arena = True
         if providers and providers[0] == "CPUExecutionProvider":
             opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             opts.inter_op_num_threads = 1
@@ -984,7 +1065,16 @@ class OnnxEngine(InferenceEngine):
             if raw_threads.isdigit() and int(raw_threads) > 0:
                 opts.intra_op_num_threads = int(raw_threads)
             else:
-                opts.intra_op_num_threads = max(1, min(2, (os.cpu_count() or 2) // 2))
+                cpu_n = os.cpu_count() or 4
+                raw_workers = os.getenv("OMNI_INFER_WORKERS", "").strip()
+                infer_workers = (
+                    int(raw_workers)
+                    if raw_workers.isdigit() and int(raw_workers) > 0
+                    else max(1, min(4, cpu_n // 4))
+                )
+                opts.intra_op_num_threads = max(
+                    1, min(8, cpu_n // max(1, infer_workers))
+                )
             raw_spin = os.getenv("OMNI_ORT_ALLOW_SPINNING", "").strip()
             if raw_spin in ("0", "1"):
                 opts.add_session_config_entry("session.intra_op.allow_spinning", raw_spin)
@@ -1008,20 +1098,81 @@ class OnnxEngine(InferenceEngine):
         else:
             self.actual_precision = "fp32"
         self.lock = RLock()
+        self._warmup()
+
+    def _warmup(self) -> None:
+        if self.session is None:
+            return
+        try:
+            batch_n = (
+                self._batch_dim
+                if isinstance(self._batch_dim, int) and self._batch_dim > 0
+                else 1
+            )
+            if "uint8" in self._input_type:
+                dtype: Any = np.uint8
+            elif "float16" in self._input_type:
+                dtype = np.float16
+            else:
+                dtype = np.float32
+            dummy = np.zeros(
+                (batch_n, 3, self._input_h, self._input_w), dtype=dtype
+            )
+            self.session.run(None, {self._input_name: dummy})
+        except Exception as exc:  # noqa: BLE001 - warmup is best-effort
+            logging.getLogger(__name__).debug(
+                "ONNX warmup skipped (%s): %s", type(exc).__name__, exc
+            )
 
     def close(self) -> None:
         # Let garbage collection release ORT session once all in-flight infer() calls finish
         return None
+
+    def _prepare_batch_blob(self, padded: np.ndarray) -> np.ndarray:
+        if "uint8" in self._input_type:
+            rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+            return np.ascontiguousarray(rgb.transpose(2, 0, 1), dtype=np.uint8)[None]
+        blob = cv2.dnn.blobFromImage(
+            padded,
+            scalefactor=1.0 / 255.0,
+            size=(self._input_w, self._input_h),
+            swapRB=True,
+            crop=False,
+        )
+        if "float16" in self._input_type:
+            return blob.astype(np.float16, copy=False)
+        return blob
+
+    def _prepare_batch_blobs(self, padded_frames: list[np.ndarray]) -> np.ndarray:
+        if "uint8" in self._input_type:
+            tensors = [
+                np.ascontiguousarray(
+                    cv2.cvtColor(pf, cv2.COLOR_BGR2RGB).transpose(2, 0, 1),
+                    dtype=np.uint8,
+                )
+                for pf in padded_frames
+            ]
+            return np.stack(tensors, axis=0)
+        blob = cv2.dnn.blobFromImages(
+            padded_frames,
+            scalefactor=1.0 / 255.0,
+            size=(self._input_w, self._input_h),
+            swapRB=True,
+            crop=False,
+        )
+        if "float16" in self._input_type:
+            return blob.astype(np.float16, copy=False)
+        return blob
 
     def _prepare_tensor(self, rgb: np.ndarray) -> np.ndarray:
         chw = rgb.transpose(2, 0, 1)
         if "uint8" in self._input_type:
             return np.ascontiguousarray(chw, dtype=np.uint8)
         if "float16" in self._input_type:
-            return (np.ascontiguousarray(chw, dtype=np.float32) / 255.0).astype(
+            return (np.ascontiguousarray(chw, dtype=np.float32) * (1.0 / 255.0)).astype(
                 np.float16
             )
-        return np.ascontiguousarray(chw, dtype=np.float32) / 255.0
+        return np.ascontiguousarray(chw, dtype=np.float32) * np.float32(1.0 / 255.0)
 
     def _require_session(self) -> Any:
         if self.session is None:
@@ -1110,8 +1261,7 @@ class OnnxEngine(InferenceEngine):
         assert frame is not None
         # Preprocess completely outside any lock so concurrent streams scale across CPU cores.
         padded, scale, pad_x, pad_y = _letterbox(frame, self._input_w, self._input_h)
-        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-        batch = self._prepare_tensor(rgb)[None]
+        batch = self._prepare_batch_blob(padded)
         sess = self._require_session()
         raw_out = sess.run(None, {self._input_name: batch})[0]
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -1143,18 +1293,17 @@ class OnnxEngine(InferenceEngine):
         t0 = time.perf_counter()
         frames: list[np.ndarray] = []
         transforms: list[tuple[float, int, int]] = []
-        tensors: list[np.ndarray] = []
+        padded_frames: list[np.ndarray] = []
         for item in items:
             frame = extract_frame(item, required=True)
             assert frame is not None
             padded, scale, pad_x, pad_y = _letterbox(
                 frame, self._input_w, self._input_h
             )
-            rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
             frames.append(frame)
             transforms.append((scale, pad_x, pad_y))
-            tensors.append(self._prepare_tensor(rgb))
-        batch = np.stack(tensors, axis=0)
+            padded_frames.append(padded)
+        batch = self._prepare_batch_blobs(padded_frames)
         raw_out = np.asarray(sess.run(None, {self._input_name: batch})[0])
         per_ms = ((time.perf_counter() - t0) * 1000.0) / len(items)
         results: list[Data] = []

@@ -108,15 +108,25 @@ class Plugin(AlgorithmPlugin):
             or ["person"]
         )
 
+        raw_thres = data.get("threshold")
+        thres = (
+            float(raw_thres)
+            if isinstance(raw_thres, (int, float)) and not isinstance(raw_thres, bool)
+            else self._resolve_threshold()
+        )
         detections = data.get("detections")
         if detections is None and frame is not None:
             det = self._get_detector()
             detections = (
-                det.infer({"_frame": frame, "annotate": False})["detections"]
+                det.infer({"_frame": frame, "annotate": False, "threshold": thres})[
+                    "detections"
+                ]
                 if det
                 else []
             )
-        detections = detections or []
+        detections = [
+            dict(d) for d in (detections or []) if float(d.get("score", 0.0)) >= thres
+        ]
 
         effective_roi: list[Any] | None = roi
         if frame is not None:

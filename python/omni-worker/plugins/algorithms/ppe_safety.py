@@ -150,30 +150,135 @@ class Plugin(AlgorithmPlugin):
                 continue
             workers += 1
             bh = max(1, y2 - y1)
+            bw = max(1, x2 - x1)
+            person_conf = max(0.0, min(1.0, float(obj.get("score", 0.0))))
 
-            # 1. Head region: colored industrial hard-hat check (yellow/orange/red/blue; excludes white walls/sky)
+            # 1. Head region: colored industrial hard-hat (yellow/orange/red/blue) + white hard-hat
             head_y2 = min(h, y1 + max(8, int(bh * 0.24)))
             head_crop = frame[y1:head_y2, x1:x2]
+            head_h, head_w = head_crop.shape[:2] if head_crop.size > 0 else (0, 0)
             has_helmet = False
+            helmet_type = "none"
+            best_helmet_ratio = 0.0
+
+            top_truncated = y1 <= 2 and (bh < 160 or bh < h * 0.55)
+            tiny_target = bh < 80 or bw < 32 or head_h < 18 or head_w < 20
+            low_res_head = head_h < 26 or head_w < 28
+
             if head_crop.size > 0:
                 hsv = cv2.cvtColor(head_crop, cv2.COLOR_BGR2HSV)
                 yellow = cv2.inRange(hsv, (15, 90, 120), (38, 255, 255))
                 red1 = cv2.inRange(hsv, (0, 110, 110), (12, 255, 255))
                 red2 = cv2.inRange(hsv, (168, 110, 110), (180, 255, 255))
                 blue = cv2.inRange(hsv, (95, 90, 90), (130, 255, 255))
-                mask = cv2.bitwise_or(
+                color_mask = cv2.bitwise_or(
                     cv2.bitwise_or(yellow, blue), cv2.bitwise_or(red1, red2)
                 )
-                ratio = float(np.count_nonzero(mask)) / max(
-                    1, head_crop.shape[0] * head_crop.shape[1]
+                color_ratio = float(np.count_nonzero(color_mask)) / max(
+                    1, head_h * head_w
                 )
-                has_helmet = ratio >= helmet_min_ratio
+                best_helmet_ratio = color_ratio
+                if color_ratio >= helmet_min_ratio:
+                    has_helmet = True
+                    helmet_type = "colored"
+                else:
+                    # White hard-hat detection on horizontally centered upper crown
+                    # Guarded by brightness contrast against lower face/neck and surrounding background
+                    # so plain white walls behind bare heads are NOT misclassified as helmets.
+                    crown_h = max(4, int(head_h * 0.72))
+                    inset_x = int(head_w * 0.14)
+                    cx1 = inset_x if head_w - 2 * inset_x >= 4 else 0
+                    cx2 = head_w - inset_x if head_w - 2 * inset_x >= 4 else head_w
+                    crown_hsv = hsv[:crown_h, cx1:cx2]
+                    crown_area = max(1, crown_hsv.shape[0] * crown_hsv.shape[1])
+                    white_mask = cv2.inRange(crown_hsv, (0, 0, 190), (180, 45, 255))
+                    white_ratio = float(np.count_nonzero(white_mask)) / crown_area
+                    white_min_ratio = max(0.28, helmet_min_ratio * 2.0)
+
+                    # Compare crown brightness with lower head/upper face strip
+                    lower_y1 = min(h, y1 + max(4, int(bh * 0.16)))
+                    lower_y2 = min(h, y1 + max(lower_y1 - y1 + 4, int(bh * 0.34)))
+                    lx1 = min(w - 1, x1 + inset_x)
+                    lx2 = max(lx1 + 1, x2 - inset_x)
+                    lower_crop = frame[lower_y1:lower_y2, lx1:lx2]
+                    crown_v_mean = float(np.mean(crown_hsv[:, :, 2]))
+                    if lower_crop.size > 0:
+                        lower_hsv = cv2.cvtColor(lower_crop, cv2.COLOR_BGR2HSV)
+                        lower_v_mean = float(np.mean(lower_hsv[:, :, 2]))
+                        lower_white = cv2.inRange(
+                            lower_hsv, (0, 0, 190), (180, 45, 255)
+                        )
+                        lower_white_ratio = float(np.count_nonzero(lower_white)) / max(
+                            1, lower_hsv.shape[0] * lower_hsv.shape[1]
+                        )
+                    else:
+                        lower_v_mean = crown_v_mean
+                        lower_white_ratio = 0.0
+                    contrast_v = crown_v_mean - lower_v_mean
+
+                    # Check surrounding background ring just outside top/sides of head box
+                    bg_samples: list[float] = []
+                    bg_white_ratios: list[float] = []
+                    pad = max(6, int(head_w * 0.18))
+                    bg_regions = [
+                        frame[max(0, y1 - pad) : y1, x1:x2],
+                        frame[y1:head_y2, max(0, x1 - pad) : x1],
+                        frame[y1:head_y2, x2 : min(w, x2 + pad)],
+                    ]
+                    for reg in bg_regions:
+                        if reg.size > 0 and reg.shape[0] >= 2 and reg.shape[1] >= 2:
+                            rhsv = cv2.cvtColor(reg, cv2.COLOR_BGR2HSV)
+                            bg_samples.append(float(np.mean(rhsv[:, :, 2])))
+                            rw = cv2.inRange(rhsv, (0, 0, 190), (180, 45, 255))
+                            bg_white_ratios.append(
+                                float(np.count_nonzero(rw))
+                                / max(1, rhsv.shape[0] * rhsv.shape[1])
+                            )
+                    bg_white_ratio = (
+                        float(np.mean(bg_white_ratios)) if bg_white_ratios else 0.0
+                    )
+                    bg_v_mean = float(np.mean(bg_samples)) if bg_samples else 0.0
+
+                    # Edge density checks for a physical helmet dome boundary
+                    crown_gray = cv2.cvtColor(head_crop[:crown_h, cx1:cx2], cv2.COLOR_BGR2GRAY)
+                    edges = cv2.Canny(crown_gray, 50, 140)
+                    edge_density = float(np.count_nonzero(edges)) / crown_area
+
+                    crown_white_v = (
+                        float(np.mean(crown_hsv[:, :, 2][white_mask > 0]))
+                        if np.any(white_mask)
+                        else 0.0
+                    )
+                    looks_like_white_wall = (
+                        bg_white_ratio >= 0.55
+                        and white_ratio <= bg_white_ratio + 0.18
+                        and abs(crown_white_v - bg_v_mean) < 28.0
+                    )
+                    has_face_contrast = (
+                        contrast_v >= 18.0
+                        or (white_ratio - lower_white_ratio >= 0.20 and contrast_v >= 10.0)
+                    )
+                    has_dome_edge = edge_density >= 0.015 and not looks_like_white_wall
+                    white_ok = (
+                        white_ratio >= white_min_ratio
+                        and not looks_like_white_wall
+                        and (has_face_contrast or has_dome_edge)
+                    )
+                    if white_ok:
+                        has_helmet = True
+                        helmet_type = "white"
+                        best_helmet_ratio = max(best_helmet_ratio, white_ratio)
+                    else:
+                        # Discount unverified white ratio so pure walls don't look close to helmet
+                        best_helmet_ratio = max(color_ratio, 0.0)
 
             # 2. Torso region (below head): high-vis yellow-green / safety-orange reflective vest check
             torso_y1 = min(h, head_y2)
             torso_y2 = min(h, y1 + max(torso_y1 - y1 + 8, int(bh * 0.65)))
             torso_crop = frame[torso_y1:torso_y2, x1:x2]
+            torso_h = torso_crop.shape[0] if torso_crop.size > 0 else 0
             has_vest = False
+            vest_ratio = 0.0
             if torso_crop.size > 0:
                 torso_hsv = cv2.cvtColor(torso_crop, cv2.COLOR_BGR2HSV)
                 hi_vis_green = cv2.inRange(torso_hsv, (24, 95, 130), (50, 255, 255))
@@ -189,11 +294,61 @@ class Plugin(AlgorithmPlugin):
             if not has_vest:
                 vest_violations += 1
 
-            score = float(obj["score"])
+            # 3. Calibrate scores: avoid blindly copying raw person score (e.g. 0.91)
+            # straight into no_helmet/no_vest and skipping VLM gray-zone review (>= 0.80).
+            if has_helmet:
+                helmet_evidence = min(
+                    1.0, best_helmet_ratio / max(1e-4, helmet_min_ratio)
+                )
+                helmet_score = round(
+                    min(0.98, person_conf * (0.84 + 0.14 * helmet_evidence)), 3
+                )
+            else:
+                clarity = min(1.0, max(0.35, (bh - 40.0) / 180.0))
+                margin = max(
+                    0.0,
+                    min(
+                        1.0,
+                        (helmet_min_ratio - best_helmet_ratio)
+                        / max(1e-4, helmet_min_ratio),
+                    ),
+                )
+                cal_h = person_conf * (0.48 + 0.34 * clarity) * (0.72 + 0.28 * margin)
+                if top_truncated:
+                    cal_h *= 0.72
+                elif tiny_target:
+                    cal_h *= 0.70
+                elif low_res_head:
+                    cal_h *= 0.84
+                helmet_score = round(max(0.15, min(0.79, cal_h)), 3)
+
+            if has_vest:
+                vest_evidence = min(1.0, vest_ratio / max(1e-4, vest_min_ratio))
+                vest_score = round(
+                    min(0.98, person_conf * (0.84 + 0.14 * vest_evidence)), 3
+                )
+            else:
+                torso_clarity = min(1.0, max(0.35, (torso_h - 20.0) / 110.0))
+                vest_margin = max(
+                    0.0,
+                    min(
+                        1.0,
+                        (vest_min_ratio - vest_ratio) / max(1e-4, vest_min_ratio),
+                    ),
+                )
+                cal_v = (
+                    person_conf
+                    * (0.46 + 0.32 * torso_clarity)
+                    * (0.72 + 0.28 * vest_margin)
+                )
+                if tiny_target or torso_h < 28:
+                    cal_v *= 0.72
+                vest_score = round(max(0.15, min(0.78, cal_v)), 3)
+
             results.append(
                 {
                     "label": "helmet_ok" if has_helmet else "no_helmet",
-                    "score": score,
+                    "score": helmet_score,
                     "box": [float(x1), float(y1), float(x2), float(y2)],
                 }
             )
@@ -201,7 +356,7 @@ class Plugin(AlgorithmPlugin):
                 results.append(
                     {
                         "label": "vest_ok" if has_vest else "no_vest",
-                        "score": score,
+                        "score": vest_score,
                         "box": [float(x1), float(torso_y1), float(x2), float(torso_y2)],
                     }
                 )
@@ -209,7 +364,12 @@ class Plugin(AlgorithmPlugin):
                 {
                     "box": [float(x1), float(y1), float(x2), float(y2)],
                     "has_helmet": has_helmet,
+                    "helmet_type": helmet_type,
                     "has_vest": has_vest,
+                    "truncated": top_truncated,
+                    "low_res": tiny_target or low_res_head,
+                    "helmet_score": helmet_score,
+                    "vest_score": vest_score,
                 }
             )
 

@@ -108,18 +108,53 @@ class Plugin(AlgorithmPlugin):
                 "congestion_code": "CLEAR",
             }
         h, w = frame.shape[:2]
+        raw_thres = data.get("threshold")
+        thres = (
+            float(raw_thres)
+            if isinstance(raw_thres, (int, float)) and not isinstance(raw_thres, bool)
+            else self._resolve_threshold()
+        )
         detections = data.get("detections")
         if detections is None:
             det = self._get_detector()
             detections = (
-                det.infer({"_frame": frame, "annotate": False})["detections"]
+                det.infer({"_frame": frame, "annotate": False, "threshold": thres})[
+                    "detections"
+                ]
                 if det
                 else []
             )
+        detections = [
+            dict(d) for d in (detections or []) if float(d.get("score", 0.0)) >= thres
+        ]
 
         roi = data.get("roi") or self.spec.roi
         classes = data.get("classes") or self.spec.classes or sorted(TRAFFIC_LABELS)
         filtered = filter_detections(detections, w, h, classes=classes, roi=roi)
+        # Deduplicate near-identical overlapping detections of same class
+        deduped: list[Data] = []
+        for cand in sorted(
+            filtered, key=lambda d: float(d.get("score", 0.0)), reverse=True
+        ):
+            cb = cand["box"]
+            c_area = max(1e-6, (cb[2] - cb[0]) * (cb[3] - cb[1]))
+            dup = False
+            for kept in deduped:
+                if kept["label"] != cand["label"]:
+                    continue
+                kb = kept["box"]
+                inter = max(0.0, min(cb[2], kb[2]) - max(cb[0], kb[0])) * max(
+                    0.0, min(cb[3], kb[3]) - max(cb[1], kb[1])
+                )
+                if inter <= 0.0:
+                    continue
+                k_area = max(1e-6, (kb[2] - kb[0]) * (kb[3] - kb[1]))
+                if inter / max(1e-6, c_area + k_area - inter) >= 0.75:
+                    dup = True
+                    break
+            if not dup:
+                deduped.append(cand)
+        filtered = deduped
         counts: dict[str, int] = {}
         for d in filtered:
             lbl = str(d["label"])
