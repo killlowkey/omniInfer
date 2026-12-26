@@ -667,15 +667,79 @@ test('semantic search mode badges map llm_rerank and lexical_hybrid', async () =
   assert.match(text(document.querySelector('.feed-buffer-bar')), /词法混合/)
 })
 
-test('reindex button calls POST /api/v1/alerts/reindex, notifies updated count, and reruns active search', async () => {
+test('card visual tags denoise generic person duplicates and prioritize color, gender, action, and object tags', async () => {
+  setFetch(async (url, method) => {
+    if (url.startsWith('/api/v1/alerts/stats')) return jsonResponse(STATS)
+    if (url.startsWith('/api/v1/alerts/search') && method === 'POST') {
+      return jsonResponse({
+        query: '白衣女孩 手机',
+        search_mode: 'visual_hybrid',
+        latency_ms: 7.2,
+        visual_indexed: 12,
+        total: 3,
+        items: [
+          alert('t1', {
+            search_score: 0.95,
+            visual_index: {
+              tags: ['人', '人员', '冰箱', '红色椅子', '女孩', '白色衣服', '白色上衣', '手持手机'],
+            },
+          }),
+          alert('t2', {
+            search_score: 0.72,
+            visual_index: {
+              tags: ['人', '人员', '手机'],
+            },
+          }),
+          alert('t3', {
+            search_score: 0.55,
+            visual_index: {
+              tags: ['人', '人员'],
+            },
+          }),
+        ],
+      })
+    }
+    if (url.startsWith('/api/v1/alerts')) {
+      return jsonResponse({ items: [], total: 0, page: 1, page_size: 12 })
+    }
+    return jsonResponse({})
+  })
+
+  await renderPanel()
+  const input = document.querySelector('input[placeholder*="以文搜图"]')
+  setInput(input, '白衣女孩 手机')
+  click(byText('button', '语义搜索'))
+  await act(async () => {
+    await flush(6)
+  })
+
+  const cards = Array.from(document.querySelectorAll('.alert-card'))
+  assert.equal(cards.length, 3)
+  assert.deepEqual(
+    Array.from(cards[0].querySelectorAll('.alert-visual-tag')).map((el) => text(el)),
+    ['女孩', '白色衣服', '手持手机'],
+  )
+  assert.deepEqual(
+    Array.from(cards[1].querySelectorAll('.alert-visual-tag')).map((el) => text(el)),
+    ['手机', '人'],
+  )
+  assert.deepEqual(
+    Array.from(cards[2].querySelectorAll('.alert-visual-tag')).map((el) => text(el)),
+    ['人'],
+  )
+})
+
+test('reindex button calls POST /api/v1/alerts/reindex with force and limit, notifies updated count, and reruns active search', async () => {
   let searchCalls = 0
   let reindexCalls = 0
   let reindexMethod = ''
-  setFetch(async (url, method) => {
+  let reindexBody = null
+  setFetch(async (url, method, init) => {
     if (url.startsWith('/api/v1/alerts/stats')) return jsonResponse(STATS)
     if (url.startsWith('/api/v1/alerts/reindex')) {
       reindexCalls += 1
       reindexMethod = method
+      reindexBody = JSON.parse(init.body || '{}')
       return jsonResponse({
         ok: true,
         processed: 5,
@@ -722,6 +786,7 @@ test('reindex button calls POST /api/v1/alerts/reindex, notifies updated count, 
   })
   assert.equal(reindexCalls, 1)
   assert.equal(reindexMethod, 'POST')
+  assert.deepEqual(reindexBody, { force: true, limit: 500 })
   assert.equal(searchCalls, 2, 'active semantic search should rerun after reindex')
   assert.equal(document.querySelectorAll('.alert-card').length, 1)
   assert.match(text(document.querySelector('.alert-card')), /命中视觉特征：白衣/)

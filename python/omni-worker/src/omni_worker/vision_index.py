@@ -145,6 +145,9 @@ BAG_LABELS: dict[str, str] = {
 }
 
 
+LARGE_VEHICLE_LABELS: frozenset[str] = frozenset({"car", "bus", "truck"})
+
+
 def _dedup(items: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
@@ -218,11 +221,11 @@ def _classify_color_counts(crop_bgr: np.ndarray) -> dict[str, int]:
     b_ch = lab[:, :, 2].astype(np.float32) - 128.0
     chroma = np.hypot(a_ch, b_ch)
 
-    white = ((s_ch <= 38) & (v_ch >= 152)) | ((l_ch >= 72.0) & (chroma <= 10.0))
+    white = ((s_ch <= 28) & (v_ch >= 158)) | ((l_ch >= 74.0) & (chroma <= 8.5))
     black = (v_ch <= 58) | ((l_ch <= 22.0) & (chroma <= 9.0))
     gray = (~white) & (~black) & (
-        ((s_ch <= 45) & (v_ch > 58) & (v_ch < 152))
-        | ((chroma <= 9.0) & (l_ch > 22.0) & (l_ch < 72.0))
+        ((s_ch <= 45) & (v_ch > 58) & (v_ch < 158))
+        | ((chroma <= 8.5) & (l_ch > 22.0) & (l_ch < 74.0))
     )
 
     chromatic = ~(white | black | gray)
@@ -344,13 +347,21 @@ def describe_frame_visuals(
     """Extracts structured bilingual visual tags, clothing colors, and object interactions."""
     t0 = time.perf_counter()
     h, w = frame.shape[:2]
+    frame_area = max(1.0, float(w) * float(h))
     dets = detections or []
 
     objects: list[str] = []
     object_zh: list[str] = []
     colors: list[str] = []
-    tags: list[str] = []
     person_attributes: list[dict[str, Any]] = []
+
+    upper_primary_tags: list[str] = []
+    action_tags: list[str] = []
+    lower_primary_tags: list[str] = []
+    colored_object_tags: list[str] = []
+    garment_extra_tags: list[str] = []
+    primary_object_tags: list[str] = []
+    alias_tags: list[str] = []
 
     persons: list[list[float]] = []
     phones: list[list[float]] = []
@@ -371,10 +382,39 @@ def describe_frame_visuals(
         label = str(det.get("label", "")).strip().lower()
         if not label:
             continue
+
+        raw_score = det.get("score")
+        score: float | None = None
+        if raw_score is not None:
+            try:
+                parsed = float(raw_score)
+                if math.isfinite(parsed):
+                    score = parsed
+            except (TypeError, ValueError):
+                score = None
+
+        if score is not None:
+            if label == "person":
+                if score < 0.25:
+                    continue
+            elif label == "cell phone":
+                if score < 0.20:
+                    continue
+            else:
+                if score < 0.42:
+                    continue
+                if (
+                    label not in LARGE_VEHICLE_LABELS
+                    and ((x2 - x1) * (y2 - y1)) / frame_area >= 0.35
+                    and score < 0.85
+                ):
+                    continue
+
         primary_zh, aliases = _translate_label(label)
         objects.append(label)
         object_zh.append(primary_zh)
-        tags.extend(aliases)
+        primary_object_tags.append(primary_zh)
+        alias_tags.extend(a for a in aliases if a != primary_zh)
 
         if label == "person":
             persons.append(box)
@@ -388,7 +428,7 @@ def describe_frame_visuals(
             obj_color = extract_dominant_color(obj_crop, min_ratio=0.25)
             if obj_color:
                 colors.append(obj_color)
-                tags.append(f"{obj_color}{primary_zh}")
+                colored_object_tags.append(f"{obj_color}{primary_zh}")
 
     # Analyze each person's upper/lower garment colors and nearby phones/bags
     for pbox in persons:
@@ -423,22 +463,24 @@ def describe_frame_visuals(
 
         for uc in upper_colors:
             colors.append(uc)
-            tags.append(f"{uc}衣服")
-            tags.append(f"{uc}上衣")
+            upper_primary_tags.append(f"{uc}上衣")
+            garment_extra_tags.append(f"{uc}衣服")
             short = COLOR_SHORT.get(uc)
             if short:
-                tags.append(f"{short}衣")
+                alias_tags.append(f"{short}衣")
         if lower_color:
             colors.append(lower_color)
-            tags.append(f"{lower_color}裤子")
-            tags.append(f"{lower_color}下装")
+            lower_primary_tags.append(f"{lower_color}裤子")
+            garment_extra_tags.append(f"{lower_color}下装")
             short = COLOR_SHORT.get(lower_color)
             if short:
-                tags.append(f"{short}裤")
+                alias_tags.append(f"{short}裤")
         if has_phone:
-            tags.extend(["手持手机", "拿手机", "手机"])
+            action_tags.append("手持手机")
+            alias_tags.append("拿手机")
+            primary_object_tags.append("手机")
         for bl in person_bags:
-            tags.append(BAG_LABELS[bl])
+            action_tags.append(BAG_LABELS[bl])
 
         person_attributes.append(
             {
@@ -453,10 +495,20 @@ def describe_frame_visuals(
     objects = _dedup(objects)
     object_zh = _dedup(object_zh)
     colors = _dedup(colors)
-    tags = _dedup(tags)
+    tags = _dedup(
+        [
+            *upper_primary_tags,
+            *action_tags,
+            *lower_primary_tags,
+            *colored_object_tags,
+            *garment_extra_tags,
+            *primary_object_tags,
+            *alias_tags,
+        ]
+    )
 
-    # Global fallback when no detections were present (e.g. large_only or missing weights)
-    if not dets:
+    # Global fallback when no detections survived filtering (e.g. large_only or missing weights)
+    if not objects:
         center_crop = _inset_crop(
             frame, 0.0, 0.0, float(w), float(h), pad_x_frac=0.15, pad_y_frac=0.15
         )

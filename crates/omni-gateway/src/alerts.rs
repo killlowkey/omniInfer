@@ -5,6 +5,7 @@ use omni_storage::JsonFilter;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const ALERTS_KB_ID: &str = "__alerts__";
+const VLM_CAPTION_VERSION: u64 = 2;
 
 fn extract_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)
@@ -165,6 +166,16 @@ fn has_vlm_caption(alert: &Value) -> bool {
             .is_some_and(|s| !s.trim().is_empty())
 }
 
+fn vlm_caption_version(alert: &Value) -> u64 {
+    alert["visual_index"]["vlm_caption_version"]
+        .as_u64()
+        .unwrap_or(0)
+}
+
+fn has_current_vlm_caption(alert: &Value) -> bool {
+    has_vlm_caption(alert) && vlm_caption_version(alert) >= VLM_CAPTION_VERSION
+}
+
 fn has_any_visual_tags(alert: &Value) -> bool {
     has_meaningful_visual_index(alert)
         || has_vlm_caption(alert)
@@ -230,6 +241,9 @@ fn normalize_visual_index(raw: &Value) -> Option<Value> {
     }
     if obj.get("vlm_indexed").and_then(Value::as_bool) == Some(true) {
         normalized["vlm_indexed"] = json!(true);
+    }
+    if let Some(ver) = obj.get("vlm_caption_version").and_then(Value::as_u64) {
+        normalized["vlm_caption_version"] = json!(ver);
     }
     if let Some(ms) = obj.get("latency_ms").and_then(Value::as_f64) {
         normalized["latency_ms"] = json!(ms);
@@ -566,6 +580,7 @@ impl App {
         let mut alert = self.db.get("alerts", alert_id)?;
         let prev_vlm_cap = extract_str(&alert["visual_index"], "vlm_caption").map(str::to_owned);
         let prev_vlm_indexed = alert["visual_index"]["vlm_indexed"].as_bool() == Some(true);
+        let prev_vlm_version = alert["visual_index"]["vlm_caption_version"].as_u64();
         let mut merged_tags: Vec<String> = Vec::new();
         if let Some(existing_tags) = alert["visual_index"]["tags"].as_array() {
             for t in existing_tags.iter().filter_map(Value::as_str) {
@@ -584,6 +599,9 @@ impl App {
         }
         if prev_vlm_indexed {
             vi["vlm_indexed"] = json!(true);
+        }
+        if let Some(ver) = prev_vlm_version {
+            vi["vlm_caption_version"] = json!(ver);
         }
         alert["visual_index"] = vi;
         self.db.put("alerts", &alert)?;
@@ -638,7 +656,7 @@ impl App {
             .map_err(|_| anyhow::anyhow!("vlm semaphore closed"))?;
         let b64 = artifacts::encode_base64(&bytes);
         let data_url = format!("data:image/jpeg;base64,{b64}");
-        let prompt = "观察这张监控图，用简洁中文填写JSON：scene(环境场景)，people(画面中每个人的衣着颜色与动作，如穿白衣、拿手机、看电脑)，objects(画面中可见的所有物品，逗号分隔)。不要重复词。";
+        let prompt = "客观描述这张监控画面，禁止编造未看到的物体。用简洁中文填写JSON：scene(环境位置)、people(仅描述画面里实际看到的人：性别与发型特征、上衣和下装颜色款式、具体动作；无人填无)、objects(实际可见的关键物品，逗号分隔，不超过6个)。";
         let payload = json!({
             "model": model_id,
             "messages": [{
@@ -649,7 +667,7 @@ impl App {
                 ]
             }],
             "max_tokens": 180,
-            "temperature": 0.1,
+            "temperature": 0.0,
             "reasoning_effort": "none",
             "stream": false,
             "response_format": {
@@ -681,13 +699,13 @@ impl App {
         let people = obj["people"].as_str().unwrap_or("").trim();
         let objects = obj["objects"].as_str().unwrap_or("").trim();
         let mut cap_parts: Vec<String> = Vec::new();
-        if !scene.is_empty() {
+        if !scene.is_empty() && scene != "无" {
             cap_parts.push(scene.to_owned());
         }
-        if !people.is_empty() {
+        if !people.is_empty() && people != "无" {
             cap_parts.push(people.to_owned());
         }
-        if !objects.is_empty() {
+        if !objects.is_empty() && objects != "无" {
             cap_parts.push(format!("可见：{objects}"));
         }
         let vlm_caption = cap_parts.join("；");
@@ -697,7 +715,9 @@ impl App {
         let mut new_tags: Vec<String> = Vec::new();
         for field_val in [obj.get("objects"), obj.get("people"), obj.get("scene")] {
             for t in flows::normalize_scene_tags(field_val) {
-                push_unique_str(&mut new_tags, &t);
+                if t != "无" {
+                    push_unique_str(&mut new_tags, &t);
+                }
             }
         }
 
@@ -715,11 +735,13 @@ impl App {
                 "caption": "",
             })
         };
+        let prev_vlm_cap = vi["vlm_caption"].as_str().map(str::to_owned);
         vi["vlm_caption"] = json!(vlm_caption);
         vi["vlm_indexed"] = json!(true);
+        vi["vlm_caption_version"] = json!(VLM_CAPTION_VERSION);
         if vi["caption"]
             .as_str()
-            .is_none_or(|s| s.trim().is_empty())
+            .is_none_or(|s| s.trim().is_empty() || Some(s) == prev_vlm_cap.as_deref())
         {
             vi["caption"] = json!(vlm_caption);
         }
@@ -762,7 +784,7 @@ impl App {
             };
             if vlm_targets.len() < cap
                 && a["evidence"]["full"].is_string()
-                && (force || !has_vlm_caption(a))
+                && (force || !has_current_vlm_caption(a))
             {
                 vlm_targets.push(aid.to_owned());
             }
@@ -1109,7 +1131,7 @@ impl App {
         // Non-blocking async visual description backfill when `visual_index` or `vlm_caption` is missing.
         let need_local = !has_meaningful_visual_index(&alert) && self.worker_for(&Value::Null).is_ok();
         let need_vlm = !cfg!(test)
-            && !has_vlm_caption(&alert)
+            && !has_current_vlm_caption(&alert)
             && self.pick_real_vlm_model().is_some();
         if alert["evidence"]["full"].is_string()
             && (need_local || need_vlm)
@@ -1628,7 +1650,7 @@ pub async fn reindex_alerts(
     body: Option<Json<ReindexAlertsBody>>,
 ) -> Api {
     let opts = body.map(|Json(b)| b).unwrap_or_default();
-    let limit = opts.limit.unwrap_or(200).clamp(1, 2000);
+    let limit = opts.limit.unwrap_or(500).clamp(1, 2000);
     Ok(Json(app.reindex_alert_visuals(opts.force, limit).await))
 }
 
@@ -1765,13 +1787,21 @@ enum ConceptKind {
     LowerWear,
     Phone,
     Bag,
+    Female,
+    Male,
     General,
 }
 
 const CONCEPT_DEFS: &[ConceptDef] = &[
     ConceptDef {
         canonical: "衣服",
-        aliases: &["白色衣服", "黑色衣服", "灰色衣服", "红色衣服", "蓝色衣服", "绿色衣服", "黄色衣服", "橙色衣服", "棕色衣服", "紫色衣服", "粉色衣服", "衣服", "上衣", "外套", "着装", "衬衫", "t恤", "卫衣", "夹克", "服装", "衣着", "上装", "白衣", "黑衣", "灰衣", "红衣", "蓝衣", "绿衣", "黄衣"],
+        aliases: &[
+            "白色衣服", "黑色衣服", "灰色衣服", "红色衣服", "蓝色衣服", "绿色衣服", "黄色衣服",
+            "橙色衣服", "棕色衣服", "紫色衣服", "粉色衣服",
+            "衣服", "上衣", "外套", "羽绒服", "夹克", "卫衣", "毛衣", "风衣", "大衣",
+            "着装", "衬衫", "t恤", "服装", "衣着", "上装",
+            "白衣", "黑衣", "灰衣", "红衣", "蓝衣", "绿衣", "黄衣",
+        ],
         kind: ConceptKind::UpperWear,
     },
     ConceptDef {
@@ -1905,29 +1935,64 @@ const CONCEPT_DEFS: &[ConceptDef] = &[
         kind: ConceptKind::Bag,
     },
     ConceptDef {
+        canonical: "女性",
+        aliases: &[
+            "女孩", "女生", "女子", "女性", "女士", "女人", "姑娘", "小姐姐",
+            "女员工", "女工人", "女的", "她", "woman", "female", "girl",
+        ],
+        kind: ConceptKind::Female,
+    },
+    ConceptDef {
+        canonical: "男性",
+        aliases: &[
+            "男孩", "男生", "男子", "男性", "男士", "男人", "小伙",
+            "男员工", "男工人", "男的", "他", "man", "male", "boy",
+        ],
+        kind: ConceptKind::Male,
+    },
+    ConceptDef {
         canonical: "人",
-        aliases: &["作业人员", "工作人员", "人员", "人体", "工人", "行人", "男子", "女子", "男人", "女人", "员工", "人", "person", "human", "pedestrian", "worker"],
+        aliases: &["作业人员", "工作人员", "人员", "人体", "工人", "行人", "员工", "人", "person", "human", "pedestrian", "worker"],
         kind: ConceptKind::General,
     },
 ];
 
-fn find_all_colors_in_text(norm: &str) -> Vec<&'static ColorDef> {
-    let mut found = Vec::new();
-    for c in COLOR_DEFS {
-        let matched = c.aliases.iter().any(|a| norm.contains(a))
-            || ["帽", "衣", "衫", "裤", "裙", "包", "车", "鞋", "凳", "椅", "桌"]
-                .iter()
-                .any(|noun| norm.contains(&format!("{}{}", c.short_char, noun)));
-        if matched {
-            found.push(c);
+fn find_alias_in_text(norm: &str, alias: &str) -> Option<usize> {
+    let is_ascii_alias = alias.is_ascii();
+    let mut from = 0usize;
+    while let Some(rel) = norm[from..].find(alias) {
+        let pos = from + rel;
+        let end = pos + alias.len();
+        if is_ascii_alias {
+            let prev_ok = norm[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            let next_ok = norm[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if prev_ok && next_ok {
+                return Some(pos);
+            }
+        } else if alias == "他" {
+            // Avoid matching non-pronoun compounds such as "其他"/"吉他"/"利他"/"排他".
+            let prev_ch = norm[..pos].chars().next_back();
+            if !matches!(prev_ch, Some('其' | '吉' | '利' | '排' | '无')) {
+                return Some(pos);
+            }
+        } else {
+            return Some(pos);
         }
+        let step = norm[pos..].chars().next().map_or(1, char::len_utf8);
+        from = pos + step;
     }
-    found
+    None
 }
 
 fn concept_matches_text(def: &ConceptDef, norm_text: &str) -> Option<&'static str> {
     for alias in def.aliases {
-        if norm_text.contains(alias) {
+        if find_alias_in_text(norm_text, alias).is_some() {
             return Some(*alias);
         }
     }
@@ -2015,7 +2080,7 @@ fn find_concept_matches_in_text(norm: &str) -> Vec<(usize, usize, &'static Conce
         }
         let mut best: Option<(usize, usize)> = None;
         for alias in def.aliases {
-            if let Some(pos) = norm.find(alias) {
+            if let Some(pos) = find_alias_in_text(norm, alias) {
                 let end = pos + alias.len();
                 if best.is_none_or(|(bp, be)| (end - pos) > (be - bp) || ((end - pos) == (be - bp) && pos < bp)) {
                     best = Some((pos, end));
@@ -2040,6 +2105,54 @@ fn find_concept_matches_in_text(norm: &str) -> Vec<(usize, usize, &'static Conce
         filtered.push(m);
     }
     filtered
+}
+
+fn strip_clause_fillers(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        let next = cur
+            .trim_start_matches("正在")
+            .trim_start_matches("一个")
+            .trim_start_matches("一名")
+            .trim_start_matches("一位")
+            .trim_start_matches("的")
+            .trim_start_matches("在")
+            .trim_start_matches("着")
+            .trim_start_matches("正")
+            .trim_start_matches("里")
+            .trim_start_matches("中")
+            .trim_start_matches("有")
+            .trim_end_matches("正在")
+            .trim_end_matches("一个")
+            .trim_end_matches("一名")
+            .trim_end_matches("一位")
+            .trim_end_matches("的")
+            .trim_end_matches("在")
+            .trim_end_matches("着")
+            .trim_end_matches("正")
+            .trim_end_matches("里")
+            .trim_end_matches("中")
+            .trim_end_matches("有")
+            .trim();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn is_effective_open_term(s: &str) -> bool {
+    let mut cjk = 0usize;
+    let mut ascii = 0usize;
+    for ch in s.chars() {
+        if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            cjk += 1;
+        } else if ch.is_ascii_alphanumeric() {
+            ascii += 1;
+        }
+    }
+    cjk >= 1 || ascii >= 2
 }
 
 fn parse_query_clauses(norm_query: &str) -> Vec<QueryClause> {
@@ -2082,7 +2195,9 @@ fn parse_query_clauses(norm_query: &str) -> Vec<QueryClause> {
 
         if !concept_matches.is_empty() {
             let mut used_color_indices: HashSet<usize> = HashSet::new();
+            let mut covered: Vec<(usize, usize)> = Vec::new();
             for (c_start, c_end, cdef) in &concept_matches {
+                covered.push((*c_start, *c_end));
                 // Bind a color if it overlaps the concept span (e.g. "白色衣服") or immediately precedes it within 6 bytes (e.g. "红色的凳子")
                 let bound_color = color_spans
                     .iter()
@@ -2095,8 +2210,9 @@ fn parse_query_clauses(norm_query: &str) -> Vec<QueryClause> {
                         let precedes = *col_e <= *c_start && (*c_start - *col_e) <= 6;
                         overlaps || precedes
                     })
-                    .map(|(idx, (_, _, col))| {
+                    .map(|(idx, (col_s, col_e, col))| {
                         used_color_indices.insert(idx);
+                        covered.push((*col_s, *col_e));
                         *col
                     });
                 let raw_label = if let Some(col) = bound_color {
@@ -2116,14 +2232,41 @@ fn parse_query_clauses(norm_query: &str) -> Vec<QueryClause> {
                 });
             }
             // Any leftover unbound color (e.g. "白色" with no noun)
-            for (idx, (_, _, col)) in color_spans.into_iter().enumerate() {
+            for (idx, (col_s, col_e, col)) in color_spans.into_iter().enumerate() {
                 if !used_color_indices.contains(&idx) {
+                    covered.push((col_s, col_e));
                     clauses.push(QueryClause {
                         raw: col.canonical.to_owned(),
                         color: Some(col),
                         concept: None,
                     });
                 }
+            }
+            // Never silently discard unmatched substrings: append meaningful leftovers as open-vocab clauses.
+            covered.sort_by_key(|(s, e)| (*s, *e));
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (s, e) in covered {
+                if let Some(last) = merged.last_mut()
+                    && s <= last.1
+                {
+                    last.1 = last.1.max(e);
+                } else {
+                    merged.push((s, e));
+                }
+            }
+            let mut cursor = 0usize;
+            for (s, e) in merged.into_iter().chain(std::iter::once((effective.len(), effective.len()))) {
+                if cursor < s {
+                    let remainder = strip_clause_fillers(&effective[cursor..s]);
+                    if is_effective_open_term(remainder) {
+                        clauses.push(QueryClause {
+                            raw: remainder.to_owned(),
+                            color: None,
+                            concept: None,
+                        });
+                    }
+                }
+                cursor = cursor.max(e);
             }
             continue;
         }
@@ -2137,6 +2280,24 @@ fn parse_query_clauses(norm_query: &str) -> Vec<QueryClause> {
         });
     }
     clauses
+}
+
+#[cfg(test)]
+pub(crate) fn parse_query_clauses_for_test(query: &str) -> Vec<String> {
+    parse_query_clauses(&normalize_semantic_text(query))
+        .into_iter()
+        .map(|c| {
+            if let Some(def) = c.concept {
+                if let Some(col) = c.color {
+                    format!("{}+{}", col.canonical, def.canonical)
+                } else {
+                    def.canonical.to_owned()
+                }
+            } else {
+                c.raw
+            }
+        })
+        .collect()
 }
 
 fn is_clause_delim(c: char) -> bool {
@@ -2465,7 +2626,6 @@ struct LexicalQuery {
     affirmative_targets: Vec<String>,
     tokens: (Vec<String>, Vec<String>),
     clauses: Vec<QueryClause>,
-    required_colors: Vec<&'static ColorDef>,
 }
 
 impl LexicalQuery {
@@ -2476,7 +2636,6 @@ impl LexicalQuery {
         let affirmative_targets = extract_affirmative_wearable_targets(&norm);
         let tokens = extract_search_tokens(&norm);
         let clauses = parse_query_clauses(&norm);
-        let required_colors = find_all_colors_in_text(&norm);
         Self {
             norm,
             q_vec,
@@ -2484,7 +2643,6 @@ impl LexicalQuery {
             affirmative_targets,
             tokens,
             clauses,
-            required_colors,
         }
     }
 
@@ -2518,30 +2676,45 @@ impl LexicalQuery {
         false
     }
 
-    /// Rejects explicit color contradictions for single-color queries (e.g. searching "白色衣服"
-    /// must not pass an alert that only has "黑色衣服").
-    fn has_color_contradiction(&self, alert: &Value, norm_full: &str) -> bool {
-        if self.required_colors.is_empty() {
+    /// Rejects explicit opposite-gender candidates (e.g. query asks for Female and candidate
+    /// explicitly says Male with zero Female terms), while still letting gender-implicit
+    /// descriptions (e.g. "平头青年") pass neural reranking.
+    fn has_opposite_gender(&self, cached: &CachedAlertText) -> bool {
+        let want_female = self
+            .clauses
+            .iter()
+            .any(|c| c.concept.is_some_and(|d| d.kind == ConceptKind::Female));
+        let want_male = self
+            .clauses
+            .iter()
+            .any(|c| c.concept.is_some_and(|d| d.kind == ConceptKind::Male));
+        if want_female == want_male {
             return false;
         }
-        // Only hard-reject when the single/primary color constraint has zero evidence in the candidate.
-        if self.clauses.len() == 1 {
-            return !self.required_colors.iter().all(|c| {
-                alert_has_color_for_concept(alert, norm_full, c, self.clauses[0].concept).0
-            });
+        let female_def = CONCEPT_DEFS.iter().find(|d| d.kind == ConceptKind::Female);
+        let male_def = CONCEPT_DEFS.iter().find(|d| d.kind == ConceptKind::Male);
+        let has_female =
+            female_def.is_some_and(|d| concept_matches_text(d, &cached.norm_full).is_some());
+        let has_male =
+            male_def.is_some_and(|d| concept_matches_text(d, &cached.norm_full).is_some());
+        if want_female && has_male && !has_female {
+            return true;
+        }
+        if want_male && has_female && !has_male {
+            return true;
         }
         false
     }
 }
 
 /// Checks whether an alert matches `(color, optional concept)`.
-/// Returns `(matched, exact_structured_hit, reason_label)`.
+/// Returns `Some((strength, reason_label))` on match, or `None` otherwise.
 fn alert_has_color_for_concept(
     alert: &Value,
     norm_full: &str,
     color: &ColorDef,
     concept: Option<&ConceptDef>,
-) -> (bool, bool, String) {
+) -> Option<(f64, String)> {
     let vi = &alert["visual_index"];
     if let Some(cdef) = concept {
         // 1. Structured person_attributes check (highest precision!)
@@ -2552,19 +2725,19 @@ fn alert_has_color_for_concept(
                         if let Some(uc) = extract_str(pa, "upper_color")
                             && color_matches_value(color, uc)
                         {
-                            return (true, true, format!("{}上衣", color.canonical));
+                            return Some((1.0, format!("{}上衣", color.canonical)));
                         }
                         if let Some(suc) = extract_str(pa, "secondary_upper_color")
                             && color_matches_value(color, suc)
                         {
-                            return (true, true, format!("{}上衣", color.canonical));
+                            return Some((1.0, format!("{}上衣", color.canonical)));
                         }
                     }
                     ConceptKind::LowerWear => {
                         if let Some(lc) = extract_str(pa, "lower_color")
                             && color_matches_value(color, lc)
                         {
-                            return (true, true, format!("{}裤子", color.canonical));
+                            return Some((1.0, format!("{}裤子", color.canonical)));
                         }
                     }
                     _ => {}
@@ -2572,7 +2745,7 @@ fn alert_has_color_for_concept(
             }
         }
 
-        // 2. Explicit color+alias co-occurrence in tags / caption / description (e.g. "白色衣服", "黄色安全帽")
+        // 2. Explicit color+alias co-occurrence in tags / caption / description (e.g. "白色衣服", "白色羽绒服", "黄色安全帽")
         let mut color_variants: Vec<String> = vec![color.canonical.to_owned(), color.short_char.to_owned()];
         for a in color.aliases {
             color_variants.push((*a).to_owned());
@@ -2582,7 +2755,18 @@ fn alert_has_color_for_concept(
                 let p1 = format!("{cv}{alias}");
                 let p2 = format!("{cv}的{alias}");
                 if norm_full.contains(&p1) || norm_full.contains(&p2) {
-                    return (true, has_any_visual_tags(alert), format!("{}{}", color.canonical, cdef.canonical));
+                    let strength = if has_any_visual_tags(alert) { 1.0 } else { 0.88 };
+                    return Some((strength, format!("{}{}", color.canonical, cdef.canonical)));
+                }
+            }
+        }
+
+        // 2b. For white upper-wear queries, recall "浅色外套/羽绒服/上衣/衣服" at slightly lower strength
+        // so pure white still ranks strictly above light-colored clothing.
+        if color.canonical == "白色" && cdef.kind == ConceptKind::UpperWear {
+            for light_phrase in ["浅色外套", "浅色羽绒服", "浅色上衣", "浅色衣服"] {
+                if norm_full.contains(light_phrase) {
+                    return Some((0.84, light_phrase.to_owned()));
                 }
             }
         }
@@ -2595,7 +2779,7 @@ fn alert_has_color_for_concept(
                 .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(|s| color_matches_value(color, s)))
                 || color.aliases.iter().any(|a| norm_full.contains(a));
             if has_concept && has_color {
-                return (true, false, format!("{}{}", color.canonical, cdef.canonical));
+                return Some((0.88, format!("{}{}", color.canonical, cdef.canonical)));
             }
         }
 
@@ -2607,22 +2791,22 @@ fn alert_has_color_for_concept(
             for tag in tags.iter().filter_map(Value::as_str) {
                 let nt = normalize_semantic_text(tag);
                 if color_matches_value(color, &nt) && concept_matches_text(cdef, &nt).is_some() {
-                    return (true, true, tag.trim().to_owned());
+                    return Some((1.0, tag.trim().to_owned()));
                 }
             }
         }
-        (false, false, String::new())
+        None
     } else {
         // Pure color query (no target noun)
         if let Some(colors) = vi["colors"].as_array()
             && colors.iter().filter_map(Value::as_str).any(|s| color_matches_value(color, s))
         {
-            return (true, true, color.canonical.to_owned());
+            return Some((1.0, color.canonical.to_owned()));
         }
         if color.aliases.iter().any(|a| norm_full.contains(a)) {
-            return (true, false, color.canonical.to_owned());
+            return Some((0.88, color.canonical.to_owned()));
         }
-        (false, false, String::new())
+        None
     }
 }
 
@@ -2636,12 +2820,11 @@ fn eval_query_clause(
     let vi = &alert["visual_index"];
     // Color + optional concept clause (strict color enforcement!)
     if let Some(color) = clause.color {
-        let (matched, exact, label) =
-            alert_has_color_for_concept(alert, &cached.norm_full, color, clause.concept);
-        if !matched {
+        let Some((strength, label)) =
+            alert_has_color_for_concept(alert, &cached.norm_full, color, clause.concept)
+        else {
             return (0.0, false, None);
-        }
-        let strength = if exact { 1.0 } else { 0.88 };
+        };
         return (strength, cached.has_visual_index, Some(label));
     }
 
@@ -2746,8 +2929,14 @@ fn eval_query_clause(
     (0.0, false, None)
 }
 
+struct HybridScore {
+    score: f64,
+    reason: String,
+    is_partial: bool,
+}
+
 /// Evaluates multi-dimensional visual + lexical + KB + confidence + recency score.
-/// Returns `Some((score, reason))` if relevant, or `None` to exclude.
+/// Returns `Some(HybridScore)` if relevant, or `None` to exclude.
 fn score_alert_hybrid(
     q: &LexicalQuery,
     alert: &Value,
@@ -2755,12 +2944,17 @@ fn score_alert_hybrid(
     kb_fts_rank: Option<usize>,
     kb_cos: f64,
     now_ts: u64,
-) -> Option<(f64, String)> {
+) -> Option<HybridScore> {
     if q.norm.is_empty() {
         return None;
     }
-    if !q.polarity_compatible(&cached.norm_full) {
+    if q.has_contradiction(&cached.norm_full) {
         return None;
+    }
+    for target in &q.negated_targets {
+        if !analyze_target_polarity(&cached.norm_full, target).0 {
+            return None;
+        }
     }
 
     let mut matched_clauses = 0usize;
@@ -2769,10 +2963,18 @@ fn score_alert_hybrid(
     let mut hit_reasons: Vec<String> = Vec::new();
     let mut color_clause_total = 0usize;
     let mut color_clause_hits = 0usize;
+    let mut gender_clause_total = 0usize;
+    let mut gender_clause_hits = 0usize;
 
     for clause in &q.clauses {
         if clause.color.is_some() {
             color_clause_total += 1;
+        }
+        let is_gender = clause
+            .concept
+            .is_some_and(|c| matches!(c.kind, ConceptKind::Female | ConceptKind::Male));
+        if is_gender {
+            gender_clause_total += 1;
         }
         let (strength, is_vis, reason_opt) = eval_query_clause(clause, alert, cached);
         if strength > 0.0 {
@@ -2784,18 +2986,32 @@ fn score_alert_hybrid(
             if clause.color.is_some() {
                 color_clause_hits += 1;
             }
+            if is_gender {
+                gender_clause_hits += 1;
+            }
             if let Some(r) = reason_opt {
                 push_unique_str(&mut hit_reasons, &r);
             }
         }
     }
 
-    // Hard color exclusion for single-clause queries with color constraint (e.g. "白色衣服" vs "黑色衣服")
-    if q.clauses.len() == 1 && color_clause_total == 1 && color_clause_hits == 0 {
+    // Hard gender exclusivity: if the query specifies Female/Male, candidates lacking that gender never match.
+    if gender_clause_total > 0 && gender_clause_hits < gender_clause_total {
+        return None;
+    }
+
+    // Hard single-color exclusion (applies to both strict AND and controlled fallback).
+    if color_clause_total == 1 && color_clause_hits == 0 {
         return None;
     }
 
     let total_clauses = q.clauses.len().max(1);
+    let is_partial = total_clauses > 1 && matched_clauses < total_clauses;
+    // Strict / single-clause queries require full polarity compatibility (including affirmative wearables).
+    // Controlled partial fallbacks already reject explicit contradictions and missing negated targets above.
+    if !is_partial && !q.polarity_compatible(&cached.norm_full) {
+        return None;
+    }
     let clause_cov = matched_clauses as f64 / total_clauses as f64;
     let avg_strength = if matched_clauses > 0 {
         sum_strength / matched_clauses as f64
@@ -2893,25 +3109,27 @@ fn score_alert_hybrid(
             + recency_bonus
     };
 
-    // Extra separation for partial multi-clause hits
-    if total_clauses > 1 && matched_clauses < total_clauses {
-        score = score.min(0.66);
+    // Controlled fallback cap for partial multi-clause matches
+    if is_partial {
+        score = score.min(0.52);
     }
 
     if score < 0.36 {
         return None;
     }
-    let final_score = score.clamp(0.36, 0.98);
+    let final_score = if is_partial {
+        score.clamp(0.36, 0.52)
+    } else {
+        score.clamp(0.36, 0.98)
+    };
 
     // Build concise Chinese explainable search_reason
     let reason = if !hit_reasons.is_empty() {
         let joined = hit_reasons.iter().take(3).cloned().collect::<Vec<_>>().join("、");
-        if visual_hit_count > 0 {
-            if total_clauses > 1 && matched_clauses < total_clauses {
-                format!("部分命中视觉特征：{joined}")
-            } else {
-                format!("命中视觉特征：{joined}")
-            }
+        if is_partial {
+            format!("部分命中：{joined}")
+        } else if visual_hit_count > 0 {
+            format!("命中视觉特征：{joined}")
         } else if alert["small_model"]["detections"]
             .as_array()
             .is_some_and(|a| !a.is_empty())
@@ -2921,13 +3139,19 @@ fn score_alert_hybrid(
         } else {
             format!("命中复核描述：{joined}")
         }
+    } else if is_partial {
+        format!("部分命中：{}", q.norm)
     } else if cached.norm_scene.contains(&q.norm) {
         format!("命中完整语义：{}", q.norm)
     } else {
         format!("命中相关关键词：{}", q.norm)
     };
 
-    Some((final_score, reason))
+    Some(HybridScore {
+        score: final_score,
+        reason,
+        is_partial,
+    })
 }
 
 fn alert_matches_filters(alert: &Value, body: &SearchAlertsBody) -> bool {
@@ -3030,7 +3254,49 @@ impl RerankCache {
     }
 }
 
-fn parse_rerank_json(text: &str) -> Option<HashMap<String, RerankDecision>> {
+fn parse_rerank_hits_str(hits: &str, id_map: &[String]) -> HashMap<String, RerankDecision> {
+    let mut map: HashMap<String, RerankDecision> = HashMap::new();
+    for raw_part in hits.split(|c: char| matches!(c, ',' | '，' | ';' | '；' | '\n' | '\r' | ' ' | '\t')) {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((idx_raw, score_raw)) = part.split_once(':').or_else(|| part.split_once('：')) else {
+            continue;
+        };
+        let Ok(idx) = idx_raw.trim().parse::<usize>() else {
+            continue;
+        };
+        if idx == 0 || idx > id_map.len() {
+            continue;
+        }
+        let Ok(num) = score_raw.trim().parse::<f64>() else {
+            continue;
+        };
+        let norm_score = if num > 1.0 { num / 100.0 } else { num };
+        if norm_score < 0.45 {
+            continue;
+        }
+        let clamped = norm_score.clamp(0.45, 0.99);
+        let alert_id = &id_map[idx - 1];
+        if map
+            .get(alert_id)
+            .is_none_or(|existing| clamped > existing.score)
+        {
+            map.insert(
+                alert_id.clone(),
+                RerankDecision {
+                    matched: true,
+                    score: clamped,
+                    reason: None,
+                },
+            );
+        }
+    }
+    map
+}
+
+fn parse_rerank_json(text: &str, id_map: &[String]) -> Option<HashMap<String, RerankDecision>> {
     let trimmed = text.trim();
     let candidate = if let Some(end_think) = trimmed.rfind("</think>") {
         let after = trimmed[end_think + "</think>".len()..].trim();
@@ -3040,6 +3306,9 @@ fn parse_rerank_json(text: &str) -> Option<HashMap<String, RerankDecision>> {
     };
 
     let parse_obj = |v: &Value| -> Option<HashMap<String, RerankDecision>> {
+        if let Some(hits_str) = v.get("hits").and_then(Value::as_str) {
+            return Some(parse_rerank_hits_str(hits_str, id_map));
+        }
         let arr = v.get("results")?.as_array()?;
         let mut map = HashMap::new();
         for item in arr {
@@ -3107,10 +3376,61 @@ fn parse_rerank_json(text: &str) -> Option<HashMap<String, RerankDecision>> {
     None
 }
 
+pub(crate) fn is_lightweight_rerank_model(m: &Value) -> bool {
+    if m["type"].as_str().unwrap_or("") == "vlm" {
+        return true;
+    }
+    let has_token = |s: &str, tok: &str, num_sensitive: bool| -> bool {
+        let mut from = 0usize;
+        while let Some(rel) = s[from..].find(tok) {
+            let pos = from + rel;
+            let end = pos + tok.len();
+            let prev_ok = if num_sensitive {
+                s[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_digit() && c != '.')
+            } else {
+                s[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric())
+            };
+            let next_ok = s[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if prev_ok && next_ok {
+                return true;
+            }
+            from = pos + tok.len();
+        }
+        false
+    };
+    let id = m["id"].as_str().unwrap_or("").to_ascii_lowercase();
+    let model = m["model"].as_str().unwrap_or("").to_ascii_lowercase();
+    for field in [model.as_str(), id.as_str()] {
+        for tok in ["1.5b", "2b", "3b", "4b"] {
+            if has_token(field, tok, true) {
+                return true;
+            }
+        }
+        for tok in ["flash", "mini", "lite", "small", "fast"] {
+            if has_token(field, tok, false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl App {
-    fn pick_semantic_rerank_model(&self) -> Option<String> {
+    /// Picks a fast, lightweight resident model (real VLM such as `qwen3-vl:2b`, or small
+    /// `1.5b/2b/3b/4b/flash/mini/lite/small/fast` LLM) for default sub-second semantic reranking.
+    /// Never selects heavy 14B/32B/72B LLMs automatically.
+    fn pick_fast_semantic_rerank_model(&self) -> Option<String> {
         let models = self.db.list("models").ok()?;
-        let mut fallback_vlm: Option<String> = None;
+        let mut fallback_light_llm: Option<String> = None;
         for m in models {
             if self.ensure_model_enabled(&m).is_err() {
                 continue;
@@ -3126,17 +3446,44 @@ impl App {
             let Some(mid) = m["id"].as_str().filter(|s| !s.is_empty()) else {
                 continue;
             };
-            if mtype == "llm" {
+            if mtype == "vlm" {
                 return Some(mid.to_owned());
             }
-            if mtype == "vlm" && fallback_vlm.is_none() {
-                fallback_vlm = Some(mid.to_owned());
+            if mtype == "llm" && is_lightweight_rerank_model(&m) && fallback_light_llm.is_none() {
+                fallback_light_llm = Some(mid.to_owned());
             }
         }
-        fallback_vlm
+        fallback_light_llm
     }
 
-    async fn llm_rerank_alerts(
+    /// Explicit `rerank: true` selector: prefers fast resident models, otherwise falls back
+    /// to any enabled real LLM (including heavy 14B/32B models).
+    fn pick_semantic_rerank_model(&self) -> Option<String> {
+        if let Some(fast) = self.pick_fast_semantic_rerank_model() {
+            return Some(fast);
+        }
+        let models = self.db.list("models").ok()?;
+        for m in models {
+            if self.ensure_model_enabled(&m).is_err() {
+                continue;
+            }
+            let engine = m["engine"].as_str().unwrap_or("");
+            if matches!(engine, "mock" | "local_vision") {
+                continue;
+            }
+            if self.worker_for(&m).is_err() {
+                continue;
+            }
+            if m["type"].as_str().unwrap_or("") == "llm"
+                && let Some(mid) = m["id"].as_str().filter(|s| !s.is_empty())
+            {
+                return Some(mid.to_owned());
+            }
+        }
+        None
+    }
+
+    async fn llm_rerank_alerts_compact(
         &self,
         model_id: &str,
         query: &str,
@@ -3159,62 +3506,50 @@ impl App {
             if guard.is_cooling_down(model_id) {
                 tracing::debug!(
                     model = %model_id,
-                    "skipping alert LLM rerank during slow/error cooldown"
+                    "skipping compact alert semantic rerank during slow/error cooldown"
                 );
                 return None;
             }
         }
+        let mut id_map: Vec<String> = Vec::with_capacity(candidates.len());
         let mut list_text = String::new();
-        for (aid, summary) in candidates {
-            let compact: String = summary.chars().take(160).collect();
-            list_text.push_str(&format!("- id={aid} | {compact}\n"));
+        for (i, (aid, summary)) in candidates.iter().enumerate() {
+            id_map.push(aid.clone());
+            let clean: String = summary
+                .chars()
+                .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+                .take(110)
+                .collect();
+            list_text.push_str(&format!("{}. {}\n", i + 1, clean.trim()));
         }
         let prompt = format!(
-            "你是工业视觉安防告警的语义检索裁判。根据查询「{query}」，从候选告警中选出真正符合的条目。\n\
-            规则：\n\
-            1. 严格区分肯定与否定语义（如搜「未戴安全帽」时，「佩戴安全帽」完全相反，不得命中）。\n\
-            2. 理解同义词和口语表达（未带=未戴/没戴/无，头盔=安全帽，反光背心=反光衣，着火=明火/火焰，走动=移动）。\n\
-            3. 仅返回真正匹配且 score>=0.45 的条目（不匹配的条目不要输出，无匹配时返回 {{\"results\":[]}}）。\n\
-            4. 只输出严格 JSON：{{\"results\":[{{\"id\":\"告警id\",\"match\":true,\"score\":0.92,\"reason\":\"12字内理由\"}}]}}\n\n\
-            候选告警：\n{list_text}"
+            "从下面编号监控画面描述中严格选出完全符合「{query}」的编号，按匹配度从高到低输出 JSON {{\"hits\":\"编号:分数(0-100),...\"}}。要求：严格区分男女、颜色、肯定与否定语义，不符合的绝不输出，全不符输出空串\"\"。\n\n{list_text}"
         );
         let payload = json!({
             "model": model_id,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 384,
+            "max_tokens": 96,
             "temperature": 0.0,
             "stream": false,
             "reasoning_effort": "none",
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": "alert_semantic_rerank",
+                    "name": "alert_compact_rerank",
                     "strict": false,
                     "schema": {
                         "type": "object",
                         "properties": {
-                            "results": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "id": { "type": "string" },
-                                        "match": { "type": "boolean" },
-                                        "score": { "type": "number" },
-                                        "reason": { "type": "string" }
-                                    },
-                                    "required": ["id", "match", "score"]
-                                }
-                            }
+                            "hits": { "type": "string" }
                         },
-                        "required": ["results"]
+                        "required": ["hits"]
                     }
                 }
             }
         });
 
         let resp = match tokio::time::timeout(
-            std::time::Duration::from_millis(1800),
+            std::time::Duration::from_millis(2200),
             self.chat(payload),
         )
         .await
@@ -3224,14 +3559,14 @@ impl App {
                 if let Ok(mut guard) = self.rerank_cache.lock() {
                     guard.mark_failed(model_id);
                 }
-                tracing::debug!(model = %model_id, error = %e, "alert semantic LLM rerank failed, falling back to lexical");
+                tracing::debug!(model = %model_id, error = %e, "compact alert semantic rerank failed, falling back to Stage 1");
                 return None;
             }
             Err(_) => {
                 if let Ok(mut guard) = self.rerank_cache.lock() {
                     guard.mark_failed(model_id);
                 }
-                tracing::warn!(model = %model_id, "alert semantic LLM rerank timed out (>1800ms), falling back to lexical");
+                tracing::warn!(model = %model_id, "compact alert semantic rerank timed out (>2200ms), falling back to Stage 1");
                 return None;
             }
         };
@@ -3246,18 +3581,18 @@ impl App {
                 if let Ok(mut guard) = self.rerank_cache.lock() {
                     guard.mark_failed(model_id);
                 }
-                tracing::debug!(model = %model_id, error = %e, "alert semantic rerank response decode failed");
+                tracing::debug!(model = %model_id, error = %e, "compact alert semantic rerank response decode failed");
                 return None;
             }
             Err(_) => {
                 if let Ok(mut guard) = self.rerank_cache.lock() {
                     guard.mark_failed(model_id);
                 }
-                tracing::warn!(model = %model_id, "alert semantic rerank response read timed out");
+                tracing::warn!(model = %model_id, "compact alert semantic rerank response read timed out");
                 return None;
             }
         };
-        let decisions = parse_rerank_json(&parsed.text)?;
+        let decisions = parse_rerank_json(&parsed.text, &id_map)?;
         if let Ok(mut guard) = self.rerank_cache.lock() {
             guard.insert(cache_key, decisions.clone());
         }
@@ -3272,7 +3607,6 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
         return Err(Error(StatusCode::BAD_REQUEST, "query is required".into()));
     }
     let top_k = body.top_k.unwrap_or(24).clamp(1, 100);
-    let want_rerank = body.rerank.unwrap_or(false);
     let norm_query = normalize_semantic_text(&query);
     let q_vec = omni_kb::local_vector(&norm_query);
     let db = app.db.clone();
@@ -3396,14 +3730,14 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
 
             let lex_query = LexicalQuery::new(&query_for_blocking);
             let now_ts = now();
-            let mut hybrid_scores: HashMap<String, (f64, String, String, String, String)> = HashMap::new();
+            let mut hybrid_scores: HashMap<String, (f64, String, bool, String, String)> = HashMap::new();
             let mut cache_guard = text_cache.lock().unwrap_or_else(|e| e.into_inner());
             for aid in &filtered_order {
                 if let Some(alert) = alert_by_id.get(aid) {
                     let cached = cache_guard.get_or_build(aid, alert);
                     let kb_fts_rank = kb_fts_rank_map.get(aid).copied();
                     let kb_cos = kb_cos_map.get(aid).copied().unwrap_or(0.0);
-                    let (score, reason) = score_alert_hybrid(
+                    let hs = score_alert_hybrid(
                         &lex_query,
                         alert,
                         &cached,
@@ -3411,10 +3745,14 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
                         kb_cos,
                         now_ts,
                     )
-                    .unwrap_or((0.0, String::new()));
+                    .unwrap_or(HybridScore {
+                        score: 0.0,
+                        reason: String::new(),
+                        is_partial: false,
+                    });
                     hybrid_scores.insert(
                         aid.clone(),
-                        (score, reason, cached.scene, cached.norm_full, String::new()),
+                        (hs.score, hs.reason, hs.is_partial, cached.scene, cached.norm_full),
                     );
                 }
             }
@@ -3440,13 +3778,18 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
     let mut search_mode = default_mode;
     let mut used_model: Option<String> = None;
 
-    // Stage 2: Opt-in LLM semantic rerank ONLY when caller explicitly passes `rerank: true`.
-    // Default searches NEVER block on slow local LLMs and return in milliseconds.
-    if want_rerank
-        && !filtered_order.is_empty()
-        && let Some(ref model_id) = app.pick_semantic_rerank_model()
+    // Stage 2: Fast resident neural semantic rerank enabled by default whenever a lightweight
+    // VLM/LLM (e.g. `qwen3-vl:2b`) is available. Heavy 14B/32B LLMs are never selected unless
+    // caller explicitly passes `rerank: true`; `rerank: false` disables Stage 2 completely.
+    let rerank_model = match body.rerank {
+        Some(false) => None,
+        Some(true) => app.pick_semantic_rerank_model(),
+        None => app.pick_fast_semantic_rerank_model(),
+    };
+    if !filtered_order.is_empty()
+        && let Some(ref model_id) = rerank_model
     {
-        const MAX_RERANK_CANDIDATES: usize = 12;
+        const MAX_RERANK_CANDIDATES: usize = 24;
         let mut rerank_ids: Vec<String> = Vec::new();
         let mut added: HashSet<String> = HashSet::new();
 
@@ -3469,6 +3812,16 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
                 rerank_ids.push(aid.clone());
             }
         }
+        // Backfill with VLM-captioned alerts so colloquial synonyms ("刷手机"/"小哥"/"穿棉服")
+        // with zero literal overlap in Stage 1 still enter Stage 2 semantic rerank.
+        for aid in &filtered_order {
+            if rerank_ids.len() >= MAX_RERANK_CANDIDATES {
+                break;
+            }
+            if alert_by_id.get(aid).is_some_and(has_vlm_caption) && added.insert(aid.clone()) {
+                rerank_ids.push(aid.clone());
+            }
+        }
         for aid in &filtered_order {
             if rerank_ids.len() >= MAX_RERANK_CANDIDATES {
                 break;
@@ -3478,55 +3831,93 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
             }
         }
 
+        let mut summary_by_id: HashMap<String, String> = HashMap::new();
         let candidates: Vec<(String, String)> = rerank_ids
             .iter()
             .filter_map(|aid| {
-                let (_, _, scene, norm_full, _) = hybrid_scores.get(aid)?;
+                let (_, _, _, scene, norm_full) = hybrid_scores.get(aid)?;
                 if lex_query.has_contradiction(norm_full) {
                     return None;
                 }
-                if let Some(alert) = alert_by_id.get(aid)
-                    && lex_query.has_color_contradiction(alert, norm_full)
-                {
+                let alert = alert_by_id.get(aid)?;
+                let cached = app
+                    .alert_text_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_build(aid, alert);
+                if lex_query.has_opposite_gender(&cached) {
                     return None;
                 }
-                Some((aid.clone(), scene.clone()))
+                let summary = extract_str(&alert["visual_index"], "vlm_caption")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| scene.clone());
+                summary_by_id.insert(aid.clone(), summary.clone());
+                Some((aid.clone(), summary))
             })
             .collect();
 
-        if let Some(decisions) = app.llm_rerank_alerts(model_id, &query, &candidates).await {
+        if let Some(decisions) = app
+            .llm_rerank_alerts_compact(model_id, &query, &candidates)
+            .await
+        {
             search_mode = "llm_rerank";
             used_model = Some(model_id.clone());
             for (aid, dec) in decisions {
                 if !dec.matched || dec.score < 0.45 {
                     continue;
                 }
-                if let Some((_, _, _, norm_full, _)) = hybrid_scores.get(&aid) {
+                if let Some((_, stage1_reason, _, _, norm_full)) = hybrid_scores.get(&aid) {
                     if lex_query.has_contradiction(norm_full) {
                         continue;
                     }
-                    if let Some(alert) = alert_by_id.get(&aid)
-                        && lex_query.has_color_contradiction(alert, norm_full)
-                    {
-                        continue;
+                    if let Some(alert) = alert_by_id.get(&aid) {
+                        let cached = app
+                            .alert_text_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_build(&aid, alert);
+                        if lex_query.has_opposite_gender(&cached) {
+                            continue;
+                        }
                     }
-                    final_scored.push((aid, dec.score, dec.reason));
+                    let reason = dec.reason.or_else(|| {
+                        if !stage1_reason.is_empty() {
+                            Some(stage1_reason.clone())
+                        } else {
+                            summary_by_id.get(&aid).map(|s| {
+                                let short: String = s.chars().take(36).collect();
+                                format!("语义命中：{short}")
+                            })
+                        }
+                    });
+                    final_scored.push((aid, dec.score, reason));
                 }
             }
         }
     }
 
     if search_mode != "llm_rerank" {
-        for (aid, (sc, reason, _, _, _)) in &hybrid_scores {
+        let mut strict_results: Vec<(String, f64, Option<String>)> = Vec::new();
+        let mut fallback_results: Vec<(String, f64, Option<String>)> = Vec::new();
+        for (aid, (sc, reason, is_partial, _, _)) in &hybrid_scores {
             if *sc >= 0.36 {
                 let reason_opt = if reason.is_empty() {
                     None
                 } else {
                     Some(reason.clone())
                 };
-                final_scored.push((aid.clone(), *sc, reason_opt));
+                if *is_partial {
+                    fallback_results.push((aid.clone(), *sc, reason_opt));
+                } else {
+                    strict_results.push((aid.clone(), *sc, reason_opt));
+                }
             }
         }
+        final_scored = if !strict_results.is_empty() {
+            strict_results
+        } else {
+            fallback_results
+        };
     }
 
     final_scored.sort_by(|a, b| {
@@ -3554,7 +3945,7 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
         if let Some(r) = reason {
             alert["search_reason"] = json!(r);
         }
-        if let Some((_, _, scene, _, _)) = hybrid_scores.get(&aid) {
+        if let Some((_, _, _, scene, _)) = hybrid_scores.get(&aid) {
             alert["matched_snippet"] = json!(scene);
         }
         results.push(alert);

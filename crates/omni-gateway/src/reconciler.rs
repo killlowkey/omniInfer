@@ -101,7 +101,7 @@ pub fn start_background_tasks(app: App) {
             tokio::time::sleep(Duration::from_secs(5)).await;
             for attempt in 0..6 {
                 if backfill_app.worker_for(&Value::Null).is_ok() {
-                    let summary = backfill_app.reindex_alert_visuals(false, 50).await;
+                    let summary = backfill_app.reindex_alert_visuals(false, 500).await;
                     if summary["updated"].as_u64().unwrap_or(0) > 0
                         || summary["failed"].as_u64().unwrap_or(0) > 0
                     {

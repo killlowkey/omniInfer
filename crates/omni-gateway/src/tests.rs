@@ -3567,7 +3567,7 @@ async fn visual_search_matches_color_clothing_phone_and_rejects_wrong_color() {
         let res: Value = client
             .post(format!("{base}/api/v1/alerts/search"))
             .header(header::COOKIE, &cookie)
-            .json(&json!({"query": q}))
+            .json(&json!({"query": q, "rerank": false}))
             .send()
             .await
             .unwrap()
@@ -3616,7 +3616,7 @@ async fn visual_search_matches_color_clothing_phone_and_rejects_wrong_color() {
     assert!(phone_ids.contains(&"al_black_phone"));
     assert!(!phone_ids.contains(&"al_white_only"));
 
-    // 3. Compound query "白色衣服 手机" ranks full match FIRST with strictly higher score than partial hits
+    // 3. Compound query "白色衣服 手机" enforces strict AND (only full 2/2 match returned)
     let comp_res: Value = client
         .post(format!("{base}/api/v1/alerts/search"))
         .header(header::COOKIE, &cookie)
@@ -3628,14 +3628,8 @@ async fn visual_search_matches_color_clothing_phone_and_rejects_wrong_color() {
         .await
         .unwrap();
     let items = comp_res["items"].as_array().unwrap();
-    assert!(items.len() >= 2, "expected multiple scored results: {comp_res}");
+    assert_eq!(items.len(), 1, "strict AND should return only 2/2 match: {comp_res}");
     assert_eq!(items[0]["id"], "al_white_phone");
-    let top_score = items[0]["search_score"].as_f64().unwrap();
-    let second_score = items[1]["search_score"].as_f64().unwrap();
-    assert!(
-        top_score - second_score >= 0.15,
-        "expected differentiated compound scores (top={top_score}, second={second_score}): {comp_res}"
-    );
     assert!(
         items[0]["search_reason"]
             .as_str()
@@ -3901,7 +3895,7 @@ async fn vlm_review_uses_batch_crop_compact_prompt_system_and_persists_scene_tag
     let sres: Value = client
         .post(format!("{base}/api/v1/alerts/search"))
         .header(header::COOKIE, admin_cookie(&app))
-        .json(&json!({"query": "白色上衣"}))
+        .json(&json!({"query": "白色上衣", "rerank": false}))
         .send()
         .await
         .unwrap()
@@ -3937,6 +3931,10 @@ async fn default_alert_search_skips_slow_llm_and_returns_fast() {
     .await;
 
     let app = new_app();
+    // Disable the fast resident VLM so only the heavy 14B LLM (`ollama-qwen25-14b`) is enabled.
+    let mut vlm_model = app.db.get("models", "ollama-qwen3-vl").unwrap();
+    vlm_model["disabled"] = json!(true);
+    app.db.put("models", &vlm_model).unwrap();
     app.db
         .put(
             "nodes",
@@ -3979,7 +3977,7 @@ async fn default_alert_search_skips_slow_llm_and_returns_fast() {
     assert_eq!(res["total"], 1);
     assert_eq!(chat_calls.load(Ordering::SeqCst), 0, "default search must not call slow LLM");
 
-    // Opt-in rerank=true respects strict 1800ms timeout and falls back gracefully
+    // Opt-in rerank=true respects strict 2200ms timeout and falls back gracefully
     let t1 = std::time::Instant::now();
     let rerank_res: Value = client
         .post(format!("{base}/api/v1/alerts/search"))
@@ -3992,7 +3990,7 @@ async fn default_alert_search_skips_slow_llm_and_returns_fast() {
         .await
         .unwrap();
     let rerank_elapsed_ms = t1.elapsed().as_millis();
-    assert!(rerank_elapsed_ms < 3000, "rerank should time out at ~1800ms, took {rerank_elapsed_ms}ms");
+    assert!(rerank_elapsed_ms < 3500, "rerank should time out at ~2200ms, took {rerank_elapsed_ms}ms");
     assert_eq!(rerank_res["search_mode"], "lexical_hybrid");
     assert_eq!(rerank_res["total"], 1);
 }
@@ -4040,7 +4038,13 @@ async fn open_vocab_vlm_caption_string_scene_tags_and_compound_chinese_queries()
                         vc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         assert_eq!(body["max_tokens"], 180);
                         assert_eq!(body["reasoning_effort"], "none");
-                        assert_eq!(body["temperature"], 0.1);
+                        assert_eq!(body["temperature"], 0.0);
+                        let prompt_txt = body["messages"][0]["content"][0]["text"]
+                            .as_str()
+                            .unwrap_or("");
+                        assert!(prompt_txt.contains("禁止编造未看到的物体"), "got: {prompt_txt}");
+                        assert!(prompt_txt.contains("性别与发型特征"), "got: {prompt_txt}");
+                        assert!(!prompt_txt.contains("如穿白衣、拿手机、看电脑"), "old hallucinating prompt leaked: {prompt_txt}");
                         *ss.lock().unwrap() = Some(body["response_format"]["json_schema"]["schema"].clone());
                         Json(json!({
                             "text": "{\"scene\":\"会议室\",\"people\":\"一名穿白色衣服拿着手机的人\",\"objects\":\"红色凳子,数字会议系统,电脑\"}",
@@ -4098,7 +4102,8 @@ async fn open_vocab_vlm_caption_string_scene_tags_and_compound_chinese_queries()
             "tags": ["人", "黑色衣服", "黑色上衣"],
             "caption": "画面中可见1人穿黑色上衣",
             "vlm_caption": "走廊；一名穿黑衣走过的人；可见：墙面",
-            "vlm_indexed": true
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
         },
         "vlm_review": null
     });
@@ -4136,6 +4141,7 @@ async fn open_vocab_vlm_caption_string_scene_tags_and_compound_chinese_queries()
     }
     let updated_alert = app.db.get("alerts", "al_openvocab").unwrap();
     assert_eq!(updated_alert["visual_index"]["vlm_indexed"], true);
+    assert_eq!(updated_alert["visual_index"]["vlm_caption_version"], 2);
     assert!(
         updated_alert["visual_index"]["vlm_caption"]
             .as_str()
@@ -4159,7 +4165,7 @@ async fn open_vocab_vlm_caption_string_scene_tags_and_compound_chinese_queries()
         let res: Value = client
             .post(format!("{base}/api/v1/alerts/search"))
             .header(header::COOKIE, &cookie)
-            .json(&json!({"query": q}))
+            .json(&json!({"query": q, "rerank": false}))
             .send()
             .await
             .unwrap()
@@ -4179,4 +4185,680 @@ async fn open_vocab_vlm_caption_string_scene_tags_and_compound_chinese_queries()
             );
         }
     }
+}
+
+#[tokio::test]
+async fn strict_and_gender_exclusivity_unmatched_remainder_light_white_and_v1_upgrade() {
+    // 1. Unit assertions on parse_query_clauses preserving unmatched substrings & splitting gender
+    let c_girl = alerts::parse_query_clauses_for_test("白色衣服的女孩");
+    assert_eq!(c_girl.len(), 2, "got: {c_girl:?}");
+    let c_rem = alerts::parse_query_clauses_for_test("白色衣服戴口罩");
+    assert_eq!(c_rem.len(), 2, "got: {c_rem:?}");
+    assert!(c_rem.iter().any(|s| s.contains("戴口罩")), "unmatched remainder lost: {c_rem:?}");
+    let c_glass = alerts::parse_query_clauses_for_test("白色衣服戴眼镜");
+    assert_eq!(c_glass.len(), 2, "got: {c_glass:?}");
+
+    // 2. Mock worker verifying non-force reindex auto-upgrades v1 vlm_caption to v2
+    let vlm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let vc_srv = vlm_calls.clone();
+    let worker = serve(
+        Router::new()
+            .route(
+                "/vision/describe",
+                post(|| async {
+                    Json(json!({
+                        "objects": ["person"],
+                        "object_zh": ["人"],
+                        "colors": ["棕色"],
+                        "person_attributes": [
+                            {"upper_color": "棕色", "lower_color": "黑色", "has_phone": false, "has_bag": false}
+                        ],
+                        "tags": ["人", "棕色上衣", "棕色衣服"],
+                        "caption": "画面中可见1人穿棕色上衣"
+                    }))
+                }),
+            )
+            .route(
+                "/chat",
+                post(move |Json(body): Json<Value>| {
+                    let vc = vc_srv.clone();
+                    async move {
+                        vc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(body["temperature"], 0.0);
+                        assert_eq!(body["max_tokens"], 180);
+                        assert_eq!(body["reasoning_effort"], "none");
+                        let prompt = body["messages"][0]["content"][0]["text"].as_str().unwrap();
+                        assert!(prompt.contains("禁止编造未看到的物体"));
+                        Json(json!({
+                            "text": "{\"scene\":\"走廊\",\"people\":\"短发男性，棕色夹克，黑色长裤，走动\",\"objects\":\"门,桌椅\"}",
+                            "input_tokens": 80,
+                            "output_tokens": 30
+                        }))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_v2", "url": worker, "seen": now(), "capabilities": ["ollama", "onnx"]}),
+        )
+        .unwrap();
+    let ts = now();
+
+    let white_girl = json!({
+        "id": "al_white_girl",
+        "stream_id": "cam_a",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts,
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.80, "detections": [{"label": "person", "score": 0.80}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色"],
+            "person_attributes": [{"upper_color": "白色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "白色上衣", "白色衣服", "长发女性"],
+            "caption": "白色上衣长发女性",
+            "vlm_caption": "大厅；长发女性，穿白色上衣，黑色裤子，站立；可见：椅子",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let light_jacket_girl = json!({
+        "id": "al_light_jacket_girl",
+        "stream_id": "cam_a",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(10),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.78, "detections": [{"label": "person", "score": 0.78}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["灰色"],
+            "person_attributes": [{"upper_color": "灰色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "浅色羽绒服", "长发女性"],
+            "caption": "浅色羽绒服长发女性",
+            "vlm_caption": "大厅；长发女性，穿浅色羽绒服，黑色裤子，行走；可见：墙面",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let white_man = json!({
+        "id": "al_white_man",
+        "stream_id": "cam_a",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(5),
+        "triage_result": "confirmed",
+        "status": "pending",
+        "risk_level": "medium",
+        "small_model": {"score": 0.94, "detections": [{"label": "person", "score": 0.94}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色"],
+            "person_attributes": [{"upper_color": "白色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "白色上衣", "白色衣服", "短发男性"],
+            "caption": "白色上衣短发男性",
+            "vlm_caption": "大厅；短发男性，穿白色衬衫，黑色裤子，走动；可见：桌椅",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let gray_man = json!({
+        "id": "al_gray_man",
+        "stream_id": "cam_a",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(15),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.91, "detections": [{"label": "person", "score": 0.91}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["灰色"],
+            "person_attributes": [{"upper_color": "灰色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "灰色上衣", "短发男性"],
+            "caption": "灰色上衣短发男性",
+            "vlm_caption": "大厅；短发男性，穿灰色卫衣，走动；可见：其他杂物",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let neutral_white_human = json!({
+        "id": "al_neutral_white_human",
+        "stream_id": "cam_a",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(20),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.90, "detections": [{"label": "human", "score": 0.90}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色"],
+            "person_attributes": [{"upper_color": "白色", "lower_color": "蓝色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "白色上衣", "白色衣服"],
+            "caption": "白色上衣人员",
+            "vlm_caption": "大厅；人，穿白色上衣，其他物品",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let black_girl = json!({
+        "id": "al_black_girl",
+        "stream_id": "cam_a",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(25),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.82, "detections": [{"label": "person", "score": 0.82}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["黑色"],
+            "person_attributes": [{"upper_color": "黑色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "黑色上衣", "长发女性"],
+            "caption": "黑色上衣长发女性",
+            "vlm_caption": "大厅；长发女性，穿黑色外套，站立；可见：门",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let phone_girl = json!({
+        "id": "al_phone_girl",
+        "stream_id": "cam_a",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(30),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.81, "detections": [{"label": "person", "score": 0.81}, {"label": "cell phone", "score": 0.72}]},
+        "visual_index": {
+            "objects": ["person", "cell phone"],
+            "object_zh": ["人", "手机"],
+            "colors": ["蓝色"],
+            "person_attributes": [{"upper_color": "蓝色", "lower_color": "黑色", "has_phone": true, "has_bag": false}],
+            "tags": ["人", "手机", "手持手机", "长发女性"],
+            "caption": "长发女性手持手机",
+            "vlm_caption": "大厅；长发女性，穿蓝色上衣，手持手机；可见：手机",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let phone_man = json!({
+        "id": "al_phone_man",
+        "stream_id": "cam_a",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(35),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.88, "detections": [{"label": "person", "score": 0.88}, {"label": "cell phone", "score": 0.76}]},
+        "visual_index": {
+            "objects": ["person", "cell phone"],
+            "object_zh": ["人", "手机"],
+            "colors": ["黑色"],
+            "person_attributes": [{"upper_color": "黑色", "lower_color": "黑色", "has_phone": true, "has_bag": false}],
+            "tags": ["人", "手机", "手持手机", "短发男性"],
+            "caption": "短发男性手持手机",
+            "vlm_caption": "大厅；短发男性，穿黑色衣服，手持手机；可见：手机",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let white_glasses = json!({
+        "id": "al_white_glasses",
+        "stream_id": "cam_a",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(40),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.79, "detections": [{"label": "person", "score": 0.79}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色"],
+            "person_attributes": [{"upper_color": "白色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "白色上衣", "白色衣服", "戴眼镜"],
+            "caption": "白色上衣戴眼镜",
+            "vlm_caption": "办公室；穿白色衣服，戴眼镜的人；可见：电脑",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let black_glasses = json!({
+        "id": "al_black_glasses",
+        "stream_id": "cam_a",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(45),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.79, "detections": [{"label": "person", "score": 0.79}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["黑色"],
+            "person_attributes": [{"upper_color": "黑色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "黑色上衣", "戴眼镜"],
+            "caption": "黑色上衣戴眼镜",
+            "vlm_caption": "办公室；穿黑色衣服，戴眼镜的人；可见：电脑",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let full_url = app
+        .artifacts
+        .save_evidence_base64("al_v1_stale", "full.jpg", "AQIDBA==")
+        .unwrap();
+    let v1_stale = json!({
+        "id": "al_v1_stale",
+        "stream_id": "cam_a",
+        "stream_name": "走廊",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(50),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.70, "detections": [{"label": "person", "score": 0.70}]},
+        "evidence": {"full": full_url},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["棕色"],
+            "person_attributes": [{"upper_color": "棕色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "棕色上衣"],
+            "caption": "棕色夹克男",
+            "vlm_caption": "走廊；穿白衣拿手机；可见：电脑",
+            "vlm_indexed": true,
+            "vlm_caption_version": 1
+        },
+        "vlm_review": null
+    });
+
+    for a in [
+        &white_girl,
+        &light_jacket_girl,
+        &white_man,
+        &gray_man,
+        &neutral_white_human,
+        &black_girl,
+        &phone_girl,
+        &phone_man,
+        &white_glasses,
+        &black_glasses,
+        &v1_stale,
+    ] {
+        app.db.put("alerts", a).unwrap();
+        app.index_alert_record(a).unwrap();
+    }
+
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    let search = |q: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        let cookie = cookie.clone();
+        async move {
+            client
+                .post(format!("{base}/api/v1/alerts/search"))
+                .header(header::COOKIE, &cookie)
+                .json(&json!({"query": q, "rerank": false}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // a) "白色衣服的女孩" returns white_girl (#1) and light_jacket_girl (#2), NEVER men or black-shirt girl or generic human
+    let wg = search("白色衣服的女孩").await;
+    let wg_items = wg["items"].as_array().unwrap();
+    let wg_ids: Vec<&str> = wg_items.iter().filter_map(|x| x["id"].as_str()).collect();
+    assert_eq!(wg_ids, vec!["al_white_girl", "al_light_jacket_girl"], "got: {wg}");
+    assert!(
+        wg_items[0]["search_score"].as_f64().unwrap() > wg_items[1]["search_score"].as_f64().unwrap(),
+        "pure white must rank strictly above light jacket: {wg}"
+    );
+
+    // b) "拿着手机的女孩" returns only phone_girl
+    let pg = search("拿着手机的女孩").await;
+    let pg_ids: Vec<&str> = pg["items"].as_array().unwrap().iter().filter_map(|x| x["id"].as_str()).collect();
+    assert_eq!(pg_ids, vec!["al_phone_girl"], "got: {pg}");
+
+    // c) "白色衣服的男人" returns only white_man (never "其他"/"human" false positives or women)
+    let wm = search("白色衣服的男人").await;
+    let wm_ids: Vec<&str> = wm["items"].as_array().unwrap().iter().filter_map(|x| x["id"].as_str()).collect();
+    assert_eq!(wm_ids, vec!["al_white_man"], "got: {wm}");
+
+    // d) "白色衣服戴眼镜" enforces both white clothes AND glasses
+    let wgla = search("白色衣服戴眼镜").await;
+    let wgla_ids: Vec<&str> = wgla["items"].as_array().unwrap().iter().filter_map(|x| x["id"].as_str()).collect();
+    assert_eq!(wgla_ids, vec!["al_white_glasses"], "got: {wgla}");
+
+    // e) Controlled fallback when strict AND returns 0: keeps color & gender exclusivity, caps score <= 0.52
+    let no_color_girl = search("紫色衣服的女孩").await;
+    assert_eq!(no_color_girl["total"], 0, "single-color & gender exclusivity must hold in fallback: {no_color_girl}");
+
+    let mask_fb = search("白色衣服戴口罩").await;
+    let fb_items = mask_fb["items"].as_array().unwrap();
+    assert!(!fb_items.is_empty(), "expected controlled fallback for white clothes: {mask_fb}");
+    for item in fb_items {
+        assert!(
+            item["search_score"].as_f64().unwrap() <= 0.52,
+            "fallback score must be <= 0.52: {item}"
+        );
+        assert!(
+            item["search_reason"].as_str().is_some_and(|r| r.starts_with("部分命中：")),
+            "fallback reason must be labeled 部分命中：: {item}"
+        );
+    }
+
+    // f) Non-force reindex automatically queues v1 stale vlm_caption for v2 upgrade
+    let reidx: Value = client
+        .post(format!("{base}/api/v1/alerts/reindex"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"force": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reidx["ok"], true);
+    assert_eq!(reidx["vlm_queued"], 1, "expected v1 alert to be queued for upgrade: {reidx}");
+
+    for _ in 0..40 {
+        let cur = app.db.get("alerts", "al_v1_stale").unwrap();
+        if cur["visual_index"]["vlm_caption_version"] == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let upgraded = app.db.get("alerts", "al_v1_stale").unwrap();
+    assert_eq!(upgraded["visual_index"]["vlm_caption_version"], 2);
+    assert!(
+        upgraded["visual_index"]["vlm_caption"]
+            .as_str()
+            .is_some_and(|s| s.contains("棕色夹克") && !s.contains("拿手机"))
+    );
+    assert_eq!(vlm_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn default_fast_vlm_compact_hits_rerank_and_timeout_fallback() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let cc_srv = chat_calls.clone();
+    let fail_mode = Arc::new(AtomicBool::new(false));
+    let fm_srv = fail_mode.clone();
+    let last_req = Arc::new(Mutex::new(None::<Value>));
+    let lr_srv = last_req.clone();
+
+    let worker = serve(Router::new().route(
+        "/chat",
+        post(move |Json(body): Json<Value>| {
+            let cc = cc_srv.clone();
+            let fm = fm_srv.clone();
+            let lr = lr_srv.clone();
+            async move {
+                cc.fetch_add(1, Ordering::SeqCst);
+                *lr.lock().unwrap() = Some(body.clone());
+                if fm.load(Ordering::SeqCst) {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "vlm down"})));
+                }
+                let prompt = body["messages"][0]["content"].as_str().unwrap_or("");
+                let mut hit_idx = None;
+                let mut boy_idx = None;
+                let mut glasses_idx = None;
+                for line in prompt.lines() {
+                    if let Some((num, rest)) = line.split_once(". ") {
+                        if rest.contains("低头看手机") {
+                            hit_idx = Some(num);
+                        } else if rest.contains("短发男性穿白衬衫") {
+                            boy_idx = Some(num);
+                        } else if rest.contains("戴着镜框") {
+                            glasses_idx = Some(num);
+                        }
+                    }
+                }
+                let hits = if prompt.contains("刷手机的女生") {
+                    format!(
+                        "{}:95,{}:0,{}:40",
+                        hit_idx.unwrap_or("1"),
+                        boy_idx.unwrap_or("2"),
+                        glasses_idx.unwrap_or("3")
+                    )
+                } else {
+                    String::new()
+                };
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "text": json!({"hits": hits}).to_string(),
+                        "input_tokens": 60,
+                        "output_tokens": 12
+                    })),
+                )
+            }
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    // Register heavy LLMs to prove pick_fast_semantic_rerank_model never picks 14B/32B/72B automatically.
+    app.db
+        .put(
+            "models",
+            &json!({"id": "ollama-qwen32b", "type": "llm", "engine": "ollama", "model": "qwen2.5:32b"}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "models",
+            &json!({"id": "ollama-qwen72b", "type": "llm", "engine": "ollama", "model": "qwen2.5:72b"}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_fast_vlm", "url": worker, "seen": now(), "capabilities": ["ollama"]}),
+        )
+        .unwrap();
+
+    let ts = now();
+    let scroll_girl = json!({
+        "id": "al_scroll_girl",
+        "stream_id": "cam_1",
+        "stream_name": "走廊",
+        "pipeline_id": "security",
+        "created": ts,
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.80, "detections": [{"label": "person", "score": 0.80}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["黑色"],
+            "person_attributes": [{"upper_color": "黑色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "长发女性"],
+            "caption": "长发女性低头",
+            "vlm_caption": "走廊；长发女性低头看手机；可见：门",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let boy_white = json!({
+        "id": "al_boy_white",
+        "stream_id": "cam_1",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(10),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.90, "detections": [{"label": "person", "score": 0.90}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色"],
+            "person_attributes": [{"upper_color": "白色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "白色上衣", "短发男性"],
+            "caption": "短发男性白衬衫",
+            "vlm_caption": "大厅；短发男性穿白衬衫走动；可见：桌椅",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    let girl_glasses = json!({
+        "id": "al_girl_glasses",
+        "stream_id": "cam_1",
+        "stream_name": "办公室",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(20),
+        "triage_result": "direct_confirmed",
+        "status": "pending",
+        "risk_level": "low",
+        "small_model": {"score": 0.78, "detections": [{"label": "person", "score": 0.78}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色"],
+            "person_attributes": [{"upper_color": "白色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "白色上衣", "长发女性"],
+            "caption": "长发女生白衣",
+            "vlm_caption": "办公室；长发女生戴着镜框；可见：电脑",
+            "vlm_indexed": true,
+            "vlm_caption_version": 2
+        },
+        "vlm_review": null
+    });
+    for a in [&scroll_girl, &boy_white, &girl_glasses] {
+        app.db.put("alerts", a).unwrap();
+        app.index_alert_record(a).unwrap();
+    }
+
+    let base = serve(app.clone().router("")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+
+    // 1. Default search automatically invokes fast VLM compact `hits` rerank (never 14B/32B/72B)
+    let res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "刷手机的女生"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["search_mode"], "llm_rerank", "got: {res}");
+    assert_eq!(res["rerank_model"], "ollama-qwen3-vl");
+    let items = res["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "expected only score>=45 hit, got: {res}");
+    assert_eq!(items[0]["id"], "al_scroll_girl");
+    assert_eq!(items[0]["search_score"], 0.95);
+    assert!(
+        items[0]["search_reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("语义命中") || s.contains("命中")),
+        "got: {}",
+        items[0]["search_reason"]
+    );
+
+    let sent = last_req.lock().unwrap().clone().unwrap();
+    assert_eq!(sent["model"]["id"], "ollama-qwen3-vl");
+    assert_eq!(sent["max_tokens"], 96);
+    assert_eq!(sent["temperature"], 0.0);
+    assert_eq!(sent["reasoning_effort"], "none");
+    assert_eq!(
+        sent["response_format"]["json_schema"]["schema"]["properties"]["hits"]["type"],
+        "string"
+    );
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Explicit rerank=false bypasses even enabled fast VLM completely
+    let local_res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "白色衣服的女孩", "rerank": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(local_res["search_mode"], "visual_hybrid");
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+
+    // 3. When fast VLM errors, search seamlessly falls back to Stage 1 strict AND + gender exclusivity
+    fail_mode.store(true, Ordering::SeqCst);
+    let fb_res: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "白色衣服的女孩"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fb_res["search_mode"], "visual_hybrid", "got: {fb_res}");
+    let fb_ids: Vec<&str> = fb_res["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
+    assert_eq!(fb_ids, vec!["al_girl_glasses"], "0 men may leak on fallback: {fb_res}");
+
+    // 4. Lightweight model matcher rejects 14b/32b/72b while accepting 2b/3b/1.5b/flash
+    assert!(!alerts::is_lightweight_rerank_model(&json!({"id": "m1", "type": "llm", "model": "qwen2.5:14b"})));
+    assert!(!alerts::is_lightweight_rerank_model(&json!({"id": "m2", "type": "llm", "model": "qwen2.5:32b"})));
+    assert!(!alerts::is_lightweight_rerank_model(&json!({"id": "m3", "type": "llm", "model": "qwen2.5:72b"})));
+    assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m4", "type": "vlm", "model": "qwen3-vl:2b"})));
+    assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m5", "type": "llm", "model": "qwen2.5:3b"})));
+    assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m6", "type": "llm", "model": "qwen2.5:1.5b"})));
+    assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m7", "type": "llm", "model": "gemini-2.5-flash"})));
 }

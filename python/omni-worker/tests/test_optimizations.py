@@ -700,6 +700,91 @@ def test_vision_index_indoor_white_folds_layered_and_gray_purity():
     assert "白色衣服" not in d_black["tags"]
 
 
+def test_vision_index_beige_not_white_noise_filter_and_tag_priority():
+    # 1. Warm beige / light-brown hoodie (HSV S~36..44, V~160..172) must NOT be tagged as white
+    beige = np.full((220, 140, 3), (126, 148, 168), np.uint8)  # warm beige/tan in BGR
+    d_beige = describe_frame_visuals(
+        beige, [{"label": "person", "score": 0.88, "box": [20, 10, 120, 210]}]
+    )
+    assert d_beige["person_attributes"][0]["upper_color"] != "白色"
+    assert "白色上衣" not in d_beige["tags"]
+    assert "白色衣服" not in d_beige["tags"]
+
+    # Light-brown jacket (BGR ~(95, 118, 138), H~16, S~80, V~138)
+    light_brown = np.full((220, 140, 3), (95, 118, 138), np.uint8)
+    d_brown = describe_frame_visuals(
+        light_brown, [{"label": "person", "score": 0.9, "box": [20, 10, 120, 210]}]
+    )
+    assert d_brown["person_attributes"][0]["upper_color"] == "棕色"
+    assert "白色上衣" not in d_brown["tags"]
+
+    # 2. Noise filtering: low-score / huge non-person background false detections removed,
+    #    while small cell phone >=0.20, person >=0.25, and score-less synthetic boxes are kept
+    scene = np.full((360, 640, 3), (80, 85, 80), np.uint8)
+    cv2.rectangle(scene, (290, 120), (390, 220), (242, 242, 242), -1)  # white shirt
+    cv2.rectangle(scene, (295, 220), (385, 340), (22, 22, 24), -1)  # black pants
+    cv2.rectangle(scene, (490, 250), (560, 330), (30, 30, 220), -1)  # red chair
+    noisy_dets = [
+        {"label": "refrigerator", "score": 0.36, "box": [0, 0, 285, 355]},  # low-score huge pillar
+        {"label": "refrigerator", "score": 0.58, "box": [0, 0, 290, 355]},  # >=35% area & score<0.65
+        {"label": "book", "score": 0.31, "box": [320, 200, 360, 240]},  # generic <0.42
+        {"label": "person", "score": 0.22, "box": [10, 10, 50, 90]},  # person <0.25
+        {"label": "person", "score": 0.85, "box": [280, 60, 400, 350]},  # valid person
+        {"label": "cell phone", "score": 0.22, "box": [350, 165, 372, 195]},  # small phone >=0.20
+        {"label": "chair", "score": 0.55, "box": [490, 250, 560, 330]},  # valid generic >=0.42
+        {"label": "laptop", "box": [430, 180, 480, 220]},  # no score -> kept for compat
+    ]
+    desc = describe_frame_visuals(scene, noisy_dets)
+    assert "refrigerator" not in desc["objects"]
+    assert "冰箱" not in desc["tags"]
+    assert "book" not in desc["objects"]
+    assert len(desc["person_attributes"]) == 1
+    assert "cell phone" in desc["objects"]
+    assert "chair" in desc["objects"]
+    assert "laptop" in desc["objects"]
+
+    # High-score huge non-person/non-vehicle (0.72 < 0.85) is filtered; >=0.85 stays allowed
+    d_mid_big = describe_frame_visuals(
+        scene,
+        [{"label": "refrigerator", "score": 0.72, "box": [0, 0, 290, 355]}],
+    )
+    assert "refrigerator" not in d_mid_big["objects"]
+    assert "冰箱" not in d_mid_big["tags"]
+
+    d_hi_big = describe_frame_visuals(
+        scene,
+        [{"label": "refrigerator", "score": 0.88, "box": [0, 0, 290, 355]}],
+    )
+    assert "refrigerator" in d_hi_big["objects"]
+
+    # Large vehicles (car/bus/truck) are exempt from the >=35% area / 0.85 filter
+    d_big_car = describe_frame_visuals(
+        scene,
+        [{"label": "car", "score": 0.55, "box": [0, 0, 290, 355]}],
+    )
+    assert "car" in d_big_car["objects"]
+
+    # 3. Tag priority ordering: garment/action/colored-object before primary nouns, synonyms last
+    tags = desc["tags"]
+    assert tags[:3] == ["白色上衣", "手持手机", "黑色裤子"]
+    assert tags.index("红色椅子") < tags.index("人")
+    assert tags.index("人") < tags.index("人员")
+    assert tags.index("手机") < tags.index("人员")
+    # Synonym "人员" must never sit right next to "人" at the front
+    assert not (tags[0] == "人" and tags[1] == "人员")
+
+    # Even without colors/actions, primary nouns precede synonym expansions
+    plain = np.full((240, 320, 3), (70, 90, 110), np.uint8)
+    d_plain = describe_frame_visuals(
+        plain,
+        [
+            {"label": "person", "score": 0.9, "box": [40, 40, 120, 200]},
+            {"label": "keyboard", "score": 0.6, "box": [180, 150, 260, 190]},
+        ],
+    )
+    assert d_plain["tags"].index("人") < d_plain["tags"].index("键盘") < d_plain["tags"].index("人员")
+
+
 async def test_openai_adapter_downscales_images_off_event_loop(monkeypatch):
     import asyncio
 

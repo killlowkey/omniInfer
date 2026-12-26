@@ -209,6 +209,66 @@ function uniqueTags(tags?: string[], limit?: number): string[] {
   return out
 }
 
+const GENERIC_PERSON_TAGS = new Set(['人', '人员', '人物', '行人', '人类', 'person'])
+const OVERLY_GENERIC_TAGS = new Set([
+  ...GENERIC_PERSON_TAGS,
+  '目标',
+  '物体',
+  '画面',
+  '场景',
+  'object',
+])
+const COLOR_WORDS = /(?:白|黑|灰|红|蓝|绿|黄|橙|棕|紫|粉|青|米|浅|深|花)/
+const APPAREL_WORDS =
+  /(?:上衣|下装|衣服|外套|衬衫|卫衣|毛衣|夹克|裙子|长裙|短裙|裤子|短裤|牛仔裤|西装|制服|背心|反光衣|安全帽|帽子|鞋子|帽|鞋|^[白黑灰红蓝绿黄橙棕紫粉青]衣$|^[白黑灰红蓝绿黄橙棕紫粉青]裤$)/
+const GENDER_WORDS =
+  /(?:女孩|男孩|女生|男生|女性|男性|女子|男子|女人|男人|女士|男士|少女|少年|儿童|小孩|老人)/
+const ACTION_WORDS =
+  /(?:手持|拿着|手拿|拿手机|玩手机|看手机|打电话|背背包|背着|拎包|拉行李箱|携带|佩戴|戴着|未戴|未穿|站立|站在|坐着|行走|奔跑|蹲下|俯身|挥手|摔倒|跌倒|抽烟|吸烟)/
+
+function visualTagPriority(tag: string): number {
+  if (OVERLY_GENERIC_TAGS.has(tag.toLowerCase())) return 3
+  if (
+    (COLOR_WORDS.test(tag) && APPAREL_WORDS.test(tag)) ||
+    GENDER_WORDS.test(tag) ||
+    ACTION_WORDS.test(tag)
+  ) {
+    return 0
+  }
+  if (COLOR_WORDS.test(tag) || APPAREL_WORDS.test(tag)) return 1
+  return 2
+}
+
+function visualTagGroupKey(tag: string): string | null {
+  if (GENERIC_PERSON_TAGS.has(tag.toLowerCase())) return 'generic:person'
+  const upperMatch = tag.match(/^(白|黑|灰|红|蓝|绿|黄|橙|棕|紫|粉|青)色?(?:上衣|衣服|衣)$/)
+  if (upperMatch) return `garment:upper:${upperMatch[1]}`
+  const lowerMatch = tag.match(/^(白|黑|灰|红|蓝|绿|黄|橙|棕|紫|粉|青)色?(?:下装|裤子|裤)$/)
+  if (lowerMatch) return `garment:lower:${lowerMatch[1]}`
+  if (/^(?:手持手机|拿手机|拿着手机|手拿手机)$/.test(tag)) return 'action:phone'
+  return null
+}
+
+function pickCardVisualTags(tags?: string[], limit = 3): string[] {
+  const deduped = uniqueTags(tags)
+  if (!deduped.length) return []
+
+  const ranked = deduped
+    .map((tag, index) => ({ tag, index, priority: visualTagPriority(tag) }))
+    .sort((a, b) => a.priority - b.priority || a.index - b.index)
+
+  const out: string[] = []
+  const seenGroups = new Set<string>()
+  for (const item of ranked) {
+    const group = visualTagGroupKey(item.tag)
+    if (group && seenGroups.has(group)) continue
+    if (group) seenGroups.add(group)
+    out.push(item.tag)
+    if (out.length >= limit) break
+  }
+  return out
+}
+
 function formatPersonAttr(attr: AlertPersonAttribute): string {
   const parts: string[] = []
   if (attr.upper_color) parts.push(`${attr.upper_color}上衣`)
@@ -610,7 +670,7 @@ export default function AlertsPanel() {
     reindexAbortRef.current = ctrl
     setReindexing(true)
     try {
-      const res = await reindexAlertVisuals({}, ctrl.signal)
+      const res = await reindexAlertVisuals({ force: true, limit: 500 }, ctrl.signal)
       if (ctrl.signal.aborted) return
       const parts = [`更新 ${res.updated} 条`]
       if (res.skipped > 0) parts.push(`跳过 ${res.skipped} 条`)
@@ -1583,7 +1643,7 @@ export default function AlertsPanel() {
               const labels = Array.from(
                 new Set((a.small_model.detections ?? []).map((d) => localizeLabel(d.label))),
               ).slice(0, 3)
-              const visualTags = uniqueTags(a.visual_index?.tags, 3)
+              const visualTags = pickCardVisualTags(a.visual_index?.tags, 3)
 
               return (
                 <article
