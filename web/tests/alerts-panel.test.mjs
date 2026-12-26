@@ -848,3 +848,68 @@ test('triage in semantic search mode preserves search_score, search_reason, and 
   assert.match(text(updatedCard), /命中视觉特征：手机/)
   assert.match(text(updatedCard), /手持手机/)
 })
+
+test('image search supports find-similar button with filters and image banner', async () => {
+  const searchPayloads = []
+  setFetch(async (url, method, init) => {
+    if (url.startsWith('/api/v1/alerts/stats')) return jsonResponse(STATS)
+    if (url.startsWith('/api/v1/alerts/search') && method === 'POST') {
+      const body = JSON.parse(init.body || '{}')
+      searchPayloads.push(body)
+      return jsonResponse({
+        query: '',
+        source_alert_id: body.source_alert_id ?? null,
+        search_mode: 'image_similarity',
+        latency_ms: 11,
+        visual_indexed: 5,
+        image_indexed: 4,
+        total: 1,
+        items: [
+          alert('sim-2', {
+            search_score: 0.91,
+            search_reason: '视觉特征相似：结构 92% · 色彩布局 90%',
+          }),
+        ],
+      })
+    }
+    if (url.startsWith('/api/v1/alerts')) {
+      return jsonResponse({
+        items: [alert('sim-1', { stream_id: 'cam_a', stream_name: '通道A' })],
+        total: 1,
+        page: 1,
+        page_size: 12,
+      })
+    }
+    return jsonResponse({})
+  })
+
+  await renderPanel()
+  const card = document.querySelector('.alert-card')
+  click(byText('button', '找相似', card))
+  await act(async () => {
+    await flush(6)
+  })
+
+  assert.equal(searchPayloads.length, 1)
+  assert.equal(searchPayloads[0].source_alert_id, 'sim-1')
+  assert.match(text(document.body), /已排除自身/)
+  assert.match(text(document.body), /以图搜图/)
+  assert.match(text(document.body), /图像特征\s*4\s*条/)
+
+  const fileInput = document.querySelector('input[type="file"][aria-label*="以图搜图"]')
+  assert.ok(fileInput)
+  assert.equal(fileInput.getAttribute('accept'), 'image/jpeg,image/png,image/webp,image/bmp')
+  const gifFile = new window.File(['GIF89a'], 'anim.gif', { type: 'image/gif' })
+  Object.defineProperty(fileInput, 'files', { value: [gifFile], configurable: true })
+  act(() => {
+    fileInput.dispatchEvent(new window.Event('change', { bubbles: true }))
+  })
+  await act(async () => {
+    await flush(3)
+  })
+  assert.equal(searchPayloads.length, 1, 'GIF upload must be rejected on client before request')
+  assert.ok(
+    notices.some((n) => n.tone === 'error' && /JPEG、PNG、WebP 或 BMP/.test(n.message)),
+    'notice should explain supported image formats',
+  )
+})

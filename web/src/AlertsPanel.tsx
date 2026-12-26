@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   Image as ImageIcon,
+  ImagePlus,
   Layers,
   LoaderCircle,
   RefreshCw,
@@ -188,7 +189,14 @@ const SEARCH_MODE_META: Record<string, { label: string; tone: 'indigo' | 'info' 
   visual_hybrid: { label: '视觉特征混合检索', tone: 'indigo' },
   llm_rerank: { label: '语义重排', tone: 'indigo' },
   lexical_hybrid: { label: '词法混合', tone: 'neutral' },
+  image_similarity: { label: '以图搜图', tone: 'info' },
 }
+
+const MAX_UPLOAD_IMAGE_BYTES = 8 * 1024 * 1024
+
+type ImageSearchState =
+  | { kind: 'upload'; name: string; dataUrl: string }
+  | { kind: 'alert'; alertId: string; label: string; previewUrl?: string }
 
 function formatLatencyMs(ms: number): string {
   const rounded = Math.round(ms * 10) / 10
@@ -351,14 +359,17 @@ export default function AlertsPanel() {
   const [triageFilter, setTriageFilter] = useState<string>('')
   const [streamFilter, setStreamFilter] = useState<string>('')
 
-  // Semantic search ("以文搜图 / 以文搜告警")
+  // Semantic search ("以文搜图 / 以文搜告警") & image-to-image search ("以图搜图")
   const [searchInput, setSearchInput] = useState('')
   const [semanticQuery, setSemanticQuery] = useState('')
   const [semanticActive, setSemanticActive] = useState(false)
+  const [imageSearch, setImageSearch] = useState<ImageSearchState | null>(null)
   const [semanticMode, setSemanticMode] = useState<AlertSearchMode | null>(null)
   const [semanticLatencyMs, setSemanticLatencyMs] = useState<number | null>(null)
   const [semanticVisualIndexed, setSemanticVisualIndexed] = useState<number | null>(null)
+  const [semanticImageIndexed, setSemanticImageIndexed] = useState<number | null>(null)
   const [reindexing, setReindexing] = useState(false)
+  const imageFileInputRef = useRef<HTMLInputElement>(null)
 
   // Detail drawer & triage form
   const [selected, setSelected] = useState<AlertRecord | null>(null)
@@ -394,18 +405,37 @@ export default function AlertsPanel() {
   const latestQueryKeyRef = useRef('')
   const latestItemsRef = useRef<AlertRecord[]>([])
 
+  const imageSearchKey = imageSearch
+    ? imageSearch.kind === 'alert'
+      ? `alert:${imageSearch.alertId}`
+      : `upload:${imageSearch.name}:${imageSearch.dataUrl.length}`
+    : ''
+  const isSearchActive = semanticActive || Boolean(imageSearch)
+
   const currentQueryKey = useMemo(
     () =>
-      semanticActive && semanticQuery
-        ? `semantic|${semanticQuery}|${statusFilter}|${triageFilter}|${streamFilter}`
-        : `standard|${page}|${pageSize}|${statusFilter}|${triageFilter}|${streamFilter}`,
-    [semanticActive, semanticQuery, statusFilter, triageFilter, streamFilter, page, pageSize],
+      imageSearch
+        ? `image|${imageSearchKey}|${semanticQuery}|${statusFilter}|${triageFilter}|${streamFilter}`
+        : semanticActive && semanticQuery
+          ? `semantic|${semanticQuery}|${statusFilter}|${triageFilter}|${streamFilter}`
+          : `standard|${page}|${pageSize}|${statusFilter}|${triageFilter}|${streamFilter}`,
+    [
+      imageSearch,
+      imageSearchKey,
+      semanticActive,
+      semanticQuery,
+      statusFilter,
+      triageFilter,
+      streamFilter,
+      page,
+      pageSize,
+    ],
   )
   latestQueryKeyRef.current = currentQueryKey
   latestItemsRef.current = items
   selectedIdRef.current = selected?.id ?? null
 
-  const searching = semanticActive && loading
+  const searching = isSearchActive && loading
   const listReady =
     !loading &&
     !listError &&
@@ -551,6 +581,9 @@ export default function AlertsPanel() {
         setSemanticVisualIndexed(
           typeof res.visual_indexed === 'number' ? res.visual_indexed : null,
         )
+        setSemanticImageIndexed(
+          typeof res.image_indexed === 'number' ? res.image_indexed : null,
+        )
         setListError('')
         setCheckedIds(new Set())
         setResultMeta({ status: 'success', queryKey, reqSeq: seq })
@@ -562,6 +595,70 @@ export default function AlertsPanel() {
         setSemanticMode(null)
         setSemanticLatencyMs(null)
         setSemanticVisualIndexed(null)
+        setSemanticImageIndexed(null)
+        setCheckedIds(new Set())
+        setListError(msg)
+        setResultMeta({ status: 'error', queryKey, reqSeq: seq })
+        notice(msg, 'error')
+      } finally {
+        if (seq === reqSeqRef.current) setLoading(false)
+      }
+    },
+    [streamFilter, triageFilter, statusFilter, notice, abortListRequest],
+  )
+
+  const loadImageSearchList = useCallback(
+    async (target: ImageSearchState, queryText: string) => {
+      const q = queryText.trim()
+      const key =
+        target.kind === 'alert'
+          ? `alert:${target.alertId}`
+          : `upload:${target.name}:${target.dataUrl.length}`
+      const queryKey = `image|${key}|${q}|${statusFilter}|${triageFilter}|${streamFilter}`
+      const seq = ++reqSeqRef.current
+      abortListRequest()
+      const ctrl = new AbortController()
+      listAbortRef.current = ctrl
+      setCheckedIds(new Set())
+      setLoading(true)
+      setListError('')
+      setResultMeta({ status: 'loading', queryKey, reqSeq: seq })
+      try {
+        const res = await searchAlertsSemantic(
+          {
+            query: q || undefined,
+            image: target.kind === 'upload' ? target.dataUrl : undefined,
+            source_alert_id: target.kind === 'alert' ? target.alertId : undefined,
+            top_k: 48,
+            stream_id: streamFilter || undefined,
+            triage_result: triageFilter || undefined,
+            status: statusFilter || undefined,
+          },
+          ctrl.signal,
+        )
+        if (seq !== reqSeqRef.current) return
+        setItems(res.items)
+        setTotal(res.total)
+        setSemanticMode(res.search_mode ?? 'image_similarity')
+        setSemanticLatencyMs(typeof res.latency_ms === 'number' ? res.latency_ms : null)
+        setSemanticVisualIndexed(
+          typeof res.visual_indexed === 'number' ? res.visual_indexed : null,
+        )
+        setSemanticImageIndexed(
+          typeof res.image_indexed === 'number' ? res.image_indexed : null,
+        )
+        setListError('')
+        setCheckedIds(new Set())
+        setResultMeta({ status: 'success', queryKey, reqSeq: seq })
+      } catch (err) {
+        if (seq !== reqSeqRef.current || ctrl.signal.aborted) return
+        const msg = err instanceof Error ? err.message : '以图搜图失败'
+        setItems([])
+        setTotal(0)
+        setSemanticMode(null)
+        setSemanticLatencyMs(null)
+        setSemanticVisualIndexed(null)
+        setSemanticImageIndexed(null)
         setCheckedIds(new Set())
         setListError(msg)
         setResultMeta({ status: 'error', queryKey, reqSeq: seq })
@@ -583,11 +680,14 @@ export default function AlertsPanel() {
   )
 
   const loadCurrentList = useCallback(() => {
+    if (imageSearch) {
+      return loadImageSearchList(imageSearch, semanticQuery)
+    }
     if (semanticActive && semanticQuery) {
       return loadSemanticList(semanticQuery)
     }
     return loadStandardList()
-  }, [semanticActive, semanticQuery, loadSemanticList, loadStandardList])
+  }, [imageSearch, semanticActive, semanticQuery, loadImageSearchList, loadSemanticList, loadStandardList])
 
   const latestLoadCurrentListRef = useRef(loadCurrentList)
   latestLoadCurrentListRef.current = loadCurrentList
@@ -637,6 +737,15 @@ export default function AlertsPanel() {
   const handleSearchSubmit = (e?: React.FormEvent) => {
     e?.preventDefault()
     const q = searchInput.trim()
+    if (imageSearch) {
+      setCheckedIds(new Set())
+      if (semanticQuery === q) {
+        void loadImageSearchList(imageSearch, q)
+      } else {
+        setSemanticQuery(q)
+      }
+      return
+    }
     if (!q) {
       setSemanticActive(false)
       setSemanticQuery('')
@@ -652,13 +761,71 @@ export default function AlertsPanel() {
     }
   }
 
+  const handleFindSimilar = useCallback(
+    (alert: AlertRecord) => {
+      const label = `${alert.stream_name || alert.pipeline_id} (${alert.id.slice(0, 8)})`
+      const previewUrl = alert.evidence?.full || alert.evidence?.annotated || undefined
+      const next: ImageSearchState = {
+        kind: 'alert',
+        alertId: alert.id,
+        label,
+        previewUrl,
+      }
+      setCheckedIds(new Set())
+      setSemanticActive(false)
+      setSemanticQuery('')
+      setSearchInput('')
+      if (imageSearch?.kind === 'alert' && imageSearch.alertId === alert.id) {
+        void loadImageSearchList(next, '')
+      } else {
+        setImageSearch(next)
+      }
+    },
+    [imageSearch, loadImageSearchList],
+  )
+
+  const handleImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    const mime = (file.type || '').toLowerCase()
+    const allowedMimes = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/bmp'])
+    const allowedExt = /\.(jpe?g|png|webp|bmp)$/i.test(file.name || '')
+    if (mime ? !allowedMimes.has(mime) : !allowedExt) {
+      notice('请选择 JPEG、PNG、WebP 或 BMP 图片文件', 'error')
+      return
+    }
+    if (file.size > MAX_UPLOAD_IMAGE_BYTES) {
+      notice('上传图片不能超过 8 MiB', 'error')
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : ''
+      if (!dataUrl) {
+        notice('读取图片失败，请重试', 'error')
+        return
+      }
+      setCheckedIds(new Set())
+      setSemanticActive(false)
+      setSemanticQuery(searchInput.trim())
+      setImageSearch({ kind: 'upload', name: file.name, dataUrl })
+    }
+    reader.onerror = () => {
+      notice('读取图片失败，请重试', 'error')
+    }
+    reader.readAsDataURL(file)
+  }
+
   const clearSearch = () => {
     setSearchInput('')
     setSemanticQuery('')
     setSemanticActive(false)
+    setImageSearch(null)
     setSemanticMode(null)
     setSemanticLatencyMs(null)
     setSemanticVisualIndexed(null)
+    setSemanticImageIndexed(null)
     setCheckedIds(new Set())
     setPage(1)
   }
@@ -1377,6 +1544,24 @@ export default function AlertsPanel() {
                 {searching ? <LoaderCircle size={13} className="animate-spin" /> : <Sparkles size={13} />}
                 {searching ? '检索中' : '语义搜索'}
               </button>
+              <input
+                ref={imageFileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/bmp"
+                aria-label="上传图片进行以图搜图"
+                style={{ display: 'none' }}
+                onChange={handleImageFileChange}
+              />
+              <button
+                type="button"
+                className="btn-sm"
+                disabled={searching}
+                title="上传图片搜索相似告警（支持 JPEG/PNG/WebP/BMP，≤8 MiB）"
+                onClick={() => imageFileInputRef.current?.click()}
+              >
+                <ImagePlus size={13} />
+                以图搜图
+              </button>
             </form>
           }
           right={
@@ -1460,13 +1645,42 @@ export default function AlertsPanel() {
           }
         />
 
-        {/* Semantic Search Active Hit Banner */}
-        {semanticActive && (
+        {/* Semantic / Image Search Active Hit Banner */}
+        {isSearchActive && (
           <div className="feed-buffer-bar">
             <div className="row" style={{ gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
-              <Sparkles size={14} />
+              {imageSearch?.kind === 'upload' ? (
+                <img
+                  src={imageSearch.dataUrl}
+                  alt="上传检索图"
+                  style={{ width: 24, height: 24, objectFit: 'cover', borderRadius: 4, flexShrink: 0 }}
+                />
+              ) : (
+                <Sparkles size={14} />
+              )}
               <span>
-                {loading ? (
+                {imageSearch ? (
+                  loading ? (
+                    <>
+                      正在以图搜图「<strong>{imageSearch.kind === 'upload' ? imageSearch.name : imageSearch.label}</strong>」…
+                    </>
+                  ) : listError ? (
+                    <>
+                      以图搜图「<strong>{imageSearch.kind === 'upload' ? imageSearch.name : imageSearch.label}</strong>」检索失败
+                    </>
+                  ) : listReady ? (
+                    <>
+                      以图搜图「<strong>{imageSearch.kind === 'upload' ? imageSearch.name : imageSearch.label}</strong>」
+                      {semanticQuery ? ` + 「${semanticQuery}」` : ''}命中 <strong>{total}</strong> 条
+                      {imageSearch.kind === 'alert' ? '（已排除自身）' : ''}
+                      {hasAnyFilter ? '（已叠加筛选）' : ''}
+                    </>
+                  ) : (
+                    <>
+                      以图搜图「<strong>{imageSearch.kind === 'upload' ? imageSearch.name : imageSearch.label}</strong>」
+                    </>
+                  )
+                ) : loading ? (
                   <>正在以文搜图「<strong>{semanticQuery}</strong>」…</>
                 ) : listError ? (
                   <>以文搜图「<strong>{semanticQuery}</strong>」检索失败</>
@@ -1492,6 +1706,9 @@ export default function AlertsPanel() {
               {listReady && semanticVisualIndexed != null && (
                 <span className="muted" style={{ fontSize: 11.5 }}>
                   视觉索引 {semanticVisualIndexed} 条
+                  {imageSearch && semanticImageIndexed != null
+                    ? ` · 图像特征 ${semanticImageIndexed} 条`
+                    : ''}
                 </span>
               )}
             </div>
@@ -1581,16 +1798,16 @@ export default function AlertsPanel() {
       ) : listError ? (
         <section className="surface">
           <Empty
-            title={semanticActive ? '语义检索失败' : '告警列表加载失败'}
+            title={isSearchActive ? (imageSearch ? '以图搜图失败' : '语义检索失败') : '告警列表加载失败'}
             description={listError}
             action={
               <div className="row" style={{ gap: 8, justifyContent: 'center' }}>
                 <button type="button" className="primary btn-sm" onClick={retryListOnly}>
                   <RefreshCw size={13} /> 重试列表
                 </button>
-                {semanticActive && (
+                {isSearchActive && (
                   <button type="button" className="btn-sm" onClick={clearSearch}>
-                    退出语义检索
+                    退出检索
                   </button>
                 )}
               </div>
@@ -1600,18 +1817,20 @@ export default function AlertsPanel() {
       ) : !listReady || items.length === 0 ? (
         <section className="surface">
           <Empty
-            title={semanticActive ? '未检索到匹配的告警事件' : '暂无符合条件的视觉告警'}
+            title={isSearchActive ? '未检索到匹配的告警事件' : '暂无符合条件的视觉告警'}
             description={
-              semanticActive
-                ? '可尝试换用更简洁的场景描述，或放宽筛选条件'
+              isSearchActive
+                ? imageSearch
+                  ? '可尝试补建视觉索引、换一张图片或放宽筛选条件'
+                  : '可尝试换用更简洁的场景描述，或放宽筛选条件'
                 : hasAnyFilter
                   ? '当前筛选组合下没有告警记录，可重置筛选查看全部'
                   : '启动视频流分析任务后，触发的异常告警将汇集于此'
             }
             action={
-              semanticActive ? (
+              isSearchActive ? (
                 <button type="button" className="primary btn-sm" onClick={clearSearch}>
-                  退出语义检索
+                  退出检索
                 </button>
               ) : hasAnyFilter ? (
                 <button type="button" className="primary btn-sm" onClick={resetAllFilters}>
@@ -1829,13 +2048,23 @@ export default function AlertsPanel() {
                           {isFalsePos ? '已标误报' : '误报'}
                         </button>
                       </div>
-                      <button
-                        type="button"
-                        className="ghost btn-sm"
-                        onClick={() => openDetail(a)}
-                      >
-                        <Eye size={13} /> 核查
-                      </button>
+                      <div className="row" style={{ gap: 4 }}>
+                        <button
+                          type="button"
+                          className="ghost btn-sm"
+                          title="以当前告警画面搜索相似告警"
+                          onClick={() => handleFindSimilar(a)}
+                        >
+                          <ImagePlus size={13} /> 找相似
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost btn-sm"
+                          onClick={() => openDetail(a)}
+                        >
+                          <Eye size={13} /> 核查
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </article>
@@ -1843,7 +2072,7 @@ export default function AlertsPanel() {
             })}
           </div>
 
-          {!semanticActive && (
+          {!isSearchActive && (
             <Pagination
               total={total}
               page={page}
@@ -1993,6 +2222,18 @@ export default function AlertsPanel() {
                       )}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="btn-sm ghost"
+                    onClick={() => {
+                      const cur = selected
+                      closeDetail()
+                      handleFindSimilar(cur)
+                    }}
+                    title="以该告警画面搜索相似告警（自动排除自身）"
+                  >
+                    <ImagePlus size={13} /> 找相似
+                  </button>
                   <button
                     type="button"
                     className="btn-sm ghost"

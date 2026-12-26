@@ -340,6 +340,79 @@ def _is_near_person(pbox: list[float], obox: list[float], pad_frac: float = 0.15
     return math.hypot(ocx - pcx, ocy - pcy) <= max(pw, ph) * 0.65
 
 
+IMAGE_FEATURE_VERSION = 1
+
+
+def extract_image_features(frame: np.ndarray) -> dict[str, Any]:
+    """Extracts compact, compression-robust global image features (dHash + 2x2 HSV-L hist)."""
+    if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+        return {
+            "image_feature_version": IMAGE_FEATURE_VERSION,
+            "dhash": "",
+            "color_hist": [],
+        }
+    if frame.ndim == 2:
+        bgr = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+    elif frame.shape[2] == 4:
+        bgr = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+    else:
+        bgr = frame
+
+    # 64-bit grayscale difference hash (9x8 -> 8x8 horizontal gradient comparisons)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    small_gray = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+    diff = small_gray[:, 1:] > small_gray[:, :-1]
+    bits = diff.flatten()
+    dhash_val = 0
+    for bit in bits:
+        dhash_val = (dhash_val << 1) | int(bool(bit))
+    dhash = f"{dhash_val:016x}"
+
+    # 2x2 spatial grid HSV-L histogram with soft chroma/achromatic weighting to avoid
+    # hard-threshold cliff drift under JPEG compression: 8 hue + 4 value bins per cell = 48 dims
+    compact = cv2.resize(bgr, (64, 64), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(compact, cv2.COLOR_BGR2HSV).astype(np.float32)
+    color_hist: list[float] = []
+    for gy in (0, 32):
+        for gx in (0, 32):
+            cell = hsv[gy : gy + 32, gx : gx + 32]
+            h_ch = cell[:, :, 0]
+            s_ch = cell[:, :, 1]
+            v_ch = cell[:, :, 2]
+            # Smooth transition across saturation/value boundaries prevents JPEG drift spikes
+            w_chroma = np.clip((s_ch - 25.0) / 40.0, 0.0, 1.0) * np.clip(
+                (v_ch - 20.0) / 30.0, 0.0, 1.0
+            )
+            w_achro = 1.0 - w_chroma
+            # Soft-bin hue across 8 circular bins
+            h_pos = (h_ch / 180.0) * 8.0
+            h_lo = np.floor(h_pos).astype(np.int32) % 8
+            h_hi = (h_lo + 1) % 8
+            h_frac = h_pos - np.floor(h_pos)
+            h_bins = np.zeros(8, dtype=np.float32)
+            np.add.at(h_bins, h_lo, w_chroma * (1.0 - h_frac))
+            np.add.at(h_bins, h_hi, w_chroma * h_frac)
+            # Soft-bin value across 4 luminance bins
+            v_pos = np.clip((v_ch / 256.0) * 4.0, 0.0, 3.999)
+            v_lo = np.floor(v_pos).astype(np.int32)
+            v_hi = np.minimum(v_lo + 1, 3)
+            v_frac = v_pos - v_lo
+            v_bins = np.zeros(4, dtype=np.float32)
+            np.add.at(v_bins, v_lo, w_achro * (1.0 - v_frac))
+            np.add.at(v_bins, v_hi, w_achro * v_frac)
+            cell_hist = np.concatenate([h_bins, v_bins])
+            total = float(cell_hist.sum())
+            if total > 0.0:
+                cell_hist /= total
+            color_hist.extend(round(float(x), 4) for x in cell_hist)
+
+    return {
+        "image_feature_version": IMAGE_FEATURE_VERSION,
+        "dhash": dhash,
+        "color_hist": color_hist,
+    }
+
+
 def describe_frame_visuals(
     frame: np.ndarray,
     detections: list[dict[str, Any]] | None = None,
@@ -541,6 +614,7 @@ def describe_frame_visuals(
             parts.append(f"可见物体：{'、'.join(object_zh[:8])}")
         caption = "，".join(parts) if parts else "画面已建立视觉特征索引"
 
+    img_features = extract_image_features(frame)
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
         "objects": objects,
@@ -549,5 +623,8 @@ def describe_frame_visuals(
         "person_attributes": person_attributes,
         "tags": tags,
         "caption": caption,
+        "image_feature_version": img_features["image_feature_version"],
+        "dhash": img_features["dhash"],
+        "color_hist": img_features["color_hist"],
         "latency_ms": latency_ms,
     }

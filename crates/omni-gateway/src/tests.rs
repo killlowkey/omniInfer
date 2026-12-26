@@ -3664,6 +3664,9 @@ async fn alerts_reindex_backfills_visual_index_from_worker_describe() {
                     ],
                     "tags": ["人", "手机", "白色衣服", "白色上衣", "白衣", "手持手机"],
                     "caption": "画面中可见1人穿白色上衣手持手机",
+                    "image_feature_version": 1,
+                    "dhash": "ff00ff00aa55aa55",
+                    "color_hist": [0.5, 0.5],
                     "latency_ms": 9.5
                 }))
             }
@@ -4861,4 +4864,668 @@ async fn default_fast_vlm_compact_hits_rerank_and_timeout_fallback() {
     assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m5", "type": "llm", "model": "qwen2.5:3b"})));
     assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m6", "type": "llm", "model": "qwen2.5:1.5b"})));
     assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m7", "type": "llm", "model": "gemini-2.5-flash"})));
+}
+
+#[tokio::test]
+async fn multi_person_search_binds_attributes_to_same_person_including_rerank() {
+    let rerank_prompt_seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let rp_srv = rerank_prompt_seen.clone();
+    let worker = serve(Router::new().route(
+        "/chat",
+        post(move |Json(body): Json<Value>| {
+            let rp = rp_srv.clone();
+            async move {
+                let prompt = body["messages"][0]["content"].as_str().unwrap_or("");
+                *rp.lock().unwrap() = prompt.to_owned();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "text": r#"{"hits":"1:95,2:90"}"#,
+                        "input_tokens": 20,
+                        "output_tokens": 10
+                    })),
+                )
+            }
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "models",
+            &json!({
+                "id": "fast_rerank",
+                "name": "Fast Rerank",
+                "type": "vlm",
+                "engine": "ollama",
+                "model": "qwen3-vl:2b",
+                "enabled": true,
+            }),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_mp_rerank", "url": worker, "seen": now(), "capabilities": ["ollama"]}),
+        )
+        .unwrap();
+
+    let ts = now();
+    let same_person = json!({
+        "id": "al_same_person",
+        "stream_id": "cam_1",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts,
+        "triage_result": "confirmed",
+        "status": "pending",
+        "small_model": {"score": 0.90, "detections": [{"label": "person", "score": 0.90}, {"label": "cell phone", "score": 0.85}]},
+        "visual_index": {
+            "objects": ["person", "cell phone"],
+            "object_zh": ["人", "手机"],
+            "colors": ["白色", "黑色"],
+            "person_attributes": [
+                {"upper_color": "白色", "lower_color": "黑色", "has_phone": true, "has_bag": false},
+                {"upper_color": "灰色", "lower_color": "蓝色", "has_phone": false, "has_bag": false}
+            ],
+            "tags": ["人", "手机", "白色上衣", "白色衣服", "手持手机"],
+            "caption": "画面中可见2人（穿白色上衣、手持手机；穿灰色上衣）",
+            "vlm_caption": "大厅内两名人员，其中穿白色上衣的人员手持手机。"
+        },
+        "vlm_review": null
+    });
+    let stitched_two_people = json!({
+        "id": "al_stitched",
+        "stream_id": "cam_1",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(10),
+        "triage_result": "confirmed",
+        "status": "pending",
+        "small_model": {"score": 0.92, "detections": [{"label": "person", "score": 0.92}, {"label": "cell phone", "score": 0.88}]},
+        "visual_index": {
+            "objects": ["person", "cell phone"],
+            "object_zh": ["人", "手机"],
+            "colors": ["白色", "黑色"],
+            "person_attributes": [
+                {"upper_color": "白色", "lower_color": "蓝色", "has_phone": false, "has_bag": false},
+                {"upper_color": "黑色", "lower_color": "黑色", "has_phone": true, "has_bag": false}
+            ],
+            "tags": ["人", "手机", "白色上衣", "白色衣服", "黑色上衣", "手持手机"],
+            "caption": "画面中可见2人（穿白色上衣；穿黑色上衣、手持手机）",
+            "vlm_caption": "白衣人员未拿手机，旁边黑衣人员手持手机。"
+        },
+        "vlm_review": null
+    });
+    app.db.put("alerts", &same_person).unwrap();
+    app.db.put("alerts", &stitched_two_people).unwrap();
+    app.index_alert_record(&same_person).unwrap();
+    app.index_alert_record(&stitched_two_people).unwrap();
+
+    let base = serve(app.clone().router("")).await;
+    let cookie = admin_cookie(&app);
+    let client = reqwest::Client::new();
+
+    // Stage 1 (rerank: false): only same_person should match strict AND
+    let s1: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "白色衣服 手机", "rerank": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s1_ids: Vec<&str> = s1["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
+    assert_eq!(s1_ids, vec!["al_same_person"], "cross-person attributes must not stitch: {s1}");
+
+    // Stage 2 (rerank: true): stitched alert must be excluded both before and after rerank
+    let s2: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"query": "白色衣服 手机", "rerank": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s2["search_mode"], "llm_rerank");
+    let s2_ids: Vec<&str> = s2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
+    assert_eq!(s2_ids, vec!["al_same_person"], "rerank must also enforce single-person binding: {s2}");
+    assert!(
+        rerank_prompt_seen.lock().unwrap().contains("同一个人"),
+        "rerank prompt should state single-person constraint"
+    );
+
+    // Stage 1 fallback & no-rerank: if ONLY stitched multi-person alert exists (no strict hit),
+    // it must NOT leak through fallback_results.
+    let stitched_only_app = new_app();
+    let only_stitched = json!({
+        "id": "al_only_stitched",
+        "stream_id": "cam_1",
+        "stream_name": "大厅",
+        "pipeline_id": "security",
+        "created": ts,
+        "triage_result": "confirmed",
+        "status": "pending",
+        "small_model": {"score": 0.92, "detections": [{"label": "person", "score": 0.92}, {"label": "cell phone", "score": 0.88}]},
+        "visual_index": {
+            "objects": ["person", "cell phone"],
+            "object_zh": ["人", "手机"],
+            "colors": ["白色", "黑色"],
+            "person_attributes": [
+                {"upper_color": "白色", "lower_color": "蓝色", "has_phone": false, "has_bag": false},
+                {"upper_color": "黑色", "lower_color": "黑色", "has_phone": true, "has_bag": false}
+            ],
+            "tags": ["人", "手机", "白色上衣", "白色衣服", "黑色上衣", "手持手机"],
+            "caption": "画面中可见2人（穿白色上衣；穿黑色上衣、手持手机）",
+            "image_feature_version": 1,
+            "dhash": "ff00ff00aa55aa55",
+            "color_hist": [0.5, 0.5]
+        },
+        "vlm_review": null
+    });
+    let single_vlm_rescue = json!({
+        "id": "al_single_vlm",
+        "stream_id": "cam_2",
+        "stream_name": "走廊",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(5),
+        "triage_result": "confirmed",
+        "status": "pending",
+        "small_model": {"score": 0.85, "detections": [{"label": "person", "score": 0.85}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色"],
+            "person_attributes": [
+                {"upper_color": "白色", "lower_color": "黑色", "has_phone": false, "has_bag": false}
+            ],
+            "tags": ["人", "白色上衣"],
+            "caption": "画面中可见1人（穿白色上衣）",
+            "vlm_caption": "走廊内一名穿白色上衣的人员手持手机。"
+        },
+        "vlm_review": null
+    });
+    let multi_no_pos_vlm_rescue = json!({
+        "id": "al_multi_no_pos_vlm",
+        "stream_id": "cam_3",
+        "stream_name": "会议室",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(8),
+        "triage_result": "confirmed",
+        "status": "pending",
+        "small_model": {"score": 0.83, "detections": [{"label": "person", "score": 0.83}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色", "黑色"],
+            "person_attributes": [
+                {"upper_color": "白色", "lower_color": "蓝色", "has_phone": false, "has_bag": false},
+                {"upper_color": "黑色", "lower_color": "黑色", "has_phone": false, "has_bag": false}
+            ],
+            "tags": ["人", "白色上衣", "黑色上衣"],
+            "caption": "画面中可见2人",
+            "vlm_caption": "会议室内白衣人员低头看手机，旁有黑衣人员。"
+        },
+        "vlm_review": null
+    });
+    let img_seed = json!({
+        "id": "al_img_seed",
+        "stream_id": "cam_9",
+        "stream_name": "种子",
+        "pipeline_id": "security",
+        "created": ts.saturating_sub(20),
+        "triage_result": "filtered",
+        "status": "pending",
+        "small_model": {"score": 0.5, "detections": []},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色", "黑色"],
+            "image_feature_version": 1,
+            "dhash": "ff00ff00aa55aa55",
+            "color_hist": [0.5, 0.5]
+        },
+        "vlm_review": null
+    });
+    for a in [&only_stitched, &single_vlm_rescue, &multi_no_pos_vlm_rescue, &img_seed] {
+        stitched_only_app.db.put("alerts", a).unwrap();
+        stitched_only_app.index_alert_record(a).unwrap();
+    }
+    let b2 = serve(stitched_only_app.clone().router("")).await;
+    let c2 = admin_cookie(&stitched_only_app);
+
+    // Filter to cam_1 (only stitched alert): must return 0 items even with rerank:false (no fallback leak)
+    let fb_stitched: Value = client
+        .post(format!("{b2}/api/v1/alerts/search"))
+        .header(header::COOKIE, &c2)
+        .json(&json!({"query": "白色衣服 手机", "stream_id": "cam_1", "rerank": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fb_stitched["total"], 0, "stitched alert must not leak via fallback: {fb_stitched}");
+
+    // Image + text combined search must also exclude stitched alert
+    let img_txt_stitched: Value = client
+        .post(format!("{b2}/api/v1/alerts/search"))
+        .header(header::COOKIE, &c2)
+        .json(&json!({"source_alert_id": "al_img_seed", "query": "白色衣服 手机", "stream_id": "cam_1"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(img_txt_stitched["total"], 0, "image+text search must not leak stitched alert: {img_txt_stitched}");
+
+    // Single-person alert with has_phone=false keeps VLM fallback recall
+    let single_res: Value = client
+        .post(format!("{b2}/api/v1/alerts/search"))
+        .header(header::COOKIE, &c2)
+        .json(&json!({"query": "白色衣服 手机", "stream_id": "cam_2", "rerank": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single_res["total"], 1, "single-person VLM fallback must be preserved: {single_res}");
+    assert_eq!(single_res["items"][0]["id"], "al_single_vlm");
+
+    // Multi-person alert with all has_phone=false (no positive evidence) keeps VLM fallback recall
+    let multi_res: Value = client
+        .post(format!("{b2}/api/v1/alerts/search"))
+        .header(header::COOKIE, &c2)
+        .json(&json!({"query": "白色衣服 手机", "stream_id": "cam_3", "rerank": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(multi_res["total"], 1, "multi-person without positive phone evidence must keep VLM fallback: {multi_res}");
+    assert_eq!(multi_res["items"][0]["id"], "al_multi_no_pos_vlm");
+}
+
+#[tokio::test]
+async fn image_search_supports_upload_and_source_alert_with_filters_tenant_and_legacy_fallback() {
+    // 1x1 valid PNG
+    const MIN_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=";
+
+    let describe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+    let dc_srv = describe_calls.clone();
+    let ws_srv = worker_status.clone();
+
+    let hist_a = vec![
+        0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.8,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.2,
+    ];
+    let mut hist_a_comp = hist_a.clone();
+    hist_a_comp[0] = 0.78;
+    hist_a_comp[8] = 0.22;
+    let hist_diff_layout = vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.2,
+        0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.8, 0.0,
+    ];
+    let hist_q_ret = hist_a.clone();
+
+    let worker = serve(Router::new().route(
+        "/vision/describe",
+        post(move |_body: Json<Value>| {
+            let dc = dc_srv.clone();
+            let ws = ws_srv.clone();
+            let hist_ret = hist_q_ret.clone();
+            async move {
+                dc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let code = ws.load(std::sync::atomic::Ordering::SeqCst);
+                if code == 400 {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"detail": "invalid JPEG"})));
+                }
+                if code >= 500 {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "boom"})));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "objects": ["person"],
+                        "object_zh": ["人"],
+                        "colors": ["白色", "黑色"],
+                        "person_attributes": [
+                            {"upper_color": "白色", "lower_color": "黑色", "has_phone": true, "has_bag": false}
+                        ],
+                        "tags": ["人", "白色上衣", "手持手机"],
+                        "caption": "上传查询图",
+                        "image_feature_version": 1,
+                        "dhash": "ff00ff00aa55aa55",
+                        "color_hist": hist_ret,
+                        "latency_ms": 4.2
+                    })),
+                )
+            }
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_img", "url": worker, "seen": now(), "capabilities": ["onnx", "mock"]}),
+        )
+        .unwrap();
+    let ts = now();
+
+    let al_src = json!({
+        "id": "al_src",
+        "tenant_id": "t1",
+        "stream_id": "cam_a",
+        "stream_name": "入口A",
+        "pipeline_id": "sec",
+        "created": ts,
+        "status": "pending",
+        "triage_result": "confirmed",
+        "small_model": {"score": 0.9, "detections": [{"label": "person", "score": 0.9}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色", "黑色"],
+            "person_attributes": [{"upper_color": "白色", "lower_color": "黑色", "has_phone": true, "has_bag": false}],
+            "tags": ["人", "白色上衣", "手持手机"],
+            "caption": "源告警",
+            "image_feature_version": 1,
+            "dhash": "ff00ff00aa55aa55",
+            "color_hist": hist_a
+        }
+    });
+    let al_compressed = json!({
+        "id": "al_comp",
+        "tenant_id": "t1",
+        "stream_id": "cam_a",
+        "stream_name": "入口A",
+        "pipeline_id": "sec",
+        "created": ts - 10,
+        "status": "pending",
+        "triage_result": "confirmed",
+        "small_model": {"score": 0.88, "detections": [{"label": "person", "score": 0.88}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色", "黑色"],
+            "person_attributes": [{"upper_color": "白色", "lower_color": "黑色", "has_phone": true, "has_bag": false}],
+            "tags": ["人", "白色上衣", "手持手机"],
+            "caption": "同图压缩",
+            "image_feature_version": 1,
+            "dhash": "fe00ff00aa55aa55",
+            "color_hist": hist_a_comp
+        }
+    });
+    let al_same_color_diff_img = json!({
+        "id": "al_diff_layout",
+        "tenant_id": "t1",
+        "stream_id": "cam_a",
+        "stream_name": "入口A",
+        "pipeline_id": "sec",
+        "created": ts - 20,
+        "status": "pending",
+        "triage_result": "confirmed",
+        "small_model": {"score": 0.85, "detections": [{"label": "person", "score": 0.85}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色", "黑色"],
+            "person_attributes": [{"upper_color": "白色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+            "tags": ["人", "白色上衣"],
+            "caption": "同色异图",
+            "image_feature_version": 1,
+            "dhash": "00ff00ff55aa55aa",
+            "color_hist": hist_diff_layout
+        }
+    });
+    let al_legacy = json!({
+        "id": "al_legacy",
+        "tenant_id": "t1",
+        "stream_id": "cam_b",
+        "stream_name": "入口B",
+        "pipeline_id": "sec",
+        "created": ts - 30,
+        "status": "pending",
+        "triage_result": "confirmed",
+        "small_model": {"score": 0.80, "detections": [{"label": "person", "score": 0.80}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色", "黑色"],
+            "person_attributes": [{"upper_color": "白色", "lower_color": "黑色", "has_phone": true, "has_bag": false}],
+            "tags": ["人", "白色上衣", "手持手机"],
+            "caption": "旧索引无特征"
+        }
+    });
+    let al_empty = json!({
+        "id": "al_empty",
+        "tenant_id": "t1",
+        "stream_id": "cam_a",
+        "stream_name": "入口A",
+        "pipeline_id": "sec",
+        "created": ts - 40,
+        "status": "pending",
+        "triage_result": "confirmed",
+        "small_model": {"score": 0.5, "detections": []},
+        "visual_index": {}
+    });
+    let al_other_tenant = json!({
+        "id": "al_t2",
+        "tenant_id": "t2",
+        "stream_id": "cam_a",
+        "stream_name": "租户2",
+        "pipeline_id": "sec",
+        "created": ts - 5,
+        "status": "pending",
+        "triage_result": "confirmed",
+        "small_model": {"score": 0.9, "detections": [{"label": "person", "score": 0.9}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["白色", "黑色"],
+            "image_feature_version": 1,
+            "dhash": "ff00ff00aa55aa55",
+            "color_hist": hist_a
+        }
+    });
+
+    for a in [&al_src, &al_compressed, &al_same_color_diff_img, &al_legacy, &al_empty, &al_other_tenant] {
+        app.db.put("alerts", a).unwrap();
+    }
+
+    let base = serve(app.clone().router("")).await;
+    let cookie = admin_cookie(&app);
+    let client = reqwest::Client::new();
+
+    // 1. Source alert search excludes self, respects tenant_id, ranks compressed > legacy, rejects diff_layout & empty
+    let r_src: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"source_alert_id": "al_src", "tenant_id": "t1"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_src["search_mode"], "image_similarity");
+    let src_ids: Vec<&str> = r_src["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
+    assert!(!src_ids.contains(&"al_src"), "must exclude self");
+    assert!(!src_ids.contains(&"al_t2"), "must isolate tenant");
+    assert!(!src_ids.contains(&"al_empty"), "empty visual_index must not match");
+    assert!(!src_ids.contains(&"al_diff_layout"), "same-color different layout should not beat/match");
+    assert_eq!(src_ids.first().copied(), Some("al_comp"), "compressed match must rank #1: {r_src}");
+    assert!(src_ids.contains(&"al_legacy"), "legacy index should degrade gracefully: {r_src}");
+    assert_eq!(describe_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "featured source alert needs 0 worker calls");
+
+    // 2. Cross-tenant source_alert_id is denied with 403
+    let r_forbid = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"source_alert_id": "al_t2", "tenant_id": "t1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_forbid.status(), StatusCode::FORBIDDEN);
+
+    // 3. Upload image search calls /vision/describe exactly once and respects stream_id filter
+    let r_up: Value = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"image": format!("data:image/png;base64,{MIN_PNG_B64}"), "tenant_id": "t1", "stream_id": "cam_a"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(describe_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "upload must call worker once");
+    let up_ids: Vec<&str> = r_up["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
+    assert!(up_ids.contains(&"al_src") && up_ids.contains(&"al_comp"));
+    assert!(!up_ids.contains(&"al_legacy"), "stream_id=cam_a filter must exclude cam_b");
+
+    // 4. Reject SVG & GIF payloads with 400
+    let r_svg = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"image": "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_svg.status(), StatusCode::BAD_REQUEST);
+
+    let r_gif = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"image": "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_gif.status(), StatusCode::BAD_REQUEST, "GIF must be rejected consistently with worker");
+
+    // 5. Worker 400 decode error maps to 400 (not 503)
+    worker_status.store(400, std::sync::atomic::Ordering::SeqCst);
+    let r_bad_decode = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"image": format!("data:image/png;base64,{MIN_PNG_B64}")}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_decode.status(), StatusCode::BAD_REQUEST, "worker 4xx decode error must return 400");
+
+    // 6. Worker 500 failure on upload keeps returning 503 cleanly
+    worker_status.store(500, std::sync::atomic::Ordering::SeqCst);
+    let r_fail = client
+        .post(format!("{base}/api/v1/alerts/search"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"image": format!("data:image/png;base64,{MIN_PNG_B64}")}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn alerts_reindex_backfills_missing_image_features_on_legacy_index() {
+    let worker = serve(Router::new().route(
+        "/vision/describe",
+        post(|_body: Json<Value>| async move {
+            Json(json!({
+                "objects": ["person"],
+                "object_zh": ["人"],
+                "colors": ["蓝色"],
+                "person_attributes": [{"upper_color": "蓝色", "lower_color": "黑色", "has_phone": false, "has_bag": false}],
+                "tags": ["人", "蓝色上衣"],
+                "caption": "补建图像特征",
+                "image_feature_version": 1,
+                "dhash": "1234567890abcdef",
+                "color_hist": [0.5, 0.5],
+                "latency_ms": 2.0
+            }))
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_reidx", "url": worker, "seen": now(), "capabilities": ["onnx", "mock"]}),
+        )
+        .unwrap();
+    let aid = "al_old_idx";
+    app.artifacts
+        .save_evidence_base64(aid, "full.jpg", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=")
+        .unwrap();
+    app.db.put("alerts", &json!({
+        "id": aid,
+        "stream_id": "cam_1",
+        "pipeline_id": "sec",
+        "created": now(),
+        "status": "pending",
+        "triage_result": "confirmed",
+        "small_model": {"score": 0.9, "detections": [{"label": "person", "score": 0.9}]},
+        "visual_index": {
+            "objects": ["person"],
+            "object_zh": ["人"],
+            "colors": ["蓝色"],
+            "tags": ["人", "蓝色上衣"],
+            "caption": "旧索引文本"
+        },
+        "evidence": {"full": "full.jpg"}
+    })).unwrap();
+
+    let base = serve(app.clone().router("")).await;
+    let cookie = admin_cookie(&app);
+    let client = reqwest::Client::new();
+    let res: Value = client
+        .post(format!("{base}/api/v1/alerts/reindex"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"force": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["updated"], 1, "legacy alert lacking image features should backfill even with force=false: {res}");
+    let updated = app.db.get("alerts", aid).unwrap();
+    assert_eq!(updated["visual_index"]["dhash"], "1234567890abcdef");
+    assert_eq!(updated["visual_index"]["color_hist"], json!([0.5, 0.5]));
 }

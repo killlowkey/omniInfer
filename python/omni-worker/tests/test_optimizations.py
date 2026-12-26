@@ -545,8 +545,14 @@ def test_vision_index_coco_and_describe_endpoint(client):
         "person_attributes",
         "tags",
         "caption",
+        "image_feature_version",
+        "dhash",
+        "color_hist",
         "latency_ms",
     }
+    assert desc["image_feature_version"] == 1
+    assert len(desc["dhash"]) == 16 and all(c in "0123456789abcdef" for c in desc["dhash"])
+    assert len(desc["color_hist"]) == 48 and all(0.0 <= v <= 1.0 for v in desc["color_hist"])
     assert "person" in desc["objects"] and "cell phone" in desc["objects"]
     assert "人" in desc["object_zh"] and "手机" in desc["object_zh"]
     assert "白色" in desc["colors"] and "黑色" in desc["colors"]
@@ -579,8 +585,48 @@ def test_vision_index_coco_and_describe_endpoint(client):
         fb = r_fb.json()
         assert fb["objects"] == []
         assert "caption" in fb and isinstance(fb["latency_ms"], float)
+        assert len(fb["dhash"]) == 16 and len(fb["color_hist"]) == 48
     finally:
         app_mod._get_local_detector = orig_get
+
+    # Compression stability vs same-color different-layout discrimination
+    ok, enc_buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 45])
+    assert ok
+    compressed = cv2.imdecode(enc_buf, cv2.IMREAD_COLOR)
+    desc_comp = describe_frame_visuals(compressed, [])
+    d_orig = int(desc["dhash"], 16)
+    d_comp = int(desc_comp["dhash"], 16)
+    hamming_comp = (d_orig ^ d_comp).bit_count()
+    hist_inter_comp = sum(min(a, b) for a, b in zip(desc["color_hist"], desc_comp["color_hist"])) / max(
+        sum(desc["color_hist"]), sum(desc_comp["color_hist"])
+    )
+
+    # Rearrange the exact same pixels across quadrants (same global palette, different layout)
+    rearranged = np.rot90(np.flipud(frame), 1)
+    desc_rearr = describe_frame_visuals(rearranged, [])
+    d_rearr = int(desc_rearr["dhash"], 16)
+    hamming_rearr = (d_orig ^ d_rearr).bit_count()
+    hist_inter_rearr = sum(
+        min(a, b) for a, b in zip(desc["color_hist"], desc_rearr["color_hist"])
+    ) / max(sum(desc["color_hist"]), sum(desc_rearr["color_hist"]))
+    assert hamming_comp <= 4, f"JPEG compression drifted dHash too far: {hamming_comp}"
+    assert hamming_rearr > hamming_comp + 8, (
+        f"rearranged layout should differ from compressed original: {hamming_rearr} vs {hamming_comp}"
+    )
+    assert hist_inter_comp >= 0.90, f"JPEG compression drifted color_hist too far: {hist_inter_comp}"
+    assert hist_inter_comp > hist_inter_rearr, (
+        f"compressed hist {hist_inter_comp} should beat rearranged {hist_inter_rearr}"
+    )
+
+    # Distinct spatial layout with identical global color ratios (top-red/bottom-blue vs flipped)
+    split_a = np.zeros((160, 160, 3), np.uint8)
+    split_a[:80, :] = (30, 30, 220)   # red top (BGR)
+    split_a[80:, :] = (220, 60, 30)   # blue bottom (BGR)
+    split_b = np.flipud(split_a)
+    ha = describe_frame_visuals(split_a, [])["color_hist"]
+    hb = describe_frame_visuals(split_b, [])["color_hist"]
+    hist_swapped = sum(min(a, b) for a, b in zip(ha, hb)) / max(sum(ha), sum(hb))
+    assert hist_swapped <= 0.20, f"2x2 spatial hist must separate flipped layouts: {hist_swapped}"
 
 
 def test_stream_preserves_all_detections_for_visual_index(client):

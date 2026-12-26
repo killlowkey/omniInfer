@@ -194,9 +194,17 @@ export type AlertVisualIndex = {
   caption?: string
   vlm_caption?: string
   vlm_indexed?: boolean
+  image_feature_version?: number
+  dhash?: string
+  color_hist?: number[]
 }
 
-export type AlertSearchMode = 'visual_hybrid' | 'lexical_hybrid' | 'llm_rerank' | string
+export type AlertSearchMode =
+  | 'visual_hybrid'
+  | 'lexical_hybrid'
+  | 'llm_rerank'
+  | 'image_similarity'
+  | string
 
 export type AlertRecord = {
   id: string
@@ -2030,7 +2038,9 @@ export function batchTriageAlerts(body: {
 
 export function searchAlertsSemantic(
   body: {
-    query: string
+    query?: string
+    image?: string
+    source_alert_id?: string
     top_k?: number
     stream_id?: string
     triage_result?: string
@@ -2041,10 +2051,12 @@ export function searchAlertsSemantic(
 ) {
   return request<{
     query: string
+    source_alert_id?: string | null
     search_mode?: AlertSearchMode
     rerank_model?: string | null
     latency_ms?: number
     visual_indexed?: number
+    image_indexed?: number
     total: number
     items: AlertRecord[]
   }>('alerts/search', body, signal)

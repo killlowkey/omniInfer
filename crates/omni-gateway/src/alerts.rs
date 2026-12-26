@@ -187,6 +187,43 @@ fn has_any_visual_tags(alert: &Value) -> bool {
             .is_some_and(|a| !a.is_empty())
 }
 
+const MAX_SEARCH_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COLOR_HIST_LEN: usize = 128;
+
+fn parse_dhash(vi: &Value) -> Option<u64> {
+    let raw = vi.get("dhash").and_then(Value::as_str)?.trim();
+    if raw.len() != 16 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(raw, 16).ok()
+}
+
+fn parse_color_hist(vi: &Value) -> Option<Vec<f64>> {
+    let arr = vi.get("color_hist").and_then(Value::as_array)?;
+    if arr.is_empty() || arr.len() > MAX_COLOR_HIST_LEN {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut sum = 0.0f64;
+    for item in arr {
+        let v = item.as_f64()?;
+        if !v.is_finite() || v < 0.0 || v > 1.0 {
+            return None;
+        }
+        sum += v;
+        out.push(v);
+    }
+    if sum <= 1e-6 {
+        return None;
+    }
+    Some(out)
+}
+
+fn has_visual_image_features(alert: &Value) -> bool {
+    let vi = &alert["visual_index"];
+    parse_dhash(vi).is_some() || parse_color_hist(vi).is_some()
+}
+
 fn normalize_visual_index(raw: &Value) -> Option<Value> {
     let obj = raw.as_object()?;
     let to_str_vec = |k: &str| -> Vec<String> {
@@ -247,6 +284,18 @@ fn normalize_visual_index(raw: &Value) -> Option<Value> {
     }
     if let Some(ms) = obj.get("latency_ms").and_then(Value::as_f64) {
         normalized["latency_ms"] = json!(ms);
+    }
+    if let Some(ver) = obj.get("image_feature_version").and_then(Value::as_u64) {
+        normalized["image_feature_version"] = json!(ver);
+    }
+    if let Some(raw_dhash) = obj.get("dhash").and_then(Value::as_str).map(str::trim)
+        && raw_dhash.len() == 16
+        && raw_dhash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        normalized["dhash"] = json!(raw_dhash.to_ascii_lowercase());
+    }
+    if let Some(hist) = parse_color_hist(raw) {
+        normalized["color_hist"] = json!(hist);
     }
     Some(normalized)
 }
@@ -791,7 +840,7 @@ impl App {
             if targets.len() >= cap {
                 continue;
             }
-            if !force && has_meaningful_visual_index(a) {
+            if !force && has_meaningful_visual_index(a) && has_visual_image_features(a) {
                 skipped += 1;
                 continue;
             }
@@ -1129,7 +1178,8 @@ impl App {
         self.enrich_alert_evidence(&mut alert, None);
 
         // Non-blocking async visual description backfill when `visual_index` or `vlm_caption` is missing.
-        let need_local = !has_meaningful_visual_index(&alert) && self.worker_for(&Value::Null).is_ok();
+        let need_local = (!has_meaningful_visual_index(&alert) || !has_visual_image_features(&alert))
+            && self.worker_for(&Value::Null).is_ok();
         let need_vlm = !cfg!(test)
             && !has_current_vlm_caption(&alert)
             && self.pick_real_vlm_model().is_some();
@@ -1656,7 +1706,12 @@ pub async fn reindex_alerts(
 
 #[derive(Deserialize, Clone)]
 pub struct SearchAlertsBody {
+    #[serde(default)]
     pub query: String,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub source_alert_id: Option<String>,
     #[serde(default)]
     pub top_k: Option<usize>,
     #[serde(default)]
@@ -2705,9 +2760,148 @@ impl LexicalQuery {
         }
         false
     }
+    fn has_person_binding_conflict(&self, alert: &Value) -> bool {
+        compute_person_binding(&self.clauses, alert)
+            .is_some_and(|b| b.collective_hits > b.best_hits)
+    }
 }
 
-/// Checks whether an alert matches `(color, optional concept)`.
+struct PersonBinding {
+    bound_flags: Vec<bool>,
+    collective_hits: usize,
+    best_hits: usize,
+    evals: Vec<Option<(f64, String)>>,
+}
+
+fn is_person_bindable_clause(clause: &QueryClause) -> bool {
+    let Some(cdef) = clause.concept else {
+        return false;
+    };
+    match cdef.kind {
+        ConceptKind::UpperWear | ConceptKind::LowerWear => true,
+        ConceptKind::Phone | ConceptKind::Bag => clause.color.is_none(),
+        _ => false,
+    }
+}
+
+fn person_attr_has_positive_evidence(pa: &Value, clause: &QueryClause) -> bool {
+    let Some(cdef) = clause.concept else {
+        return false;
+    };
+    match cdef.kind {
+        ConceptKind::UpperWear => {
+            extract_str(pa, "upper_color").is_some()
+                || extract_str(pa, "secondary_upper_color").is_some()
+        }
+        ConceptKind::LowerWear => extract_str(pa, "lower_color").is_some(),
+        ConceptKind::Phone if clause.color.is_none() => pa["has_phone"].as_bool() == Some(true),
+        ConceptKind::Bag if clause.color.is_none() => pa["has_bag"].as_bool() == Some(true),
+        _ => false,
+    }
+}
+
+fn eval_clause_on_person(clause: &QueryClause, pa: &Value) -> Option<(f64, String)> {
+    let cdef = clause.concept?;
+    if let Some(color) = clause.color {
+        return match cdef.kind {
+            ConceptKind::UpperWear => {
+                if let Some(uc) = extract_str(pa, "upper_color")
+                    && color_matches_value(color, uc)
+                {
+                    Some((1.0, format!("{}上衣", color.canonical)))
+                } else if let Some(suc) = extract_str(pa, "secondary_upper_color")
+                    && color_matches_value(color, suc)
+                {
+                    Some((1.0, format!("{}上衣", color.canonical)))
+                } else {
+                    None
+                }
+            }
+            ConceptKind::LowerWear => {
+                if let Some(lc) = extract_str(pa, "lower_color")
+                    && color_matches_value(color, lc)
+                {
+                    Some((1.0, format!("{}裤子", color.canonical)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+    }
+    match cdef.kind {
+        ConceptKind::Phone if pa["has_phone"].as_bool() == Some(true) => {
+            Some((1.0, "手持手机".to_owned()))
+        }
+        ConceptKind::Bag if pa["has_bag"].as_bool() == Some(true) => {
+            Some((0.96, cdef.canonical.to_owned()))
+        }
+        ConceptKind::UpperWear => extract_str(pa, "upper_color")
+            .or_else(|| extract_str(pa, "secondary_upper_color"))
+            .map(|c| (0.90, format!("{c}上衣"))),
+        ConceptKind::LowerWear => {
+            extract_str(pa, "lower_color").map(|c| (0.90, format!("{c}裤子")))
+        }
+        _ => None,
+    }
+}
+
+/// Binds person-scoped query clauses to the single best matching `person_attributes` entry
+/// only for multi-person scenes (`attrs.len() >= 2`) when >= 2 bindable clauses have positive
+/// structured evidence (Phone/Bag require at least one `true` so missed YOLO detections keep
+/// VLM/text fallback). Detects cross-person stitching via `collective_hits > best_hits`.
+fn compute_person_binding(clauses: &[QueryClause], alert: &Value) -> Option<PersonBinding> {
+    let attrs = alert["visual_index"]["person_attributes"]
+        .as_array()
+        .filter(|a| a.len() >= 2)?;
+    let mut bound_flags = vec![false; clauses.len()];
+    let mut bound_count = 0usize;
+    for (idx, clause) in clauses.iter().enumerate() {
+        if is_person_bindable_clause(clause)
+            && attrs
+                .iter()
+                .any(|pa| person_attr_has_positive_evidence(pa, clause))
+        {
+            bound_flags[idx] = true;
+            bound_count += 1;
+        }
+    }
+    if bound_count < 2 {
+        return None;
+    }
+    let mut collective_flags = vec![false; clauses.len()];
+    let mut best_hits = 0usize;
+    let mut best_sum = -1.0f64;
+    let mut best_evals = vec![None; clauses.len()];
+    for pa in attrs {
+        let mut hits = 0usize;
+        let mut sum = 0.0f64;
+        let mut cur_evals = vec![None; clauses.len()];
+        for (idx, clause) in clauses.iter().enumerate() {
+            if !bound_flags[idx] {
+                continue;
+            }
+            if let Some(res) = eval_clause_on_person(clause, pa) {
+                collective_flags[idx] = true;
+                hits += 1;
+                sum += res.0;
+                cur_evals[idx] = Some(res);
+            }
+        }
+        if hits > best_hits || (hits == best_hits && sum > best_sum) {
+            best_hits = hits;
+            best_sum = sum;
+            best_evals = cur_evals;
+        }
+    }
+    let collective_hits = collective_flags.into_iter().filter(|&x| x).count();
+    Some(PersonBinding {
+        bound_flags,
+        collective_hits,
+        best_hits,
+        evals: best_evals,
+    })
+}
 /// Returns `Some((strength, reason_label))` on match, or `None` otherwise.
 fn alert_has_color_for_concept(
     alert: &Value,
@@ -2966,7 +3160,13 @@ fn score_alert_hybrid(
     let mut gender_clause_total = 0usize;
     let mut gender_clause_hits = 0usize;
 
-    for clause in &q.clauses {
+    let person_binding = compute_person_binding(&q.clauses, alert);
+    if let Some(ref binding) = person_binding
+        && binding.collective_hits > binding.best_hits
+    {
+        return None;
+    }
+    for (idx, clause) in q.clauses.iter().enumerate() {
         if clause.color.is_some() {
             color_clause_total += 1;
         }
@@ -2976,7 +3176,16 @@ fn score_alert_hybrid(
         if is_gender {
             gender_clause_total += 1;
         }
-        let (strength, is_vis, reason_opt) = eval_query_clause(clause, alert, cached);
+        let (strength, is_vis, reason_opt) = if let Some(ref binding) = person_binding
+            && binding.bound_flags[idx]
+        {
+            match &binding.evals[idx] {
+                Some((s, lbl)) => (*s, true, Some(lbl.clone())),
+                None => (0.0, false, None),
+            }
+        } else {
+            eval_query_clause(clause, alert, cached)
+        };
         if strength > 0.0 {
             matched_clauses += 1;
             sum_strength += strength;
@@ -3523,7 +3732,7 @@ impl App {
             list_text.push_str(&format!("{}. {}\n", i + 1, clean.trim()));
         }
         let prompt = format!(
-            "从下面编号监控画面描述中严格选出完全符合「{query}」的编号，按匹配度从高到低输出 JSON {{\"hits\":\"编号:分数(0-100),...\"}}。要求：严格区分男女、颜色、肯定与否定语义，不符合的绝不输出，全不符输出空串\"\"。\n\n{list_text}"
+            "从下面编号监控画面描述中严格选出完全符合「{query}」的编号，按匹配度从高到低输出 JSON {{\"hits\":\"编号:分数(0-100),...\"}}。要求：严格区分男女、颜色、肯定与否定语义，多人画面中所有服饰与随身物品属性必须同时属于同一个人，不符合的绝不输出，全不符输出空串\"\"。\n\n{list_text}"
         );
         let payload = json!({
             "model": model_id,
@@ -3600,13 +3809,588 @@ impl App {
     }
 }
 
+fn validate_search_image_base64(raw: &str) -> Result<Vec<u8>, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error(StatusCode::BAD_REQUEST, "image is empty".into()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((mime, _)) = rest.split_once(";base64,") else {
+            return Err(Error(
+                StatusCode::BAD_REQUEST,
+                "expected base64 image data URI".into(),
+            ));
+        };
+        let mime_lower = mime.trim().to_ascii_lowercase();
+        if !matches!(
+            mime_lower.as_str(),
+            "image/jpeg" | "image/jpg" | "image/png" | "image/webp" | "image/bmp"
+        ) {
+            return Err(Error(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported image content type: {mime_lower}"),
+            ));
+        }
+    }
+    let max_encoded = MAX_SEARCH_IMAGE_BYTES * 4 / 3 + 512;
+    if trimmed.len() > max_encoded {
+        return Err(Error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "uploaded image exceeds 8 MiB limit".into(),
+        ));
+    }
+    let bytes = artifacts::decode_base64_image(trimmed)
+        .map_err(|e| Error(StatusCode::BAD_REQUEST, format!("invalid image base64: {e}")))?;
+    if bytes.len() > MAX_SEARCH_IMAGE_BYTES {
+        return Err(Error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "uploaded image exceeds 8 MiB limit".into(),
+        ));
+    }
+    let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    let is_png = bytes.len() >= 8 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    let is_bmp = bytes.len() >= 2 && &bytes[0..2] == b"BM";
+    if !(is_jpeg || is_png || is_webp || is_bmp) {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "unsupported or invalid image format".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn hist_intersection(a: &[f64], b: &[f64]) -> f64 {
+    let inter: f64 = a.iter().zip(b.iter()).map(|(x, y)| x.min(*y)).sum();
+    let norm = a.iter().sum::<f64>().max(b.iter().sum::<f64>());
+    if norm <= 1e-9 {
+        0.0
+    } else {
+        (inter / norm).clamp(0.0, 1.0)
+    }
+}
+
+fn dhash_similarity(a: u64, b: u64) -> f64 {
+    let raw = 1.0 - (a ^ b).count_ones() as f64 / 64.0;
+    ((raw - 0.50) / 0.50).clamp(0.0, 1.0)
+}
+
+fn person_pair_similarity(qp: &Value, cp: &Value) -> Option<f64> {
+    let mut total_w = 0.0f64;
+    let mut hit_w = 0.0f64;
+    if let Some(qu) = extract_str(qp, "upper_color") {
+        total_w += 0.40;
+        let cu = extract_str(cp, "upper_color");
+        let csu = extract_str(cp, "secondary_upper_color");
+        if cu == Some(qu) || csu == Some(qu) {
+            hit_w += 0.40;
+        }
+    }
+    if let Some(ql) = extract_str(qp, "lower_color") {
+        total_w += 0.25;
+        if extract_str(cp, "lower_color") == Some(ql) {
+            hit_w += 0.25;
+        }
+    }
+    if qp["has_phone"].as_bool() == Some(true) {
+        total_w += 0.20;
+        if cp["has_phone"].as_bool() == Some(true) {
+            hit_w += 0.20;
+        }
+    }
+    if qp["has_bag"].as_bool() == Some(true) {
+        total_w += 0.15;
+        if cp["has_bag"].as_bool() == Some(true) {
+            hit_w += 0.15;
+        }
+    }
+    if total_w <= 1e-6 {
+        None
+    } else {
+        Some((hit_w / total_w).clamp(0.0, 1.0))
+    }
+}
+
+fn best_person_similarity(q_persons: &[Value], c_persons: &[Value]) -> Option<f64> {
+    if q_persons.is_empty() || c_persons.is_empty() {
+        return None;
+    }
+    let mut best: Option<f64> = None;
+    for qp in q_persons {
+        for cp in c_persons {
+            if let Some(sim) = person_pair_similarity(qp, cp) {
+                best = Some(best.map_or(sim, |prev| prev.max(sim)));
+            }
+        }
+    }
+    best
+}
+
+fn json_str_set(vi: &Value, key: &str) -> HashSet<String> {
+    vi.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn set_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> Option<f64> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = a.union(b).count() as f64;
+    if union <= 0.0 {
+        None
+    } else {
+        Some((inter / union).clamp(0.0, 1.0))
+    }
+}
+
+fn score_alert_image_similarity(query_vi: &Value, cand_alert: &Value) -> Option<(f64, String)> {
+    let c_vi = &cand_alert["visual_index"];
+    if !c_vi.is_object() {
+        return None;
+    }
+    let q_dhash = parse_dhash(query_vi);
+    let q_hist = parse_color_hist(query_vi);
+    let q_persons = query_vi
+        .get("person_attributes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let q_objects = {
+        let en = json_str_set(query_vi, "objects");
+        if en.is_empty() {
+            json_str_set(query_vi, "object_zh")
+        } else {
+            en
+        }
+    };
+    let q_colors = json_str_set(query_vi, "colors");
+    let q_tags = json_str_set(query_vi, "tags");
+
+    let q_has_any = q_dhash.is_some()
+        || q_hist.is_some()
+        || !q_persons.is_empty()
+        || !q_objects.is_empty()
+        || !q_colors.is_empty()
+        || !q_tags.is_empty();
+    if !q_has_any {
+        return None;
+    }
+
+    let c_dhash = parse_dhash(c_vi);
+    let c_hist = parse_color_hist(c_vi);
+    let c_persons = c_vi
+        .get("person_attributes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let c_objects = {
+        let en = json_str_set(c_vi, "objects");
+        if en.is_empty() {
+            json_str_set(c_vi, "object_zh")
+        } else {
+            en
+        }
+    };
+    let c_colors = json_str_set(c_vi, "colors");
+    let c_tags = json_str_set(c_vi, "tags");
+
+    let c_has_any = c_dhash.is_some()
+        || c_hist.is_some()
+        || !c_persons.is_empty()
+        || !c_objects.is_empty()
+        || !c_colors.is_empty()
+        || !c_tags.is_empty();
+    if !c_has_any {
+        return None;
+    }
+
+    let mut dhash_sim: Option<f64> = None;
+    if let (Some(qd), Some(cd)) = (q_dhash, c_dhash) {
+        // Uniform/flat images both produce 0x0; defer to color_hist so white!=black.
+        if !(qd == 0 && cd == 0) {
+            dhash_sim = Some(dhash_similarity(qd, cd));
+        }
+    }
+    let hist_sim: Option<f64> = match (q_hist.as_deref(), c_hist.as_deref()) {
+        (Some(qh), Some(ch)) if qh.len() == ch.len() && !qh.is_empty() => {
+            Some(hist_intersection(qh, ch))
+        }
+        _ => None,
+    };
+    let person_sim = best_person_similarity(q_persons, c_persons);
+    let obj_sim = set_jaccard(&q_objects, &c_objects);
+    let color_sim = set_jaccard(&q_colors, &c_colors);
+    let has_img_pair = dhash_sim.is_some() || hist_sim.is_some();
+
+    let mut w_sum = 0.0f64;
+    let mut w_tot = 0.0f64;
+    let mut reason_parts: Vec<String> = Vec::new();
+
+    if has_img_pair {
+        // Reject clearly unrelated image pairs even if coarse tags/colors happen to overlap.
+        if let (Some(ds), Some(hs)) = (dhash_sim, hist_sim)
+            && ds < 0.10
+            && hs < 0.45
+        {
+            return None;
+        }
+        if let Some(hs) = hist_sim
+            && hs < 0.25
+            && dhash_sim.is_none_or(|ds| ds < 0.35)
+        {
+            return None;
+        }
+        if let Some(ds) = dhash_sim {
+            w_sum += 0.36 * ds;
+            w_tot += 0.36;
+            reason_parts.push(format!("结构 {}%", (ds * 100.0).round() as i64));
+        }
+        if let Some(hs) = hist_sim {
+            w_sum += 0.30 * hs;
+            w_tot += 0.30;
+            reason_parts.push(format!("色彩布局 {}%", (hs * 100.0).round() as i64));
+        }
+        if let Some(ps) = person_sim {
+            w_sum += 0.18 * ps;
+            w_tot += 0.18;
+            if ps >= 0.5 {
+                reason_parts.push("同款人员属性".to_owned());
+            }
+        }
+        if let Some(os) = obj_sim {
+            w_sum += 0.11 * os;
+            w_tot += 0.11;
+            if os >= 0.4 {
+                reason_parts.push("同类目标".to_owned());
+            }
+        }
+        if let Some(cs) = color_sim {
+            w_sum += 0.05 * cs;
+            w_tot += 0.05;
+        }
+        if w_tot <= 1e-6 {
+            return None;
+        }
+        let score = (w_sum / w_tot).clamp(0.0, 0.99);
+        if score < 0.42 {
+            return None;
+        }
+        let reason = format!("视觉特征相似：{}", reason_parts.join(" · "));
+        Some((score, reason))
+    } else {
+        // Legacy fallback when either side lacks extracted image features (dhash/color_hist).
+        let mut matched_signals = 0usize;
+        if let Some(ps) = person_sim {
+            w_sum += 0.50 * ps;
+            w_tot += 0.50;
+            if ps > 0.0 {
+                matched_signals += 1;
+                reason_parts.push(format!("人员属性 {}%", (ps * 100.0).round() as i64));
+            }
+        }
+        if let Some(os) = obj_sim {
+            w_sum += 0.32 * os;
+            w_tot += 0.32;
+            if os > 0.0 {
+                matched_signals += 1;
+                reason_parts.push(format!("物体重合 {}%", (os * 100.0).round() as i64));
+            }
+        }
+        if let Some(cs) = color_sim {
+            w_sum += 0.18 * cs;
+            w_tot += 0.18;
+            if cs > 0.0 {
+                matched_signals += 1;
+                reason_parts.push(format!("主色重合 {}%", (cs * 100.0).round() as i64));
+            }
+        }
+        if matched_signals == 0 || w_tot <= 1e-6 {
+            return None;
+        }
+        let score = (w_sum / w_tot).min(0.78);
+        if score < 0.42 {
+            return None;
+        }
+        let reason = format!("旧索引降级：{}", reason_parts.join(" · "));
+        Some((score, reason))
+    }
+}
+
+async fn search_alerts_by_image(
+    app: App,
+    body: SearchAlertsBody,
+    query: String,
+    image_raw: Option<String>,
+    source_alert_id: Option<String>,
+    top_k: usize,
+    started: Instant,
+) -> Api {
+    let query_vi: Value = if let Some(ref raw_img) = image_raw {
+        let bytes = validate_search_image_base64(raw_img)?;
+        let payload = json!({ "image": artifacts::encode_base64(&bytes) });
+        let resp = app
+            .call_with_timeout(
+                &Value::Null,
+                "/vision/describe",
+                payload,
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|e| {
+                if let Some(http_err) = e.downcast_ref::<crate::dispatch::WorkerHttpError>()
+                    && http_err.status.is_client_error()
+                {
+                    return Error(
+                        StatusCode::BAD_REQUEST,
+                        format!("图片解码失败或格式无效：{}", http_err.message),
+                    );
+                }
+                Error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("视觉特征服务暂不可用：{e}"),
+                )
+            })?;
+        normalize_visual_index(&resp).ok_or_else(|| {
+            Error(
+                StatusCode::BAD_GATEWAY,
+                "视觉特征服务返回了无效响应".into(),
+            )
+        })?
+    } else if let Some(ref sid) = source_alert_id {
+        let mut src = app
+            .db
+            .get("alerts", sid)
+            .map_err(|_| Error(StatusCode::NOT_FOUND, "source alert not found".into()))?;
+        if let Some(ref tid) = body.tenant_id
+            && !tid.is_empty()
+            && src["tenant_id"].as_str() != Some(tid.as_str())
+        {
+            return Err(Error(StatusCode::FORBIDDEN, "tenant access denied".into()));
+        }
+        // Best-effort single-alert backfill for legacy source alert lacking image features.
+        if !has_visual_image_features(&src)
+            && src["evidence"]["full"].is_string()
+            && app.worker_for(&Value::Null).is_ok()
+        {
+            if let Err(e) = app.describe_and_update_alert(sid).await {
+                tracing::debug!(
+                    alert_id = %sid,
+                    error = %e,
+                    "source alert image feature backfill skipped; falling back to existing attributes"
+                );
+            } else if let Ok(refreshed) = app.db.get("alerts", sid) {
+                src = refreshed;
+            }
+        }
+        src["visual_index"].clone()
+    } else {
+        Value::Null
+    };
+
+    let db = app.db.clone();
+    let text_cache = app.alert_text_cache.clone();
+    let body_for_blocking = body.clone();
+    let source_id_clone = source_alert_id.clone();
+    let query_clone = query.clone();
+    let query_vi_clone = query_vi.clone();
+
+    let (mut alert_by_id, scored_pairs, visual_indexed_count, image_indexed_count, snippets) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut filter_predicates: Vec<JsonFilter<'_>> = Vec::new();
+            if let Some(sid) = body_for_blocking.stream_id.as_deref().filter(|s| !s.is_empty()) {
+                filter_predicates.push(JsonFilter::Eq {
+                    field: "stream_id",
+                    value: sid,
+                });
+            }
+            if let Some(tr) = body_for_blocking.triage_result.as_deref().filter(|s| !s.is_empty()) {
+                filter_predicates.push(JsonFilter::Eq {
+                    field: "triage_result",
+                    value: tr,
+                });
+            }
+            if let Some(st) = body_for_blocking.status.as_deref().filter(|s| !s.is_empty()) {
+                filter_predicates.push(JsonFilter::Eq {
+                    field: "status",
+                    value: st,
+                });
+            }
+            if let Some(tid) = body_for_blocking.tenant_id.as_deref().filter(|s| !s.is_empty()) {
+                filter_predicates.push(JsonFilter::Eq {
+                    field: "tenant_id",
+                    value: tid,
+                });
+            }
+            let ext_pairs: Option<[(&str, &str); 2]> = body_for_blocking
+                .external_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|eid| [("external_id", eid), ("stream_external_id", eid)]);
+            if let Some(ref pairs) = ext_pairs {
+                filter_predicates.push(JsonFilter::OrEq { pairs });
+            }
+            let all_alerts = if filter_predicates.is_empty() {
+                db.list_limit("alerts", 5000)?
+            } else {
+                db.query_list("alerts", &filter_predicates, 5000)?
+            };
+
+            let lex_opt = (!query_clone.is_empty()).then(|| LexicalQuery::new(&query_clone));
+            let now_ts = now();
+            let mut alert_by_id: HashMap<String, Value> = HashMap::new();
+            let mut scored_pairs: Vec<(String, f64, String)> = Vec::new();
+            let mut snippets: HashMap<String, String> = HashMap::new();
+            let mut visual_indexed_count = 0usize;
+            let mut image_indexed_count = 0usize;
+            let mut cache_guard = text_cache.lock().unwrap_or_else(|e| e.into_inner());
+
+            for a in all_alerts {
+                let Some(aid) = a["id"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !alert_matches_filters(&a, &body_for_blocking) {
+                    continue;
+                }
+                if source_id_clone.as_deref() == Some(aid.as_str()) {
+                    continue;
+                }
+                if has_meaningful_visual_index(&a) {
+                    visual_indexed_count += 1;
+                }
+                if has_visual_image_features(&a) {
+                    image_indexed_count += 1;
+                }
+                let Some((img_score, img_reason)) =
+                    score_alert_image_similarity(&query_vi_clone, &a)
+                else {
+                    continue;
+                };
+                let cached = cache_guard.get_or_build(&aid, &a);
+                let (final_score, final_reason) = if let Some(ref lex_q) = lex_opt {
+                    let Some(hs) = score_alert_hybrid(lex_q, &a, &cached, None, 0.0, now_ts) else {
+                        continue;
+                    };
+                    if hs.is_partial {
+                        continue;
+                    }
+                    let blended = (0.72 * img_score + 0.28 * hs.score).clamp(0.0, 0.99);
+                    let reason = if hs.reason.is_empty() {
+                        img_reason
+                    } else {
+                        format!("{img_reason} · {}", hs.reason)
+                    };
+                    (blended, reason)
+                } else {
+                    (img_score, img_reason)
+                };
+                snippets.insert(aid.clone(), cached.scene);
+                scored_pairs.push((aid.clone(), final_score, final_reason));
+                alert_by_id.insert(aid, a);
+            }
+            Ok((
+                alert_by_id,
+                scored_pairs,
+                visual_indexed_count,
+                image_indexed_count,
+                snippets,
+            ))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("image alert search task failed: {e}"))??;
+
+    let mut final_scored = scored_pairs;
+    final_scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1).then_with(|| {
+            let ca = alert_by_id
+                .get(&a.0)
+                .and_then(|v| v["created"].as_u64())
+                .unwrap_or(0);
+            let cb = alert_by_id
+                .get(&b.0)
+                .and_then(|v| v["created"].as_u64())
+                .unwrap_or(0);
+            cb.cmp(&ca)
+        })
+    });
+
+    let mut results: Vec<Value> = Vec::new();
+    for (aid, score, reason) in final_scored.into_iter().take(top_k) {
+        let Some(mut alert) = alert_by_id.remove(&aid) else {
+            continue;
+        };
+        app.enrich_alert_evidence(&mut alert, None);
+        let rounded_score = (score * 1000.0).round() / 1000.0;
+        alert["search_score"] = json!(rounded_score);
+        alert["search_reason"] = json!(reason);
+        if let Some(scene) = snippets.get(&aid) {
+            alert["matched_snippet"] = json!(scene);
+        }
+        results.push(alert);
+    }
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    Ok(Json(json!({
+        "query": query,
+        "source_alert_id": source_alert_id,
+        "search_mode": "image_similarity",
+        "rerank_model": Value::Null,
+        "latency_ms": latency_ms,
+        "visual_indexed": visual_indexed_count,
+        "image_indexed": image_indexed_count,
+        "total": results.len(),
+        "items": results,
+    })))
+}
+
 pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlertsBody>) -> Api {
     let started = Instant::now();
     let query = body.query.trim().to_owned();
-    if query.is_empty() {
-        return Err(Error(StatusCode::BAD_REQUEST, "query is required".into()));
+    let image_raw = body
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let source_alert_id = body
+        .source_alert_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if query.is_empty() && image_raw.is_none() && source_alert_id.is_none() {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "query, image, or source_alert_id is required".into(),
+        ));
+    }
+    if image_raw.is_some() && source_alert_id.is_some() {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "provide either image or source_alert_id, not both".into(),
+        ));
     }
     let top_k = body.top_k.unwrap_or(24).clamp(1, 100);
+    if image_raw.is_some() || source_alert_id.is_some() {
+        return search_alerts_by_image(
+            app,
+            body,
+            query,
+            image_raw,
+            source_alert_id,
+            top_k,
+            started,
+        )
+        .await;
+    }
     let norm_query = normalize_semantic_text(&query);
     let q_vec = omni_kb::local_vector(&norm_query);
     let db = app.db.clone();
@@ -3845,7 +4629,9 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get_or_build(aid, alert);
-                if lex_query.has_opposite_gender(&cached) {
+                if lex_query.has_opposite_gender(&cached)
+                    || lex_query.has_person_binding_conflict(alert)
+                {
                     return None;
                 }
                 let summary = extract_str(&alert["visual_index"], "vlm_caption")
@@ -3876,7 +4662,9 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .get_or_build(&aid, alert);
-                        if lex_query.has_opposite_gender(&cached) {
+                        if lex_query.has_opposite_gender(&cached)
+                            || lex_query.has_person_binding_conflict(alert)
+                        {
                             continue;
                         }
                     }
