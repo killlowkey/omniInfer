@@ -8,33 +8,10 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 fn combined_stream_stats(app: &App) -> ClusterStreamStats {
-    let real = app.streams.stats();
-    let sim = app.sim_streams.stats();
-    let mut by_node = real.by_node;
-    for (k, v) in sim.by_node {
-        *by_node.entry(k).or_default() += v;
-    }
-    let mut by_region = real.by_region;
-    for (k, v) in sim.by_region {
-        *by_region.entry(k).or_default() += v;
-    }
-    let mut by_engine = real.by_engine;
-    for (k, v) in sim.by_engine {
-        *by_engine.entry(k).or_default() += v;
-    }
-    ClusterStreamStats {
-        total_streams: real.total_streams + sim.total_streams,
-        running_streams: real.running_streams + sim.running_streams,
-        real_streams: real.real_streams,
-        simulated_streams: sim.simulated_streams,
-        real_running_streams: real.real_running_streams,
-        realtime_streams: real.realtime_streams + sim.realtime_streams,
-        multiplexed_streams: real.multiplexed_streams + sim.multiplexed_streams,
-        aggregate_fps: ((real.aggregate_fps + sim.aggregate_fps) * 10.0).round() / 10.0,
-        by_node,
-        by_region,
-        by_engine,
-    }
+    let mut stats = app.streams.stats();
+    stats.merge(&app.sim_streams.stats());
+    stats.aggregate_fps = (stats.aggregate_fps * 10.0).round() / 10.0;
+    stats
 }
 
 /// Single-request lightweight console bootstrap summary (replaces 13-endpoint polling storms).
@@ -756,41 +733,14 @@ pub async fn streams_page(State(app): State<App>, Query(q): Query<StreamPageQuer
     };
     let page_num = q.page.unwrap_or(1).clamp(1, 100_000);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
-    let skip = page_num.saturating_sub(1).saturating_mul(page_size);
-
-    // Fetch the requested real page directly (previously only page 1..200 was read, breaking
-    // pagination beyond the first 200 real streams).
-    let real_page = app.streams.page(&filter, page_num, page_size);
-    let real_total = real_page.total;
-    let real_running = real_page.running_total;
-    let mut items = real_page.items;
-
-    let sim_total;
-    let sim_running;
-    if items.len() < page_size {
-        let sim_skip = skip.saturating_sub(real_total);
-        let sim_page_num = (sim_skip / page_size) + 1;
-        let sim_offset = sim_skip % page_size;
-        let need = page_size - items.len();
-        let p1 = app.sim_streams.page(&filter, sim_page_num, page_size);
-        sim_total = p1.total;
-        sim_running = p1.running_total;
-        items.extend(p1.items.into_iter().skip(sim_offset).take(need));
-        if items.len() < page_size && sim_offset > 0 {
-            let p2 = app.sim_streams.page(&filter, sim_page_num + 1, page_size);
-            items.extend(p2.items.into_iter().take(page_size - items.len()));
-        }
-    } else {
-        let p_meta = app.sim_streams.page(&filter, 1, 1);
-        sim_total = p_meta.total;
-        sim_running = p_meta.running_total;
-    }
+    let mut page = app.streams.page(&filter, page_num, page_size);
+    app.sim_streams.append_page(&filter, &mut page);
 
     let stats = combined_stream_stats(&app);
     Ok(Json(json!({
-        "items": items,
-        "total": real_total + sim_total,
-        "running_total": real_running + sim_running,
+        "items": page.items,
+        "total": page.total,
+        "running_total": page.running_total,
         "page": page_num,
         "page_size": page_size,
         "summary": node_distribution_json(&stats),

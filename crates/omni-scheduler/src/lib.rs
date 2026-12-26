@@ -2,8 +2,8 @@ use omni_hal::Device;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub trait SchedulerBackend {
     fn rank(&self, nodes: &[Value], spec: &Value, now: u64) -> Vec<Value>;
@@ -214,7 +214,21 @@ const SHARDS: usize = 64;
 /// with sub-millisecond lookups, parallel-safe updates, consistent-hash routing, and pagination.
 #[derive(Clone)]
 pub struct ShardedStreamRegistry {
-    shards: Arc<Vec<RwLock<HashMap<String, StreamEntry>>>>,
+    shards: Arc<Vec<RwLock<StreamShard>>>,
+}
+
+#[derive(Default)]
+struct StreamShard {
+    entries: HashMap<String, Arc<StreamEntry>>,
+    stats: OnceLock<ClusterStreamStats>,
+}
+
+impl StreamShard {
+    // Invalidate under the same write lock as the mutation, including batch updates.
+    fn entries_mut(&mut self) -> &mut HashMap<String, Arc<StreamEntry>> {
+        self.stats.take();
+        &mut self.entries
+    }
 }
 
 impl Default for ShardedStreamRegistry {
@@ -243,7 +257,7 @@ pub struct StreamPage {
     pub page_size: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ClusterStreamStats {
     pub total_streams: usize,
     pub running_streams: usize,
@@ -258,21 +272,67 @@ pub struct ClusterStreamStats {
     pub by_engine: BTreeMap<String, usize>,
 }
 
-struct ByIdMax(StreamEntry);
-impl PartialEq for ByIdMax {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.id == other.0.id
+fn add_count(counts: &mut BTreeMap<String, usize>, key: &str, amount: usize) {
+    if let Some(count) = counts.get_mut(key) {
+        *count += amount;
+    } else {
+        counts.insert(key.to_owned(), amount);
     }
 }
-impl Eq for ByIdMax {}
-impl PartialOrd for ByIdMax {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+
+impl ClusterStreamStats {
+    fn record(&mut self, e: &StreamEntry) {
+        self.total_streams += 1;
+        if e.persisted {
+            self.real_streams += 1;
+        } else {
+            self.simulated_streams += 1;
+        }
+        if e.mode == "multiplexed" {
+            self.multiplexed_streams += 1;
+        } else {
+            self.realtime_streams += 1;
+        }
+        add_count(&mut self.by_region, &e.region, 1);
+        add_count(&mut self.by_engine, &e.engine, 1);
+        if e.running {
+            self.running_streams += 1;
+            self.real_running_streams += usize::from(e.persisted);
+            self.aggregate_fps += f64::from(e.fps);
+            add_count(
+                &mut self.by_node,
+                e.node_id.as_deref().unwrap_or("unassigned"),
+                1,
+            );
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.total_streams += other.total_streams;
+        self.running_streams += other.running_streams;
+        self.real_streams += other.real_streams;
+        self.simulated_streams += other.simulated_streams;
+        self.real_running_streams += other.real_running_streams;
+        self.realtime_streams += other.realtime_streams;
+        self.multiplexed_streams += other.multiplexed_streams;
+        self.aggregate_fps += other.aggregate_fps;
+        for (dest, source) in [
+            (&mut self.by_region, &other.by_region),
+            (&mut self.by_engine, &other.by_engine),
+            (&mut self.by_node, &other.by_node),
+        ] {
+            for (key, value) in source {
+                add_count(dest, key, *value);
+            }
+        }
     }
 }
-impl Ord for ByIdMax {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.id.cmp(&other.0.id)
+
+fn stream_order(a: &Arc<StreamEntry>, b: &Arc<StreamEntry>) -> Ordering {
+    match (a.persisted, b.persisted) {
+        (true, true) => b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)),
+        (false, false) => a.id.cmp(&b.id),
+        _ => b.persisted.cmp(&a.persisted),
     }
 }
 
@@ -280,7 +340,7 @@ impl ShardedStreamRegistry {
     pub fn new() -> Self {
         let mut shards = Vec::with_capacity(SHARDS);
         for _ in 0..SHARDS {
-            shards.push(RwLock::new(HashMap::new()));
+            shards.push(RwLock::new(StreamShard::default()));
         }
         Self {
             shards: Arc::new(shards),
@@ -295,7 +355,7 @@ impl ShardedStreamRegistry {
     pub fn upsert(&self, entry: StreamEntry) {
         let idx = Self::shard_index(&entry.id);
         if let Ok(mut map) = self.shards[idx].write() {
-            map.insert(entry.id.clone(), entry);
+            map.entries_mut().insert(entry.id.clone(), Arc::new(entry));
         }
     }
 
@@ -311,9 +371,10 @@ impl ShardedStreamRegistry {
                 continue;
             }
             if let Ok(mut map) = self.shards[idx].write() {
+                let map = map.entries_mut();
                 map.reserve(bucket.len());
                 for e in bucket {
-                    map.insert(e.id.clone(), e);
+                    map.insert(e.id.clone(), Arc::new(e));
                 }
             }
         }
@@ -332,13 +393,14 @@ impl ShardedStreamRegistry {
                 continue;
             }
             if let Ok(mut map) = self.shards[idx].write() {
+                let map = map.entries_mut();
                 map.reserve(bucket.len());
                 for mut e in bucket {
                     if map.get(&e.id).is_some_and(|existing| existing.persisted) {
                         continue;
                     }
                     e.persisted = false;
-                    map.insert(e.id.clone(), e);
+                    map.insert(e.id.clone(), Arc::new(e));
                     inserted += 1;
                 }
             }
@@ -351,19 +413,24 @@ impl ShardedStreamRegistry {
         self.shards[idx]
             .read()
             .ok()
-            .and_then(|m| m.get(id).cloned())
+            .and_then(|m| m.entries.get(id).map(|e| e.as_ref().clone()))
     }
 
     pub fn remove(&self, id: &str) -> Option<StreamEntry> {
         let idx = Self::shard_index(id);
-        self.shards[idx].write().ok().and_then(|mut m| m.remove(id))
+        self.shards[idx]
+            .write()
+            .ok()
+            .and_then(|mut m| m.entries_mut().remove(id))
+            .map(Arc::unwrap_or_clone)
     }
 
     pub fn set_running(&self, id: &str, running: bool, node_id: Option<String>) -> bool {
         let idx = Self::shard_index(id);
         if let Ok(mut map) = self.shards[idx].write()
-            && let Some(entry) = map.get_mut(id)
+            && let Some(entry) = map.entries_mut().get_mut(id)
         {
+            let entry = Arc::make_mut(entry);
             entry.running = running;
             entry.node_id = if running { node_id } else { None };
             return true;
@@ -382,9 +449,10 @@ impl ShardedStreamRegistry {
             for id in list {
                 let idx = Self::shard_index(id);
                 if let Ok(mut map) = self.shards[idx].write()
-                    && let Some(entry) = map.get_mut(id)
+                    && let Some(entry) = map.entries_mut().get_mut(id)
                     && !entry.persisted
                 {
+                    let entry = Arc::make_mut(entry);
                     entry.running = running;
                     entry.node_id = if running {
                         ring.assign(id).map(str::to_owned)
@@ -397,10 +465,11 @@ impl ShardedStreamRegistry {
         } else {
             for shard in self.shards.iter() {
                 if let Ok(mut map) = shard.write() {
-                    for (id, entry) in map.iter_mut() {
+                    for (id, entry) in map.entries_mut().iter_mut() {
                         if entry.persisted {
                             continue;
                         }
+                        let entry = Arc::make_mut(entry);
                         entry.running = running;
                         entry.node_id = if running {
                             ring.assign(id).map(str::to_owned)
@@ -419,6 +488,7 @@ impl ShardedStreamRegistry {
         let mut removed = 0usize;
         for shard in self.shards.iter() {
             if let Ok(mut map) = shard.write() {
+                let map = map.entries_mut();
                 let before = map.len();
                 map.retain(|_, v| v.persisted);
                 removed += before - map.len();
@@ -433,14 +503,14 @@ impl ShardedStreamRegistry {
         let mut migrated = 0usize;
         for shard in self.shards.iter() {
             if let Ok(mut map) = shard.write() {
-                for (id, entry) in map.iter_mut() {
+                for (id, entry) in map.entries_mut().iter_mut() {
                     if !entry.running || entry.persisted {
                         continue;
                     }
                     total_running += 1;
-                    let target = ring.assign(id).map(str::to_owned);
-                    if entry.node_id != target {
-                        entry.node_id = target;
+                    let target = ring.assign(id);
+                    if entry.node_id.as_deref() != target {
+                        Arc::make_mut(entry).node_id = target.map(str::to_owned);
                         migrated += 1;
                     }
                 }
@@ -450,113 +520,72 @@ impl ShardedStreamRegistry {
     }
 
     pub fn stats(&self) -> ClusterStreamStats {
-        let mut total_streams = 0usize;
-        let mut running_streams = 0usize;
-        let mut real_streams = 0usize;
-        let mut simulated_streams = 0usize;
-        let mut real_running_streams = 0usize;
-        let mut realtime_streams = 0usize;
-        let mut multiplexed_streams = 0usize;
-        let mut aggregate_fps = 0.0f64;
-        let mut by_node: BTreeMap<String, usize> = BTreeMap::new();
-        let mut by_region: BTreeMap<String, usize> = BTreeMap::new();
-        let mut by_engine: BTreeMap<String, usize> = BTreeMap::new();
-
+        let mut total = ClusterStreamStats::default();
         for shard in self.shards.iter() {
-            if let Ok(map) = shard.read() {
-                for e in map.values() {
-                    total_streams += 1;
-                    if e.persisted {
-                        real_streams += 1;
-                    } else {
-                        simulated_streams += 1;
+            if let Ok(shard) = shard.read() {
+                total.merge(shard.stats.get_or_init(|| {
+                    let mut stats = ClusterStreamStats::default();
+                    for entry in shard.entries.values() {
+                        stats.record(entry);
                     }
-                    if e.mode == "multiplexed" {
-                        multiplexed_streams += 1;
-                    } else {
-                        realtime_streams += 1;
-                    }
-                    *by_region.entry(e.region.clone()).or_default() += 1;
-                    *by_engine.entry(e.engine.clone()).or_default() += 1;
-                    if e.running {
-                        running_streams += 1;
-                        if e.persisted {
-                            real_running_streams += 1;
-                        }
-                        aggregate_fps += f64::from(e.fps);
-                        let node = e.node_id.clone().unwrap_or_else(|| "unassigned".to_owned());
-                        *by_node.entry(node).or_default() += 1;
-                    }
-                }
+                    stats
+                }));
             }
         }
-        ClusterStreamStats {
-            total_streams,
-            running_streams,
-            real_streams,
-            simulated_streams,
-            real_running_streams,
-            realtime_streams,
-            multiplexed_streams,
-            aggregate_fps: (aggregate_fps * 10.0).round() / 10.0,
-            by_node,
-            by_region,
-            by_engine,
-        }
+        total.aggregate_fps = (total.aggregate_fps * 10.0).round() / 10.0;
+        total
     }
 
     pub fn page(&self, filter: &StreamFilter, page: usize, page_size: usize) -> StreamPage {
-        let page = page.clamp(1, 100_000);
-        let page_size = page_size.clamp(1, 200);
+        let mut result = StreamPage {
+            items: Vec::new(),
+            total: 0,
+            running_total: 0,
+            page: page.clamp(1, 100_000),
+            page_size: page_size.clamp(1, 200),
+        };
+        self.append_page(filter, &mut result);
+        result
+    }
+
+    /// Continue a page after a higher-priority registry, even at an unaligned offset.
+    pub fn append_page(&self, filter: &StreamFilter, result: &mut StreamPage) {
+        let skip = result
+            .page
+            .saturating_sub(1)
+            .saturating_mul(result.page_size)
+            .saturating_sub(result.total);
+        let limit = result.page_size.saturating_sub(result.items.len());
+        let end = skip.saturating_add(limit);
         let q = filter
             .query
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
-        let mut total = 0usize;
-        let mut running_total = 0usize;
-        let skip = page.saturating_sub(1).saturating_mul(page_size);
-        let take_end = skip.saturating_add(page_size);
-
-        // First collect persisted (user-created real media) streams so they always appear first,
-        // and keep the top `take_end` non-persisted cluster streams deterministically sorted by id.
-        let mut persisted_items: Vec<StreamEntry> = Vec::new();
-        let mut cluster_heap: BinaryHeap<ByIdMax> = BinaryHeap::new();
-
+        let running = match filter.status.as_deref() {
+            Some("running") => Some(true),
+            Some("stopped") => Some(false),
+            _ => None,
+        };
+        let node = filter.node_id.as_deref().filter(|s| !s.is_empty());
+        let region = filter.region.as_deref().filter(|s| !s.is_empty());
+        let engine = filter.engine.as_deref().filter(|s| !s.is_empty());
+        let tenant = filter.tenant_id.as_deref().filter(|s| !s.is_empty());
+        let external = filter.external_id.as_deref().filter(|s| !s.is_empty());
+        // Keep handles only, releasing each shard before reading the next. Writers
+        // copy a row only if a concurrent page still holds its previous value.
+        let mut matches = Vec::new();
+        let mut cutoff = None;
         for shard in self.shards.iter() {
-            if let Ok(map) = shard.read() {
-                for e in map.values() {
-                    if let Some(st) = filter.status.as_deref() {
-                        if st == "running" && !e.running {
-                            continue;
-                        }
-                        if st == "stopped" && e.running {
-                            continue;
-                        }
-                    }
-                    if let Some(nid) = filter.node_id.as_deref().filter(|s| !s.is_empty())
-                        && e.node_id.as_deref() != Some(nid)
-                    {
-                        continue;
-                    }
-                    if let Some(reg) = filter.region.as_deref().filter(|s| !s.is_empty())
-                        && e.region != reg
-                    {
-                        continue;
-                    }
-                    if let Some(eng) = filter.engine.as_deref().filter(|s| !s.is_empty())
-                        && e.engine != eng
-                    {
-                        continue;
-                    }
-                    if let Some(tid) = filter.tenant_id.as_deref().filter(|s| !s.is_empty())
-                        && e.tenant_id.as_deref() != Some(tid)
-                    {
-                        continue;
-                    }
-                    if let Some(eid) = filter.external_id.as_deref().filter(|s| !s.is_empty())
-                        && e.external_id.as_deref() != Some(eid)
+            if let Ok(shard) = shard.read() {
+                for e in shard.entries.values() {
+                    if region.is_some_and(|value| value != e.region)
+                        || running.is_some_and(|value| value != e.running)
+                        || engine.is_some_and(|value| value != e.engine)
+                        || node.is_some_and(|value| Some(value) != e.node_id.as_deref())
+                        || tenant.is_some_and(|value| Some(value) != e.tenant_id.as_deref())
+                        || external.is_some_and(|value| Some(value) != e.external_id.as_deref())
                     {
                         continue;
                     }
@@ -572,41 +601,42 @@ impl ShardedStreamRegistry {
                     {
                         continue;
                     }
-                    total += 1;
-                    if e.running {
-                        running_total += 1;
-                    }
-                    if e.persisted {
-                        persisted_items.push(e.clone());
-                    } else if cluster_heap.len() < take_end {
-                        cluster_heap.push(ByIdMax(e.clone()));
-                    } else if let Some(top) = cluster_heap.peek()
-                        && e.id < top.0.id
+                    result.total += 1;
+                    result.running_total += usize::from(e.running);
+                    if limit == 0
+                        || cutoff
+                            .as_ref()
+                            .is_some_and(|last| stream_order(e, last).is_gt())
                     {
-                        cluster_heap.pop();
-                        cluster_heap.push(ByIdMax(e.clone()));
+                        continue;
+                    }
+                    matches.push(Arc::clone(e));
+                    // For early pages, prune in batches and ignore later rows beyond
+                    // the current upper bound. A deep page only partitions at the end.
+                    if matches.len() == end.saturating_mul(2) {
+                        let (_, last, _) = matches.select_nth_unstable_by(end - 1, stream_order);
+                        cutoff = Some(Arc::clone(last));
+                        matches.truncate(end);
                     }
                 }
             }
         }
-
-        persisted_items.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
-        let mut cluster_items: Vec<StreamEntry> = cluster_heap.into_iter().map(|w| w.0).collect();
-        cluster_items.sort_by(|a, b| a.id.cmp(&b.id));
-
-        let items = persisted_items
-            .into_iter()
-            .chain(cluster_items)
-            .skip(skip)
-            .take(page_size)
-            .collect::<Vec<_>>();
-        StreamPage {
-            items,
-            total,
-            running_total,
-            page,
-            page_size,
+        if skip >= matches.len() {
+            return;
         }
+        // Partition at both page boundaries. Only sort and deep-copy returned rows.
+        if skip > 0 {
+            matches.select_nth_unstable_by(skip, stream_order);
+        }
+        let window = &mut matches[skip..];
+        let len = limit.min(window.len());
+        if len < window.len() {
+            window.select_nth_unstable_by(len, stream_order);
+        }
+        window[..len].sort_unstable_by(stream_order);
+        result
+            .items
+            .extend(window[..len].iter().map(|e| e.as_ref().clone()));
     }
 
     pub fn from_db_value(v: &Value) -> Option<StreamEntry> {
@@ -778,6 +808,83 @@ mod tests {
             migrated > 4_000 && migrated < 9_000,
             "consistent hash churn should be ~1/16, got {migrated}"
         );
+    }
+
+    #[test]
+    fn pages_span_registries_without_skips_or_duplicates() {
+        let real = ShardedStreamRegistry::new();
+        let sim = ShardedStreamRegistry::new();
+        let entry = |id: &str, created: u64| {
+            ShardedStreamRegistry::from_db_value(&json!({
+                "id": id, "created": created, "running": true, "region": "east"
+            }))
+            .unwrap()
+        };
+        real.batch_upsert(vec![entry("b", 5), entry("a", 5), entry("z", 7)]);
+        sim.batch_upsert_non_persisted(vec![
+            entry("4", 1),
+            entry("2", 3),
+            entry("3", 9),
+            entry("1", 0),
+            StreamEntry {
+                region: "west".into(),
+                ..entry("0", 0)
+            },
+        ]);
+        sim.set_running("3", false, None);
+        let filter = StreamFilter {
+            region: Some("east".into()),
+            ..Default::default()
+        };
+        for (i, expected) in [
+            vec!["z", "a"],
+            vec!["b", "1"],
+            vec!["2", "3"],
+            vec!["4"],
+            vec![],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut page = real.page(&filter, i + 1, 2);
+            sim.append_page(&filter, &mut page);
+            assert_eq!((page.total, page.running_total), (7, 6));
+            let ids: Vec<_> = page.items.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, expected);
+        }
+    }
+
+    #[test]
+    fn cached_stats_follow_writes_across_registry_clones() {
+        let reg = ShardedStreamRegistry::new();
+        let writer = reg.clone();
+        let entry = ShardedStreamRegistry::from_db_value(&json!({
+            "id": "a", "running": true, "fps": 1.25, "region": "east"
+        }))
+        .unwrap();
+        assert_eq!(reg.stats().total_streams, 0);
+        writer.upsert(entry.clone());
+        assert_eq!(reg.stats().by_node["unassigned"], 1);
+        writer.set_running("a", false, None);
+        assert_eq!(reg.stats().real_running_streams, 0);
+        writer.batch_upsert_non_persisted(vec![StreamEntry {
+            id: "b".into(),
+            ..entry.clone()
+        }]);
+        assert_eq!(reg.stats().by_region["east"], 2);
+        let ring = ConsistentHashRing::build(&[("n".into(), 32)]);
+        writer.rebalance(&ring);
+        assert_eq!(reg.stats().by_node["n"], 1);
+        writer.batch_set_running(Some(&["b".into()]), false, &ring);
+        assert!(reg.stats().by_node.is_empty());
+        writer.batch_set_running(None, true, &ring);
+        assert_eq!(reg.stats().aggregate_fps, 1.3);
+        writer.batch_upsert(vec![entry]);
+        assert_eq!(reg.stats().aggregate_fps, 2.5);
+        writer.clear_non_persisted();
+        assert_eq!(reg.stats().simulated_streams, 0);
+        writer.remove("a");
+        assert_eq!(reg.stats().total_streams, 0);
     }
 
     #[test]
