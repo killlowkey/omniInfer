@@ -11,9 +11,10 @@ import socket
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
+from dataclasses import dataclass
 from importlib.metadata import entry_points
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
@@ -1046,6 +1047,166 @@ def _select_ort_providers(device: str, available: list[str]) -> list[str]:
     raise ValueError(f"unsupported device: {device}")
 
 
+@dataclass(frozen=True)
+class _SharedOrtEntry:
+    session: Any
+    active_providers: tuple[str, ...]
+    embedded_names: dict[int, str]
+    input_type: str
+    input_name: str
+    input_h: int
+    input_w: int
+    batch_dim: Any
+    input_shape: tuple[int, ...]
+    actual_precision: str
+
+
+_SHARED_ORT_LOCK = Lock()
+_SHARED_ORT_SESSIONS: OrderedDict[
+    tuple[str, int, int, tuple[str, ...]], _SharedOrtEntry
+] = OrderedDict()
+_SHARED_ORT_BUILD_LOCKS: dict[tuple[str, int, int, tuple[str, ...]], Lock] = {}
+_SHARED_ORT_MAX = 8
+
+
+def clear_shared_onnx_sessions(path: Path | None = None) -> None:
+    """Evicts cached shared ONNX Runtime sessions (all, or matching a specific weight path)."""
+    target = str(path.resolve()) if path is not None else None
+    with _SHARED_ORT_LOCK:
+        if target is None:
+            _SHARED_ORT_SESSIONS.clear()
+            return
+        for key in [k for k in _SHARED_ORT_SESSIONS if k[0] == target]:
+            _SHARED_ORT_SESSIONS.pop(key, None)
+
+
+def get_cached_onnx_weight_meta(path: Path) -> tuple[dict[int, str], list[int]] | None:
+    """Returns cached (embedded_names, input_shape) if an ONNX session for `path` is already loaded."""
+    try:
+        resolved = str(path.resolve())
+        stat = path.stat()
+    except OSError:
+        return None
+    with _SHARED_ORT_LOCK:
+        for (p, mtime_ns, size, _), entry in _SHARED_ORT_SESSIONS.items():
+            if p == resolved and mtime_ns == stat.st_mtime_ns and size == stat.st_size:
+                return dict(entry.embedded_names), list(entry.input_shape)
+    return None
+
+
+def _build_shared_ort_entry(
+    model_path: Path, providers: list[str]
+) -> _SharedOrtEntry:
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.enable_mem_pattern = True
+    opts.enable_cpu_mem_arena = True
+    if providers and providers[0] == "CPUExecutionProvider":
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.inter_op_num_threads = 1
+        raw_threads = os.getenv("OMNI_ORT_INTRA_THREADS", "").strip()
+        if raw_threads.isdigit() and int(raw_threads) > 0:
+            opts.intra_op_num_threads = int(raw_threads)
+        else:
+            cpu_n = os.cpu_count() or 4
+            raw_workers = os.getenv("OMNI_INFER_WORKERS", "").strip()
+            infer_workers = (
+                int(raw_workers)
+                if raw_workers.isdigit() and int(raw_workers) > 0
+                else max(1, min(4, cpu_n // 4))
+            )
+            opts.intra_op_num_threads = max(1, min(8, cpu_n // max(1, infer_workers)))
+        raw_spin = os.getenv("OMNI_ORT_ALLOW_SPINNING", "").strip()
+        if raw_spin in ("0", "1"):
+            opts.add_session_config_entry("session.intra_op.allow_spinning", raw_spin)
+            opts.add_session_config_entry("session.inter_op.allow_spinning", raw_spin)
+    session: Any = ort.InferenceSession(
+        str(model_path), sess_options=opts, providers=providers
+    )
+    active_providers = tuple(session.get_providers())
+    meta_map = session.get_modelmeta().custom_metadata_map
+    embedded_names = _parse_embedded_names(meta_map.get("names"))
+    inp_meta = session.get_inputs()[0]
+    inp_type = str(getattr(inp_meta, "type", "")).lower()
+    input_name = str(inp_meta.name)
+    shape = list(inp_meta.shape)
+    if len(shape) != 4:
+        raise ValueError(
+            f"unsupported ONNX input shape (expected 4D NCHW): {tuple(shape)}"
+        )
+    input_h = shape[2] if isinstance(shape[2], int) and shape[2] > 0 else 640
+    input_w = shape[3] if isinstance(shape[3], int) and shape[3] > 0 else 640
+    batch_dim: Any = shape[0]
+    input_shape = tuple(d if isinstance(d, int) else -1 for d in shape)
+    if "float16" in inp_type:
+        actual_precision = "fp16"
+    elif "int8" in inp_type or "uint8" in inp_type:
+        actual_precision = "int8"
+    else:
+        actual_precision = "fp32"
+    # Warm up once per shared session so every consumer avoids first-inference JIT/arena stalls.
+    try:
+        batch_n = batch_dim if isinstance(batch_dim, int) and batch_dim > 0 else 1
+        if "uint8" in inp_type:
+            dtype: Any = np.uint8
+        elif "float16" in inp_type:
+            dtype = np.float16
+        else:
+            dtype = np.float32
+        dummy = np.zeros((batch_n, 3, input_h, input_w), dtype=dtype)
+        session.run(None, {input_name: dummy})
+    except Exception as exc:  # noqa: BLE001 - warmup is best-effort
+        logging.getLogger(__name__).debug(
+            "ONNX warmup skipped (%s): %s", type(exc).__name__, exc
+        )
+    return _SharedOrtEntry(
+        session=session,
+        active_providers=active_providers,
+        embedded_names=embedded_names,
+        input_type=inp_type,
+        input_name=input_name,
+        input_h=input_h,
+        input_w=input_w,
+        batch_dim=batch_dim,
+        input_shape=input_shape,
+        actual_precision=actual_precision,
+    )
+
+
+def _get_or_create_shared_ort_entry(
+    model_path: Path, providers: list[str]
+) -> _SharedOrtEntry:
+    resolved = str(model_path.resolve())
+    stat = model_path.stat()
+    cache_key = (resolved, stat.st_mtime_ns, stat.st_size, tuple(providers))
+    with _SHARED_ORT_LOCK:
+        hit = _SHARED_ORT_SESSIONS.get(cache_key)
+        if hit is not None:
+            _SHARED_ORT_SESSIONS.move_to_end(cache_key)
+            return hit
+        build_lock = _SHARED_ORT_BUILD_LOCKS.get(cache_key)
+        if build_lock is None:
+            build_lock = Lock()
+            _SHARED_ORT_BUILD_LOCKS[cache_key] = build_lock
+
+    with build_lock:
+        with _SHARED_ORT_LOCK:
+            hit = _SHARED_ORT_SESSIONS.get(cache_key)
+            if hit is not None:
+                _SHARED_ORT_SESSIONS.move_to_end(cache_key)
+                return hit
+        built = _build_shared_ort_entry(model_path, providers)
+        with _SHARED_ORT_LOCK:
+            _SHARED_ORT_SESSIONS[cache_key] = built
+            _SHARED_ORT_SESSIONS.move_to_end(cache_key)
+            while len(_SHARED_ORT_SESSIONS) > _SHARED_ORT_MAX:
+                _SHARED_ORT_SESSIONS.popitem(last=False)
+            _SHARED_ORT_BUILD_LOCKS.pop(cache_key, None)
+        return built
+
+
 class OnnxEngine(InferenceEngine):
     def __init__(self, spec: AlgorithmSpec, path_override: Path | None = None):
         super().__init__(spec)
@@ -1054,51 +1215,17 @@ class OnnxEngine(InferenceEngine):
 
         available = ort.get_available_providers()
         providers = _select_ort_providers(spec.device or "auto", available)
-        opts = ort.SessionOptions()
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        opts.enable_mem_pattern = True
-        opts.enable_cpu_mem_arena = True
-        if providers and providers[0] == "CPUExecutionProvider":
-            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            opts.inter_op_num_threads = 1
-            raw_threads = os.getenv("OMNI_ORT_INTRA_THREADS", "").strip()
-            if raw_threads.isdigit() and int(raw_threads) > 0:
-                opts.intra_op_num_threads = int(raw_threads)
-            else:
-                cpu_n = os.cpu_count() or 4
-                raw_workers = os.getenv("OMNI_INFER_WORKERS", "").strip()
-                infer_workers = (
-                    int(raw_workers)
-                    if raw_workers.isdigit() and int(raw_workers) > 0
-                    else max(1, min(4, cpu_n // 4))
-                )
-                opts.intra_op_num_threads = max(
-                    1, min(8, cpu_n // max(1, infer_workers))
-                )
-            raw_spin = os.getenv("OMNI_ORT_ALLOW_SPINNING", "").strip()
-            if raw_spin in ("0", "1"):
-                opts.add_session_config_entry("session.intra_op.allow_spinning", raw_spin)
-                opts.add_session_config_entry("session.inter_op.allow_spinning", raw_spin)
-        self.session: Any = ort.InferenceSession(
-            str(model_path), sess_options=opts, providers=providers
-        )
-        self.active_providers = list(self.session.get_providers())
-        meta_map = self.session.get_modelmeta().custom_metadata_map
-        self.embedded_names = _parse_embedded_names(meta_map.get("names"))
-        inp_meta = self.session.get_inputs()[0]
-        inp_type = str(getattr(inp_meta, "type", "")).lower()
-        self._input_type = inp_type
-        self._input_name: str = str(inp_meta.name)
-        self._input_h, self._input_w = self._input_hw(inp_meta)
-        self._batch_dim: Any = inp_meta.shape[0]
-        if "float16" in inp_type:
-            self.actual_precision = "fp16"
-        elif "int8" in inp_type or "uint8" in inp_type:
-            self.actual_precision = "int8"
-        else:
-            self.actual_precision = "fp32"
+        entry = _get_or_create_shared_ort_entry(model_path, providers)
+        self.session: Any = entry.session
+        self.active_providers = list(entry.active_providers)
+        self.embedded_names = dict(entry.embedded_names)
+        self._input_type = entry.input_type
+        self._input_name: str = entry.input_name
+        self._input_h = entry.input_h
+        self._input_w = entry.input_w
+        self._batch_dim: Any = entry.batch_dim
+        self.actual_precision = entry.actual_precision
         self.lock = RLock()
-        self._warmup()
 
     def _warmup(self) -> None:
         if self.session is None:
@@ -2123,5 +2250,6 @@ class Registry:
             for _, eng in self.cache.values():
                 engines.append(eng)
             self.cache.clear()
+        clear_shared_onnx_sessions()
         for eng in engines:
             eng.close()

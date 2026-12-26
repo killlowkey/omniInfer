@@ -892,3 +892,48 @@ async def test_openai_adapter_downscales_images_off_event_loop(monkeypatch):
     out = [obj async for obj in adapter(spec).generate(c)]
     assert out[0]["text"] == "ok"
     assert "_downscale_messages_images" in offloaded
+
+
+def test_shared_onnx_session_cache_and_hal_devices_ttl(tmp_path, monkeypatch):
+    from omni_worker import hal
+    from omni_worker.engines import (
+        clear_shared_onnx_sessions,
+        get_cached_onnx_weight_meta,
+    )
+
+    monkeypatch.setenv("OMNI_WEIGHTS_DIR", str(tmp_path))
+    model_path = tmp_path / "shared_test.onnx"
+    _make_dummy_yolo_onnx(model_path, dtype=T.FLOAT, hw=(32, 32))
+    clear_shared_onnx_sessions()
+
+    s1 = AlgorithmSpec(id="alg_a", name="A", engine="onnx", path=str(model_path))
+    s2 = AlgorithmSpec(id="alg_b", name="B", engine="onnx", path=str(model_path))
+    eng1 = OnnxEngine(s1)
+    eng2 = OnnxEngine(s2)
+    assert eng1.session is eng2.session
+
+    meta = get_cached_onnx_weight_meta(model_path)
+    assert meta is not None
+    assert meta[1] == [1, 3, 32, 32]
+
+    clear_shared_onnx_sessions(model_path)
+    assert get_cached_onnx_weight_meta(model_path) is None
+
+    calls = 0
+
+    def fake_probe():
+        nonlocal calls
+        calls += 1
+        return [{"kind": "cpu", "name": "mock", "free_mb": 100, "total_mb": 200}]
+
+    monkeypatch.setattr(hal, "detectors", [fake_probe])
+    hal.clear_devices_cache()
+    d1 = hal.devices()
+    d2 = hal.devices()
+    assert calls == 1
+    assert d1 == d2
+    d1[0]["name"] = "mutated"
+    assert hal.devices()[0]["name"] == "mock"
+    hal.devices(force=True)
+    assert calls == 2
+    hal.clear_devices_cache()

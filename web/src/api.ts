@@ -793,13 +793,31 @@ export class ApiError extends Error {
   }
 }
 
-export async function request<T>(
+type InflightGet = {
+  promise: Promise<unknown>
+  controller: AbortController
+  activeCallers: number
+}
+
+const inflightGets = new Map<string, InflightGet>()
+
+function makeAbortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('The operation was aborted.', 'AbortError')
+  }
+  const err = new Error('The operation was aborted.')
+  err.name = 'AbortError'
+  return err
+}
+
+async function fetchJson<T>(
   path: string,
-  body?: unknown,
-  signal?: AbortSignal,
-  method = body === undefined ? 'GET' : 'POST',
+  url: string,
+  body: unknown,
+  signal: AbortSignal | undefined,
+  method: string,
 ): Promise<T> {
-  const response = await fetch(path.startsWith('/') ? path : '/api/v1/' + path, {
+  const response = await fetch(url, {
     signal,
     method,
     credentials: 'same-origin',
@@ -833,6 +851,70 @@ export async function request<T>(
     )
   }
   return JSON.parse(text)
+}
+
+export async function request<T>(
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+  method = body === undefined ? 'GET' : 'POST',
+): Promise<T> {
+  const url = path.startsWith('/') ? path : '/api/v1/' + path
+  if (method !== 'GET' || body !== undefined) {
+    return fetchJson<T>(path, url, body, signal, method)
+  }
+  if (signal?.aborted) {
+    throw makeAbortError()
+  }
+  let entry = inflightGets.get(url)
+  if (!entry) {
+    const controller = new AbortController()
+    const promise = fetchJson<T>(path, url, undefined, controller.signal, 'GET').finally(() => {
+      if (inflightGets.get(url)?.controller === controller) {
+        inflightGets.delete(url)
+      }
+    })
+    entry = { promise, controller, activeCallers: 0 }
+    inflightGets.set(url, entry)
+  }
+  entry.activeCallers += 1
+  if (!signal) {
+    try {
+      return (await entry.promise) as T
+    } finally {
+      entry.activeCallers = Math.max(0, entry.activeCallers - 1)
+    }
+  }
+  const shared = entry
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      shared.activeCallers = Math.max(0, shared.activeCallers - 1)
+      if (shared.activeCallers === 0) {
+        shared.controller.abort()
+      }
+      reject(makeAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    shared.promise.then(
+      (val) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        shared.activeCallers = Math.max(0, shared.activeCallers - 1)
+        resolve(val as T)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        shared.activeCallers = Math.max(0, shared.activeCallers - 1)
+        reject(err)
+      },
+    )
+  })
 }
 
 export function getAuthMe(signal?: AbortSignal) {

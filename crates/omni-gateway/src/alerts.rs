@@ -528,12 +528,12 @@ fn build_alert_search_text(alert: &Value) -> String {
 
 /// Bounded in-memory cache of pre-normalized alert search texts & local vectors.
 /// Avoids rebuilding strings for thousands of alerts on every search request.
+/// Values are stored behind `Arc` so concurrent readers share entries without deep cloning.
 #[derive(Default)]
 pub(crate) struct AlertTextCache {
-    entries: HashMap<String, CachedAlertText>,
+    entries: HashMap<String, Arc<CachedAlertText>>,
 }
 
-#[derive(Clone)]
 struct CachedAlertText {
     scene: String,
     norm_scene: String,
@@ -543,6 +543,24 @@ struct CachedAlertText {
     visual_tokens: Vec<String>,
 }
 
+fn build_cached_alert_text(alert: &Value) -> Arc<CachedAlertText> {
+    let scene = build_alert_scene_text(alert);
+    let full = build_alert_search_text(alert);
+    let norm_scene = normalize_semantic_text(&scene);
+    let norm_full = normalize_semantic_text(&full);
+    let scene_vec = omni_kb::local_vector(&norm_scene);
+    let has_visual_index = has_any_visual_tags(alert);
+    let visual_tokens = collect_visual_feature_tokens(alert);
+    Arc::new(CachedAlertText {
+        scene,
+        norm_scene,
+        norm_full,
+        scene_vec,
+        has_visual_index,
+        visual_tokens,
+    })
+}
+
 impl AlertTextCache {
     const MAX_ENTRIES: usize = 6000;
 
@@ -550,37 +568,128 @@ impl AlertTextCache {
         self.entries.remove(alert_id);
     }
 
-    fn get_or_build(&mut self, alert_id: &str, alert: &Value) -> CachedAlertText {
-        if let Some(hit) = self.entries.get(alert_id) {
-            return hit.clone();
+    fn get(&self, alert_id: &str) -> Option<Arc<CachedAlertText>> {
+        self.entries.get(alert_id).cloned()
+    }
+
+    fn insert_batch(&mut self, built: Vec<(String, Arc<CachedAlertText>)>) {
+        if built.is_empty() {
+            return;
         }
-        let scene = build_alert_scene_text(alert);
-        let full = build_alert_search_text(alert);
-        let norm_scene = normalize_semantic_text(&scene);
-        let norm_full = normalize_semantic_text(&full);
-        let scene_vec = omni_kb::local_vector(&norm_scene);
-        let has_visual_index = has_any_visual_tags(alert);
-        let visual_tokens = collect_visual_feature_tokens(alert);
-        let built = CachedAlertText {
-            scene,
-            norm_scene,
-            norm_full,
-            scene_vec,
-            has_visual_index,
-            visual_tokens,
-        };
-        if self.entries.len() >= Self::MAX_ENTRIES {
+        if self.entries.len().saturating_add(built.len()) > Self::MAX_ENTRIES {
             self.entries.clear();
         }
-        self.entries.insert(alert_id.to_owned(), built.clone());
-        built
+        for (aid, entry) in built {
+            self.entries.insert(aid, entry);
+        }
+    }
+}
+
+/// Resolves cached alert texts in batch with minimal lock hold time:
+/// 1) Shared read lock copies cheap `Arc` pointers for cache hits.
+/// 2) Cache misses are computed completely outside any lock.
+/// 3) Brief write lock inserts only the newly built misses.
+fn resolve_alert_text_batch<'a>(
+    cache: &RwLock<AlertTextCache>,
+    items: impl IntoIterator<Item = (&'a str, &'a Value)>,
+) -> HashMap<String, Arc<CachedAlertText>> {
+    let items: Vec<(&str, &Value)> = items.into_iter().collect();
+    let mut resolved: HashMap<String, Arc<CachedAlertText>> = HashMap::with_capacity(items.len());
+    let mut misses: Vec<(&str, &Value)> = Vec::new();
+    {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        for &(aid, alert) in &items {
+            if let Some(hit) = guard.get(aid) {
+                resolved.insert(aid.to_owned(), hit);
+            } else {
+                misses.push((aid, alert));
+            }
+        }
+    }
+    if !misses.is_empty() {
+        let mut to_insert: Vec<(String, Arc<CachedAlertText>)> = Vec::with_capacity(misses.len());
+        for (aid, alert) in misses {
+            let entry = build_cached_alert_text(alert);
+            resolved.insert(aid.to_owned(), entry.clone());
+            to_insert.push((aid.to_owned(), entry));
+        }
+        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert_batch(to_insert);
+    }
+    resolved
+}
+
+struct ForegroundLlmGuard {
+    counter: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl ForegroundLlmGuard {
+    fn enter(app: &App) -> Self {
+        app.foreground_llm_inflight.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter: app.foreground_llm_inflight.clone(),
+            notify: app.foreground_llm_notify.clone(),
+        }
+    }
+}
+
+impl Drop for ForegroundLlmGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+struct VlmBackfillGuard {
+    inflight: Arc<Mutex<HashSet<String>>>,
+    alert_id: String,
+}
+
+impl VlmBackfillGuard {
+    fn try_enter(app: &App, alert_id: &str) -> Option<Self> {
+        let mut guard = app
+            .vlm_backfill_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(alert_id.to_owned()) {
+            return None;
+        }
+        Some(Self {
+            inflight: app.vlm_backfill_inflight.clone(),
+            alert_id: alert_id.to_owned(),
+        })
+    }
+}
+
+impl Drop for VlmBackfillGuard {
+    fn drop(&mut self) {
+        let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.alert_id);
     }
 }
 
 impl App {
     pub(crate) fn invalidate_alert_text_cache(&self, alert_id: &str) {
-        if let Ok(mut cache) = self.alert_text_cache.lock() {
+        if let Ok(mut cache) = self.alert_text_cache.write() {
             cache.invalidate(alert_id);
+        }
+    }
+
+    async fn wait_for_foreground_llm(&self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.foreground_llm_inflight.load(Ordering::Acquire) > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let notified = self.foreground_llm_notify.notified();
+            if self.foreground_llm_inflight.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                break;
+            }
         }
     }
 
@@ -602,17 +711,26 @@ impl App {
     /// Calls worker `POST /vision/describe` on the saved `full.jpg` for one alert,
     /// merges existing `vlm_review.scene_tags`, persists `visual_index`, and re-indexes KB.
     pub(crate) async fn describe_and_update_alert(&self, alert_id: &str) -> Result<bool, anyhow::Error> {
-        let bytes = match self.artifacts.read_evidence_bytes(alert_id, "full.jpg") {
-            Ok(b) if !b.is_empty() => b,
-            _ => return Ok(false),
-        };
-        if self.db.get("alerts", alert_id).is_err() {
+        let app_read = self.clone();
+        let aid_read = alert_id.to_owned();
+        let b64_opt = tokio::task::spawn_blocking(move || -> Option<String> {
+            let bytes = match app_read.artifacts.read_evidence_bytes(&aid_read, "full.jpg") {
+                Ok(b) if !b.is_empty() => b,
+                _ => return None,
+            };
+            if app_read.db.get("alerts", &aid_read).is_err() {
+                return None;
+            }
+            Some(artifacts::encode_base64(&bytes))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("describe read task failed: {e}"))?;
+        let Some(b64) = b64_opt else {
             return Ok(false);
-        }
+        };
         // Intentionally send ONLY `image` (never plugin-filtered `small_model.detections` like
         // `no_helmet`/`no_vest` or class-restricted subsets) so the worker runs full COCO 80-class
         // detection and extracts complete person clothing colors & handheld objects.
-        let b64 = artifacts::encode_base64(&bytes);
         let payload = json!({ "image": b64 });
         let resp = self
             .call_with_timeout(
@@ -625,37 +743,43 @@ impl App {
         let Some(mut vi) = normalize_visual_index(&resp) else {
             anyhow::bail!("worker /vision/describe returned non-object payload");
         };
-        // Re-read latest alert to avoid clobbering concurrent human triage or VLM caption updates.
-        let mut alert = self.db.get("alerts", alert_id)?;
-        let prev_vlm_cap = extract_str(&alert["visual_index"], "vlm_caption").map(str::to_owned);
-        let prev_vlm_indexed = alert["visual_index"]["vlm_indexed"].as_bool() == Some(true);
-        let prev_vlm_version = alert["visual_index"]["vlm_caption_version"].as_u64();
-        let mut merged_tags: Vec<String> = Vec::new();
-        if let Some(existing_tags) = alert["visual_index"]["tags"].as_array() {
-            for t in existing_tags.iter().filter_map(Value::as_str) {
-                push_unique_str(&mut merged_tags, t);
+        let app_write = self.clone();
+        let aid_write = alert_id.to_owned();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            // Re-read latest alert to avoid clobbering concurrent human triage or VLM caption updates.
+            let mut alert = app_write.db.get("alerts", &aid_write)?;
+            let prev_vlm_cap = extract_str(&alert["visual_index"], "vlm_caption").map(str::to_owned);
+            let prev_vlm_indexed = alert["visual_index"]["vlm_indexed"].as_bool() == Some(true);
+            let prev_vlm_version = alert["visual_index"]["vlm_caption_version"].as_u64();
+            let mut merged_tags: Vec<String> = Vec::new();
+            if let Some(existing_tags) = alert["visual_index"]["tags"].as_array() {
+                for t in existing_tags.iter().filter_map(Value::as_str) {
+                    push_unique_str(&mut merged_tags, t);
+                }
             }
-        }
-        let scene_tags = flows::normalize_scene_tags(alert["vlm_review"].get("scene_tags"));
-        if !scene_tags.is_empty() {
-            merge_scene_tags_into_visual_index(&mut vi, &scene_tags);
-        }
-        if !merged_tags.is_empty() {
-            merge_scene_tags_into_visual_index(&mut vi, &merged_tags);
-        }
-        if let Some(vcap) = prev_vlm_cap {
-            vi["vlm_caption"] = json!(vcap);
-        }
-        if prev_vlm_indexed {
-            vi["vlm_indexed"] = json!(true);
-        }
-        if let Some(ver) = prev_vlm_version {
-            vi["vlm_caption_version"] = json!(ver);
-        }
-        alert["visual_index"] = vi;
-        self.db.put("alerts", &alert)?;
-        self.index_alert_record(&alert)?;
-        Ok(true)
+            let scene_tags = flows::normalize_scene_tags(alert["vlm_review"].get("scene_tags"));
+            if !scene_tags.is_empty() {
+                merge_scene_tags_into_visual_index(&mut vi, &scene_tags);
+            }
+            if !merged_tags.is_empty() {
+                merge_scene_tags_into_visual_index(&mut vi, &merged_tags);
+            }
+            if let Some(vcap) = prev_vlm_cap {
+                vi["vlm_caption"] = json!(vcap);
+            }
+            if prev_vlm_indexed {
+                vi["vlm_indexed"] = json!(true);
+            }
+            if let Some(ver) = prev_vlm_version {
+                vi["vlm_caption_version"] = json!(ver);
+            }
+            alert["visual_index"] = vi;
+            app_write.db.put("alerts", &alert)?;
+            app_write.index_alert_record(&alert)?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("describe write task failed: {e}"))?
     }
 
     fn pick_real_vlm_model(&self) -> Option<String> {
@@ -688,22 +812,45 @@ impl App {
         &self,
         alert_id: &str,
     ) -> Result<bool, anyhow::Error> {
+        self.describe_alert_with_vlm_inner(alert_id, false).await
+    }
+
+    pub(crate) async fn describe_alert_with_vlm_inner(
+        &self,
+        alert_id: &str,
+        force: bool,
+    ) -> Result<bool, anyhow::Error> {
+        let Some(_inflight_guard) = VlmBackfillGuard::try_enter(self, alert_id) else {
+            return Ok(false);
+        };
         let Some(model_id) = self.pick_real_vlm_model() else {
             return Ok(false);
         };
-        let bytes = match self.artifacts.read_evidence_bytes(alert_id, "full.jpg") {
-            Ok(b) if !b.is_empty() => b,
-            _ => return Ok(false),
-        };
-        if self.db.get("alerts", alert_id).is_err() {
+        let app_read = self.clone();
+        let aid_read = alert_id.to_owned();
+        let b64_opt = tokio::task::spawn_blocking(move || -> Option<String> {
+            let alert = app_read.db.get("alerts", &aid_read).ok()?;
+            if !force && has_current_vlm_caption(&alert) {
+                return None;
+            }
+            let bytes = match app_read.artifacts.read_evidence_bytes(&aid_read, "full.jpg") {
+                Ok(b) if !b.is_empty() => b,
+                _ => return None,
+            };
+            Some(artifacts::encode_base64(&bytes))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("vlm describe read task failed: {e}"))?;
+        let Some(b64) = b64_opt else {
             return Ok(false);
-        }
+        };
+        // Yield to interactive foreground search reranks so background captioning never starves search latency.
+        self.wait_for_foreground_llm().await;
         let _permit = self
             .vlm_semaphore
             .acquire()
             .await
             .map_err(|_| anyhow::anyhow!("vlm semaphore closed"))?;
-        let b64 = artifacts::encode_base64(&bytes);
         let data_url = format!("data:image/jpeg;base64,{b64}");
         let prompt = "客观描述这张监控画面，禁止编造未看到的物体。用简洁中文填写JSON：scene(环境位置)、people(仅描述画面里实际看到的人：性别与发型特征、上衣和下装颜色款式、具体动作；无人填无)、objects(实际可见的关键物品，逗号分隔，不超过6个)。";
         let payload = json!({
@@ -770,37 +917,43 @@ impl App {
             }
         }
 
-        // Re-read latest alert to preserve concurrent triage or local `/vision/describe` fields.
-        let mut alert = self.db.get("alerts", alert_id)?;
-        let mut vi = if alert["visual_index"].is_object() {
-            alert["visual_index"].clone()
-        } else {
-            json!({
-                "objects": [],
-                "object_zh": [],
-                "colors": [],
-                "person_attributes": [],
-                "tags": [],
-                "caption": "",
-            })
-        };
-        let prev_vlm_cap = vi["vlm_caption"].as_str().map(str::to_owned);
-        vi["vlm_caption"] = json!(vlm_caption);
-        vi["vlm_indexed"] = json!(true);
-        vi["vlm_caption_version"] = json!(VLM_CAPTION_VERSION);
-        if vi["caption"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty() || Some(s) == prev_vlm_cap.as_deref())
-        {
-            vi["caption"] = json!(vlm_caption);
-        }
-        if !new_tags.is_empty() {
-            merge_scene_tags_into_visual_index(&mut vi, &new_tags);
-        }
-        alert["visual_index"] = vi;
-        self.db.put("alerts", &alert)?;
-        self.index_alert_record(&alert)?;
-        Ok(true)
+        let app_write = self.clone();
+        let aid_write = alert_id.to_owned();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            // Re-read latest alert to preserve concurrent triage or local `/vision/describe` fields.
+            let mut alert = app_write.db.get("alerts", &aid_write)?;
+            let mut vi = if alert["visual_index"].is_object() {
+                alert["visual_index"].clone()
+            } else {
+                json!({
+                    "objects": [],
+                    "object_zh": [],
+                    "colors": [],
+                    "person_attributes": [],
+                    "tags": [],
+                    "caption": "",
+                })
+            };
+            let prev_vlm_cap = vi["vlm_caption"].as_str().map(str::to_owned);
+            vi["vlm_caption"] = json!(vlm_caption);
+            vi["vlm_indexed"] = json!(true);
+            vi["vlm_caption_version"] = json!(VLM_CAPTION_VERSION);
+            if vi["caption"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty() || Some(s) == prev_vlm_cap.as_deref())
+            {
+                vi["caption"] = json!(vlm_caption);
+            }
+            if !new_tags.is_empty() {
+                merge_scene_tags_into_visual_index(&mut vi, &new_tags);
+            }
+            alert["visual_index"] = vi;
+            app_write.db.put("alerts", &alert)?;
+            app_write.index_alert_record(&alert)?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("vlm describe write task failed: {e}"))?
     }
 
     /// Backfills `visual_index` for historical alerts using bounded worker concurrency.
@@ -809,8 +962,23 @@ impl App {
         let start = Instant::now();
         let cap = limit.clamp(1, 2000);
         let scan_limit = cap.saturating_mul(5).clamp(500, 5000);
-        let alerts = match self.db.list_limit("alerts", scan_limit) {
-            Ok(list) => list,
+        let db = self.db.clone();
+        let alerts = match tokio::task::spawn_blocking(move || db.list_limit("alerts", scan_limit))
+            .await
+        {
+            Ok(Ok(list)) => list,
+            Ok(Err(e)) => {
+                return json!({
+                    "ok": false,
+                    "error": e.to_string(),
+                    "processed": 0,
+                    "updated": 0,
+                    "skipped": 0,
+                    "failed": 0,
+                    "vlm_queued": 0,
+                    "latency_ms": start.elapsed().as_millis() as u64,
+                });
+            }
             Err(e) => {
                 return json!({
                     "ok": false,
@@ -876,19 +1044,32 @@ impl App {
             }
         }
         let vlm_queued = if self.pick_real_vlm_model().is_some() && !vlm_targets.is_empty() {
-            let count = vlm_targets.len();
-            let bg_app = self.clone();
-            tokio::spawn(async move {
-                for aid in vlm_targets {
-                    if let Err(e) = bg_app.describe_alert_with_vlm(&aid).await {
-                        tracing::debug!(
-                            alert_id = %aid,
-                            error = %e,
-                            "background VLM alert caption failed"
-                        );
+            // Skip alerts that already have an active background VLM caption task in flight.
+            let pending_vlm: Vec<String> = {
+                let inflight = self
+                    .vlm_backfill_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                vlm_targets
+                    .into_iter()
+                    .filter(|aid| !inflight.contains(aid))
+                    .collect()
+            };
+            let count = pending_vlm.len();
+            if count > 0 {
+                let bg_app = self.clone();
+                tokio::spawn(async move {
+                    for aid in pending_vlm {
+                        if let Err(e) = bg_app.describe_alert_with_vlm_inner(&aid, force).await {
+                            tracing::debug!(
+                                alert_id = %aid,
+                                error = %e,
+                                "background VLM alert caption failed"
+                            );
+                        }
                     }
-                }
-            });
+                });
+            }
             count
         } else {
             0
@@ -1276,166 +1457,176 @@ impl App {
 }
 
 pub async fn list_alerts(State(app): State<App>, Query(q): Query<HashMap<String, String>>) -> Api {
-    let status = q.get("status").map(|s| s.trim()).filter(|s| !s.is_empty());
-    let triage = q
-        .get("triage_result")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    let stream_id = q
-        .get("stream_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    let pipeline_id = q
-        .get("pipeline_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    let risk_level = q
-        .get("risk_level")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    let tenant_id = q
-        .get("tenant_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    let external_id = q
-        .get("external_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    let keyword = q
-        .get("q")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let page = q
-        .get("page")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1)
-        .max(1);
-    let page_size = q
-        .get("page_size")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(24)
-        .clamp(1, 200);
+    let app_for_blocking = app.clone();
+    let payload = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let status = q.get("status").map(|s| s.trim()).filter(|s| !s.is_empty());
+        let triage = q
+            .get("triage_result")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let stream_id = q
+            .get("stream_id")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let pipeline_id = q
+            .get("pipeline_id")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let risk_level = q
+            .get("risk_level")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let tenant_id = q
+            .get("tenant_id")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let external_id = q
+            .get("external_id")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let keyword = q
+            .get("q")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let page = q
+            .get("page")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let page_size = q
+            .get("page_size")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(24)
+            .clamp(1, 200);
 
-    // Fast path: push all structured filters into indexed SQL and paginate in the database,
-    // avoiding loading thousands of alert JSON bodies on every page change.
-    if keyword.is_none() {
-        let mut filters: Vec<JsonFilter<'_>> = Vec::new();
-        if let Some(st) = status {
-            filters.push(JsonFilter::Eq {
-                field: "status",
-                value: st,
-            });
+        // Fast path: push all structured filters into indexed SQL and paginate in the database,
+        // avoiding loading thousands of alert JSON bodies on every page change.
+        if keyword.is_none() {
+            let mut filters: Vec<JsonFilter<'_>> = Vec::new();
+            if let Some(st) = status {
+                filters.push(JsonFilter::Eq {
+                    field: "status",
+                    value: st,
+                });
+            }
+            if let Some(tr) = triage {
+                filters.push(JsonFilter::Eq {
+                    field: "triage_result",
+                    value: tr,
+                });
+            }
+            if let Some(sid) = stream_id {
+                filters.push(JsonFilter::Eq {
+                    field: "stream_id",
+                    value: sid,
+                });
+            }
+            if let Some(pid) = pipeline_id {
+                filters.push(JsonFilter::Eq {
+                    field: "pipeline_id",
+                    value: pid,
+                });
+            }
+            if let Some(rl) = risk_level {
+                filters.push(JsonFilter::Eq {
+                    field: "risk_level",
+                    value: rl,
+                });
+            }
+            if let Some(tid) = tenant_id {
+                filters.push(JsonFilter::Eq {
+                    field: "tenant_id",
+                    value: tid,
+                });
+            }
+            let ext_pairs =
+                external_id.map(|eid| [("external_id", eid), ("stream_external_id", eid)]);
+            if let Some(ref pairs) = ext_pairs {
+                filters.push(JsonFilter::OrEq { pairs });
+            }
+            let offset = (page - 1).saturating_mul(page_size);
+            let (mut items, total) =
+                app_for_blocking
+                    .db
+                    .query_page("alerts", &filters, page_size, offset)?;
+            for item in &mut items {
+                app_for_blocking.enrich_alert_evidence(item, None);
+            }
+            return Ok(json!({
+                "items": items,
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+            }));
         }
-        if let Some(tr) = triage {
-            filters.push(JsonFilter::Eq {
-                field: "triage_result",
-                value: tr,
-            });
-        }
-        if let Some(sid) = stream_id {
-            filters.push(JsonFilter::Eq {
-                field: "stream_id",
-                value: sid,
-            });
-        }
-        if let Some(pid) = pipeline_id {
-            filters.push(JsonFilter::Eq {
-                field: "pipeline_id",
-                value: pid,
-            });
-        }
-        if let Some(rl) = risk_level {
-            filters.push(JsonFilter::Eq {
-                field: "risk_level",
-                value: rl,
-            });
-        }
-        if let Some(tid) = tenant_id {
-            filters.push(JsonFilter::Eq {
-                field: "tenant_id",
-                value: tid,
-            });
-        }
-        let ext_pairs = external_id.map(|eid| [("external_id", eid), ("stream_external_id", eid)]);
-        if let Some(ref pairs) = ext_pairs {
-            filters.push(JsonFilter::OrEq { pairs });
-        }
+
+        let all = app_for_blocking.db.list_limit("alerts", 5000)?;
+        let filtered: Vec<Value> = all
+            .into_iter()
+            .filter(|a| {
+                if let Some(st) = status
+                    && a["status"].as_str() != Some(st)
+                {
+                    return false;
+                }
+                if let Some(tr) = triage
+                    && a["triage_result"].as_str() != Some(tr)
+                {
+                    return false;
+                }
+                if let Some(sid) = stream_id
+                    && a["stream_id"].as_str() != Some(sid)
+                {
+                    return false;
+                }
+                if let Some(pid) = pipeline_id
+                    && a["pipeline_id"].as_str() != Some(pid)
+                {
+                    return false;
+                }
+                if let Some(rl) = risk_level
+                    && a["risk_level"].as_str() != Some(rl)
+                {
+                    return false;
+                }
+                if let Some(tid) = tenant_id
+                    && a["tenant_id"].as_str() != Some(tid)
+                {
+                    return false;
+                }
+                if let Some(eid) = external_id
+                    && a["external_id"].as_str() != Some(eid)
+                    && a["stream_external_id"].as_str() != Some(eid)
+                {
+                    return false;
+                }
+                if let Some(ref kw) = keyword {
+                    let hay = build_alert_search_text(a).to_ascii_lowercase();
+                    if !hay.contains(kw) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let total = filtered.len();
         let offset = (page - 1).saturating_mul(page_size);
-        let (mut items, total) = app.db.query_page("alerts", &filters, page_size, offset)?;
+        let mut items: Vec<Value> = filtered.into_iter().skip(offset).take(page_size).collect();
         for item in &mut items {
-            app.enrich_alert_evidence(item, None);
+            app_for_blocking.enrich_alert_evidence(item, None);
         }
-        return Ok(Json(json!({
+
+        Ok(json!({
             "items": items,
             "total": total,
             "page": page,
             "page_size": page_size,
-        })));
-    }
-
-    let all = app.db.list_limit("alerts", 5000)?;
-    let filtered: Vec<Value> = all
-        .into_iter()
-        .filter(|a| {
-            if let Some(st) = status
-                && a["status"].as_str() != Some(st)
-            {
-                return false;
-            }
-            if let Some(tr) = triage
-                && a["triage_result"].as_str() != Some(tr)
-            {
-                return false;
-            }
-            if let Some(sid) = stream_id
-                && a["stream_id"].as_str() != Some(sid)
-            {
-                return false;
-            }
-            if let Some(pid) = pipeline_id
-                && a["pipeline_id"].as_str() != Some(pid)
-            {
-                return false;
-            }
-            if let Some(rl) = risk_level
-                && a["risk_level"].as_str() != Some(rl)
-            {
-                return false;
-            }
-            if let Some(tid) = tenant_id
-                && a["tenant_id"].as_str() != Some(tid)
-            {
-                return false;
-            }
-            if let Some(eid) = external_id
-                && a["external_id"].as_str() != Some(eid)
-                && a["stream_external_id"].as_str() != Some(eid)
-            {
-                return false;
-            }
-            if let Some(ref kw) = keyword {
-                let hay = build_alert_search_text(a).to_ascii_lowercase();
-                if !hay.contains(kw) {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-
-    let total = filtered.len();
-    let offset = (page - 1).saturating_mul(page_size);
-    let mut items: Vec<Value> = filtered.into_iter().skip(offset).take(page_size).collect();
-    for item in &mut items {
-        app.enrich_alert_evidence(item, None);
-    }
-
-    Ok(Json(json!({
-        "items": items,
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-    })))
+        }))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("list alerts task failed: {e}"))??;
+    Ok(Json(payload))
 }
 
 pub async fn get_alert(State(app): State<App>, Path(alert_id): Path<String>) -> Api {
@@ -1445,7 +1636,9 @@ pub async fn get_alert(State(app): State<App>, Path(alert_id): Path<String>) -> 
 }
 
 pub async fn alert_stats(State(app): State<App>) -> Api {
-    alert_stats_for_tenant(&app, None)
+    tokio::task::spawn_blocking(move || alert_stats_for_tenant(&app, None))
+        .await
+        .map_err(|e| anyhow::anyhow!("alert stats task failed: {e}"))?
 }
 
 pub(crate) fn alert_stats_for_tenant(app: &App, tenant_id: Option<&str>) -> Api {
@@ -3757,6 +3950,7 @@ impl App {
             }
         });
 
+        let _fg_guard = ForegroundLlmGuard::enter(self);
         let resp = match tokio::time::timeout(
             std::time::Duration::from_millis(2200),
             self.chat(payload),
@@ -4251,8 +4445,9 @@ async fn search_alerts_by_image(
             let mut snippets: HashMap<String, String> = HashMap::new();
             let mut visual_indexed_count = 0usize;
             let mut image_indexed_count = 0usize;
-            let mut cache_guard = text_cache.lock().unwrap_or_else(|e| e.into_inner());
 
+            // Phase 1: filter & compute visual similarity completely outside the text cache lock.
+            let mut matched_alerts: Vec<(String, Value, f64, String)> = Vec::new();
             for a in all_alerts {
                 let Some(aid) = a["id"].as_str().map(str::to_owned) else {
                     continue;
@@ -4274,9 +4469,22 @@ async fn search_alerts_by_image(
                 else {
                     continue;
                 };
-                let cached = cache_guard.get_or_build(&aid, &a);
+                matched_alerts.push((aid, a, img_score, img_reason));
+            }
+
+            // Phase 2: resolve cached texts in batch (brief read lock + lock-free miss build).
+            let cached_map = resolve_alert_text_batch(
+                &text_cache,
+                matched_alerts.iter().map(|(aid, a, _, _)| (aid.as_str(), a)),
+            );
+
+            // Phase 3: combine optional text score outside any lock.
+            for (aid, a, img_score, img_reason) in matched_alerts {
+                let Some(cached) = cached_map.get(&aid) else {
+                    continue;
+                };
                 let (final_score, final_reason) = if let Some(ref lex_q) = lex_opt {
-                    let Some(hs) = score_alert_hybrid(lex_q, &a, &cached, None, 0.0, now_ts) else {
+                    let Some(hs) = score_alert_hybrid(lex_q, &a, cached, None, 0.0, now_ts) else {
                         continue;
                     };
                     if hs.is_partial {
@@ -4292,7 +4500,7 @@ async fn search_alerts_by_image(
                 } else {
                     (img_score, img_reason)
                 };
-                snippets.insert(aid.clone(), cached.scene);
+                snippets.insert(aid.clone(), cached.scene.clone());
                 scored_pairs.push((aid.clone(), final_score, final_reason));
                 alert_by_id.insert(aid, a);
             }
@@ -4391,167 +4599,183 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
         )
         .await;
     }
-    let norm_query = normalize_semantic_text(&query);
-    let q_vec = omni_kb::local_vector(&norm_query);
-    let db = app.db.clone();
-    let q_clone = norm_query.clone();
-
-    // Stage 1a: Hybrid FTS + vector recall from ALERTS_KB_ID
-    let kb_hits = tokio::task::spawn_blocking(move || {
-        SqliteHybridVectorStore(db).search(ALERTS_KB_ID, &q_clone, &q_vec, 120)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("alert search task failed: {e}"))??;
-
-    // Stage 1b: Load filtered alerts + reuse cached normalized texts/vectors for sub-50ms P99.
+    // Stage 1: Combine hybrid FTS+vector recall, filtered alert load, and lock-free hybrid
+    // scoring into a single blocking task to eliminate extra thread hops and lock contention.
     let db = app.db.clone();
     let text_cache = app.alert_text_cache.clone();
     let query_for_blocking = query.clone();
-    let kb_hits_for_blocking = kb_hits;
     let body_for_blocking = body.clone();
-    let (alert_by_id, filtered_order, hybrid_scores, kb_candidate_ids, visual_indexed_count) =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let mut filter_predicates: Vec<JsonFilter<'_>> = Vec::new();
-            if let Some(sid) = body_for_blocking.stream_id.as_deref().filter(|s| !s.is_empty()) {
-                filter_predicates.push(JsonFilter::Eq {
-                    field: "stream_id",
-                    value: sid,
-                });
+    let (
+        mut alert_by_id,
+        filtered_order,
+        hybrid_scores,
+        cached_texts,
+        kb_candidate_ids,
+        visual_indexed_count,
+        lex_query,
+    ) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let norm_query = normalize_semantic_text(&query_for_blocking);
+        let q_vec = omni_kb::local_vector(&norm_query);
+        let kb_hits_for_blocking =
+            SqliteHybridVectorStore(db.clone()).search(ALERTS_KB_ID, &norm_query, &q_vec, 120)?;
+
+        let mut filter_predicates: Vec<JsonFilter<'_>> = Vec::new();
+        if let Some(sid) = body_for_blocking
+            .stream_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            filter_predicates.push(JsonFilter::Eq {
+                field: "stream_id",
+                value: sid,
+            });
+        }
+        if let Some(tr) = body_for_blocking
+            .triage_result
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            filter_predicates.push(JsonFilter::Eq {
+                field: "triage_result",
+                value: tr,
+            });
+        }
+        if let Some(st) = body_for_blocking
+            .status
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            filter_predicates.push(JsonFilter::Eq {
+                field: "status",
+                value: st,
+            });
+        }
+        if let Some(tid) = body_for_blocking
+            .tenant_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            filter_predicates.push(JsonFilter::Eq {
+                field: "tenant_id",
+                value: tid,
+            });
+        }
+        let ext_pairs: Option<[(&str, &str); 2]> = body_for_blocking
+            .external_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|eid| [("external_id", eid), ("stream_external_id", eid)]);
+        if let Some(ref pairs) = ext_pairs {
+            filter_predicates.push(JsonFilter::OrEq { pairs });
+        }
+        let all_alerts = if filter_predicates.is_empty() {
+            db.list_limit("alerts", 5000)?
+        } else {
+            db.query_list("alerts", &filter_predicates, 5000)?
+        };
+        let mut alert_by_id: HashMap<String, Value> = HashMap::with_capacity(all_alerts.len());
+        let mut filtered_order: Vec<String> = Vec::with_capacity(all_alerts.len());
+        let mut visual_indexed_count = 0usize;
+        for a in all_alerts {
+            if let Some(aid) = a["id"].as_str().map(str::to_owned)
+                && alert_matches_filters(&a, &body_for_blocking)
+            {
+                if has_meaningful_visual_index(&a) {
+                    visual_indexed_count += 1;
+                }
+                filtered_order.push(aid.clone());
+                alert_by_id.insert(aid, a);
             }
-            if let Some(tr) = body_for_blocking.triage_result.as_deref().filter(|s| !s.is_empty()) {
-                filter_predicates.push(JsonFilter::Eq {
-                    field: "triage_result",
-                    value: tr,
-                });
+        }
+
+        // Lazily prune ghost alert entries in ALERTS_KB_ID whose records no longer exist.
+        let kb_hit_ids: Vec<String> = kb_hits_for_blocking
+            .iter()
+            .filter_map(|hit| hit["document"].as_str().map(str::to_owned))
+            .filter(|aid| !alert_by_id.contains_key(aid))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut stale_ids: Vec<String> = Vec::new();
+        if !kb_hit_ids.is_empty() {
+            let existing: HashSet<String> = db.existing_ids("alerts", &kb_hit_ids)?;
+            for aid in kb_hit_ids {
+                if !existing.contains(&aid) {
+                    stale_ids.push(aid);
+                }
             }
-            if let Some(st) = body_for_blocking.status.as_deref().filter(|s| !s.is_empty()) {
-                filter_predicates.push(JsonFilter::Eq {
-                    field: "status",
-                    value: st,
-                });
-            }
-            if let Some(tid) = body_for_blocking.tenant_id.as_deref().filter(|s| !s.is_empty()) {
-                filter_predicates.push(JsonFilter::Eq {
-                    field: "tenant_id",
-                    value: tid,
-                });
-            }
-            let ext_pairs: Option<[(&str, &str); 2]> = body_for_blocking
-                .external_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|eid| [("external_id", eid), ("stream_external_id", eid)]);
-            if let Some(ref pairs) = ext_pairs {
-                filter_predicates.push(JsonFilter::OrEq { pairs });
-            }
-            let all_alerts = if filter_predicates.is_empty() {
-                db.list_limit("alerts", 5000)?
-            } else {
-                db.query_list("alerts", &filter_predicates, 5000)?
+        }
+        let mut kb_candidate_ids: Vec<String> = Vec::new();
+        let mut kb_fts_rank_map: HashMap<String, usize> = HashMap::new();
+        let mut kb_cos_map: HashMap<String, f64> = HashMap::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for (pos, hit) in kb_hits_for_blocking.iter().enumerate() {
+            let Some(aid) = hit["document"].as_str() else {
+                continue;
             };
-            let mut alert_by_id: HashMap<String, Value> = HashMap::new();
-            let mut filtered_order: Vec<String> = Vec::new();
-            let mut visual_indexed_count = 0usize;
-            for a in all_alerts {
-                if let Some(aid) = a["id"].as_str().map(str::to_owned)
-                    && alert_matches_filters(&a, &body_for_blocking)
-                {
-                    if has_meaningful_visual_index(&a) {
-                        visual_indexed_count += 1;
-                    }
-                    filtered_order.push(aid.clone());
-                    alert_by_id.insert(aid, a);
+            if alert_by_id.contains_key(aid) && seen_ids.insert(aid.to_owned()) {
+                kb_candidate_ids.push(aid.to_owned());
+                let rank = hit["fts_rank"].as_u64().map(|r| r as usize).unwrap_or(pos);
+                if hit["fts_matched"].as_bool().unwrap_or(false) {
+                    kb_fts_rank_map.insert(aid.to_owned(), rank);
                 }
+                kb_cos_map.insert(
+                    aid.to_owned(),
+                    hit["cosine"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0),
+                );
             }
-
-            // Lazily prune ghost alert entries in ALERTS_KB_ID whose records no longer exist.
-            let kb_hit_ids: Vec<String> = kb_hits_for_blocking
-                .iter()
-                .filter_map(|hit| hit["document"].as_str().map(str::to_owned))
-                .filter(|aid| !alert_by_id.contains_key(aid))
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            let mut stale_ids: Vec<String> = Vec::new();
-            if !kb_hit_ids.is_empty() {
-                let existing: HashSet<String> = db.existing_ids("alerts", &kb_hit_ids)?;
-                for aid in kb_hit_ids {
-                    if !existing.contains(&aid) {
-                        stale_ids.push(aid);
-                    }
-                }
+        }
+        if !stale_ids.is_empty() {
+            let store = SqliteHybridVectorStore(db.clone());
+            for stale in &stale_ids {
+                let _ = store.delete_document(ALERTS_KB_ID, stale);
             }
-            let mut kb_candidate_ids: Vec<String> = Vec::new();
-            let mut kb_fts_rank_map: HashMap<String, usize> = HashMap::new();
-            let mut kb_cos_map: HashMap<String, f64> = HashMap::new();
-            let mut seen_ids: HashSet<String> = HashSet::new();
-            for (pos, hit) in kb_hits_for_blocking.iter().enumerate() {
-                let Some(aid) = hit["document"].as_str() else {
-                    continue;
-                };
-                if alert_by_id.contains_key(aid) && seen_ids.insert(aid.to_owned()) {
-                    kb_candidate_ids.push(aid.to_owned());
-                    let rank = hit["fts_rank"].as_u64().map(|r| r as usize).unwrap_or(pos);
-                    if hit["fts_matched"].as_bool().unwrap_or(false) {
-                        kb_fts_rank_map.insert(aid.to_owned(), rank);
-                    }
-                    kb_cos_map.insert(
-                        aid.to_owned(),
-                        hit["cosine"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0),
-                    );
-                }
-            }
-            if !stale_ids.is_empty() {
-                let store = SqliteHybridVectorStore(db.clone());
-                let mut cache_guard = text_cache.lock().ok();
+            if let Ok(mut cache_guard) = text_cache.write() {
                 for stale in stale_ids {
-                    let _ = store.delete_document(ALERTS_KB_ID, &stale);
-                    if let Some(ref mut c) = cache_guard {
-                        c.invalidate(&stale);
-                    }
+                    cache_guard.invalidate(&stale);
                 }
             }
+        }
 
-            let lex_query = LexicalQuery::new(&query_for_blocking);
-            let now_ts = now();
-            let mut hybrid_scores: HashMap<String, (f64, String, bool, String, String)> = HashMap::new();
-            let mut cache_guard = text_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for aid in &filtered_order {
-                if let Some(alert) = alert_by_id.get(aid) {
-                    let cached = cache_guard.get_or_build(aid, alert);
-                    let kb_fts_rank = kb_fts_rank_map.get(aid).copied();
-                    let kb_cos = kb_cos_map.get(aid).copied().unwrap_or(0.0);
-                    let hs = score_alert_hybrid(
-                        &lex_query,
-                        alert,
-                        &cached,
-                        kb_fts_rank,
-                        kb_cos,
-                        now_ts,
-                    )
-                    .unwrap_or(HybridScore {
-                        score: 0.0,
-                        reason: String::new(),
-                        is_partial: false,
-                    });
-                    hybrid_scores.insert(
-                        aid.clone(),
-                        (hs.score, hs.reason, hs.is_partial, cached.scene, cached.norm_full),
-                    );
-                }
+        // Batch-resolve cached alert texts (brief read lock + lock-free miss build + brief write lock).
+        let cached_texts = resolve_alert_text_batch(
+            &text_cache,
+            filtered_order
+                .iter()
+                .filter_map(|aid| alert_by_id.get(aid).map(|a| (aid.as_str(), a))),
+        );
+
+        // Score all alerts completely outside any cache lock so concurrent searches scale linearly.
+        let lex_query = LexicalQuery::new(&query_for_blocking);
+        let now_ts = now();
+        let mut hybrid_scores: HashMap<String, (f64, String, bool)> =
+            HashMap::with_capacity(filtered_order.len());
+        for aid in &filtered_order {
+            if let (Some(alert), Some(cached)) = (alert_by_id.get(aid), cached_texts.get(aid)) {
+                let kb_fts_rank = kb_fts_rank_map.get(aid).copied();
+                let kb_cos = kb_cos_map.get(aid).copied().unwrap_or(0.0);
+                let hs =
+                    score_alert_hybrid(&lex_query, alert, cached, kb_fts_rank, kb_cos, now_ts)
+                        .unwrap_or(HybridScore {
+                            score: 0.0,
+                            reason: String::new(),
+                            is_partial: false,
+                        });
+                hybrid_scores.insert(aid.clone(), (hs.score, hs.reason, hs.is_partial));
             }
-            Ok((
-                alert_by_id,
-                filtered_order,
-                hybrid_scores,
-                kb_candidate_ids,
-                visual_indexed_count,
-            ))
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("alert search scan task failed: {e}"))??;
-    let mut alert_by_id = alert_by_id;
-    let lex_query = LexicalQuery::new(&query);
+        }
+        Ok((
+            alert_by_id,
+            filtered_order,
+            hybrid_scores,
+            cached_texts,
+            kb_candidate_ids,
+            visual_indexed_count,
+            lex_query,
+        ))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("alert search scan task failed: {e}"))??;
 
     let mut final_scored: Vec<(String, f64, Option<String>)> = Vec::new();
     let default_mode = if visual_indexed_count > 0 {
@@ -4579,8 +4803,8 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
 
         let mut lex_ranked: Vec<(&String, f64)> = hybrid_scores
             .iter()
-            .filter(|(_, (sc, _, _, _, _))| *sc > 0.0)
-            .map(|(id, (sc, _, _, _, _))| (id, *sc))
+            .filter(|(_, (sc, _, _))| *sc > 0.0)
+            .map(|(id, (sc, _, _))| (id, *sc))
             .collect();
         lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (aid, _) in lex_ranked.into_iter().take(MAX_RERANK_CANDIDATES) {
@@ -4619,24 +4843,19 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
         let candidates: Vec<(String, String)> = rerank_ids
             .iter()
             .filter_map(|aid| {
-                let (_, _, _, scene, norm_full) = hybrid_scores.get(aid)?;
-                if lex_query.has_contradiction(norm_full) {
+                let cached = cached_texts.get(aid)?;
+                if lex_query.has_contradiction(&cached.norm_full) {
                     return None;
                 }
                 let alert = alert_by_id.get(aid)?;
-                let cached = app
-                    .alert_text_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_or_build(aid, alert);
-                if lex_query.has_opposite_gender(&cached)
+                if lex_query.has_opposite_gender(cached)
                     || lex_query.has_person_binding_conflict(alert)
                 {
                     return None;
                 }
                 let summary = extract_str(&alert["visual_index"], "vlm_caption")
                     .map(str::to_owned)
-                    .unwrap_or_else(|| scene.clone());
+                    .unwrap_or_else(|| cached.scene.clone());
                 summary_by_id.insert(aid.clone(), summary.clone());
                 Some((aid.clone(), summary))
             })
@@ -4652,21 +4871,17 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
                 if !dec.matched || dec.score < 0.45 {
                     continue;
                 }
-                if let Some((_, stage1_reason, _, _, norm_full)) = hybrid_scores.get(&aid) {
-                    if lex_query.has_contradiction(norm_full) {
+                if let (Some((_, stage1_reason, _)), Some(cached)) =
+                    (hybrid_scores.get(&aid), cached_texts.get(&aid))
+                {
+                    if lex_query.has_contradiction(&cached.norm_full) {
                         continue;
                     }
-                    if let Some(alert) = alert_by_id.get(&aid) {
-                        let cached = app
-                            .alert_text_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get_or_build(&aid, alert);
-                        if lex_query.has_opposite_gender(&cached)
-                            || lex_query.has_person_binding_conflict(alert)
-                        {
-                            continue;
-                        }
+                    if let Some(alert) = alert_by_id.get(&aid)
+                        && (lex_query.has_opposite_gender(cached)
+                            || lex_query.has_person_binding_conflict(alert))
+                    {
+                        continue;
                     }
                     let reason = dec.reason.or_else(|| {
                         if !stage1_reason.is_empty() {
@@ -4687,7 +4902,7 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
     if search_mode != "llm_rerank" {
         let mut strict_results: Vec<(String, f64, Option<String>)> = Vec::new();
         let mut fallback_results: Vec<(String, f64, Option<String>)> = Vec::new();
-        for (aid, (sc, reason, is_partial, _, _)) in &hybrid_scores {
+        for (aid, (sc, reason, is_partial)) in &hybrid_scores {
             if *sc >= 0.36 {
                 let reason_opt = if reason.is_empty() {
                     None
@@ -4733,8 +4948,8 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
         if let Some(r) = reason {
             alert["search_reason"] = json!(r);
         }
-        if let Some((_, _, _, scene, _)) = hybrid_scores.get(&aid) {
-            alert["matched_snippet"] = json!(scene);
+        if let Some(cached) = cached_texts.get(&aid) {
+            alert["matched_snippet"] = json!(cached.scene);
         }
         results.push(alert);
     }

@@ -99,31 +99,59 @@ pub(crate) fn redact(kind: &str, mut v: Value) -> Value {
     }
     v
 }
+fn kind_needs_redaction(kind: &str) -> bool {
+    matches!(kind, "apps" | "webhooks" | "deliveries")
+}
+
 pub async fn list(
     State(app): State<App>,
     Path(kind): Path<String>,
     Query(q): Query<HashMap<String, String>>,
-) -> Api {
+) -> Result<Response, Error> {
     let bounded_kind = matches!(kind.as_str(), "deliveries" | "events" | "runs" | "jobs");
     if !bounded_kind && kind != "nodes" {
         check_kind(&kind)?
     }
-    let rows = if bounded_kind {
-        let limit = q
-            .get("limit")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(200)
-            .clamp(1, 1000);
-        app.db.list_limit(&kind, limit)?
-    } else if let Some(limit) = q.get("limit").and_then(|s| s.parse::<usize>().ok()) {
-        app.db.list_limit(&kind, limit.clamp(1, 10_000))?
+    let limit = if bounded_kind {
+        Some(
+            q.get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(200)
+                .clamp(1, 1000),
+        )
     } else {
-        app.db.list(&kind)?
+        q.get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|l| l.clamp(1, 10_000))
+    };
+    let db = app.db.clone();
+    if !kind_needs_redaction(&kind) {
+        let raw_json = tokio::task::spawn_blocking(move || match limit {
+            Some(lim) => db.list_limit_raw_json(&kind, lim),
+            None => db.list_raw_json(&kind),
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("list task failed: {e}"))??;
+        return Ok((
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            raw_json,
+        )
+            .into_response());
     }
-    .into_iter()
-    .map(|r| redact(&kind, r))
-    .collect::<Vec<_>>();
-    Ok(Json(json!(rows)))
+    let rows = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+        let items = match limit {
+            Some(lim) => db.list_limit(&kind, lim)?,
+            None => db.list(&kind)?,
+        };
+        Ok(items.into_iter().map(|r| redact(&kind, r)).collect())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("list task failed: {e}"))??;
+    Ok(Json(json!(rows)).into_response())
 }
 pub(crate) fn validate_slug(s: &str) -> anyhow::Result<()> {
     ensure!(
@@ -1034,39 +1062,46 @@ pub async fn heartbeat(State(app): State<App>, Json(mut node): Json<Value>) -> A
     validate_slug(&key)?;
     // Internal worker heartbeats are authenticated by OMNI_WORKER_TOKEN and commonly use private/pod IPs.
     validate_url_opts(field(&node, "url")?, &["http", "https"], true)?;
-    let prev_seen = match app.db.get("nodes", &key) {
-        Ok(old) => {
-            node["disabled_until"] = old["disabled_until"].clone();
-            old["seen"].as_u64()
-        }
-        Err(_) => None,
-    };
-    let ts = now();
-    node["seen"] = json!(ts);
-    app.db.put("nodes", &node)?;
+    let app_for_blocking = app.clone();
+    let key_for_blocking = key.clone();
+    let (prev_seen, ts, resp) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(Option<u64>, u64, Value)> {
+            let prev_seen = match app_for_blocking.db.get("nodes", &key_for_blocking) {
+                Ok(old) => {
+                    node["disabled_until"] = old["disabled_until"].clone();
+                    old["seen"].as_u64()
+                }
+                Err(_) => None,
+            };
+            let ts = now();
+            node["seen"] = json!(ts);
+            app_for_blocking.db.put("nodes", &node)?;
+
+            // Passively merge GB28181 live device snapshots carried in heartbeat (if any).
+            if let Some(live_devs) = node["gb28181"]["devices"].as_array() {
+                devices::merge_heartbeat_gb_devices(&app_for_blocking, &key_for_blocking, live_devs);
+            }
+
+            let mut resp = json!({
+                "artifact_version": app_for_blocking.artifacts.version(),
+            });
+            if let Ok(mut gb_cfg) = app_for_blocking.db.get("meta", "gb28181_config") {
+                let ingress = gb_cfg["ingress_node_id"].as_str().unwrap_or("").trim();
+                if !ingress.is_empty() && ingress != key_for_blocking.as_str() {
+                    gb_cfg["enabled"] = json!(false);
+                }
+                resp["gb28181_config"] = gb_cfg;
+            }
+            Ok((prev_seen, ts, resp))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("heartbeat task failed: {e}"))??;
+
     if prev_seen.is_none_or(|s| ts.saturating_sub(s) > 30) {
         tracing::info!(
             node_id = %key,
-            url = %node["url"].as_str().unwrap_or(""),
-            zone = %node["zone"].as_str().unwrap_or("default"),
             "worker node online"
         );
-    }
-
-    // Passively merge GB28181 live device snapshots carried in heartbeat (if any).
-    if let Some(live_devs) = node["gb28181"]["devices"].as_array() {
-        devices::merge_heartbeat_gb_devices(&app, &key, live_devs);
-    }
-
-    let mut resp = json!({
-        "artifact_version": app.artifacts.version(),
-    });
-    if let Ok(mut gb_cfg) = app.db.get("meta", "gb28181_config") {
-        let ingress = gb_cfg["ingress_node_id"].as_str().unwrap_or("").trim();
-        if !ingress.is_empty() && ingress != key.as_str() {
-            gb_cfg["enabled"] = json!(false);
-        }
-        resp["gb28181_config"] = gb_cfg;
     }
     Ok(Json(resp))
 }

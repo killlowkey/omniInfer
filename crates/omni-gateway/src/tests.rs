@@ -5529,3 +5529,106 @@ async fn alerts_reindex_backfills_missing_image_features_on_legacy_index() {
     assert_eq!(updated["visual_index"]["dhash"], "1234567890abcdef");
     assert_eq!(updated["visual_index"]["color_hist"], json!([0.5, 0.5]));
 }
+
+#[tokio::test]
+async fn raw_list_and_concurrent_alert_search_and_session_cache_invalidation() {
+    let app = new_app();
+    for i in 0..5 {
+        app.db
+            .put(
+                "runs",
+                &json!({"id": format!("run_{i}"), "pipeline_id": "sec", "created": now() + i}),
+            )
+            .unwrap();
+        let aid = format!("al_conc_{i}");
+        let alert = json!({
+            "id": aid,
+            "stream_id": "cam_1",
+            "stream_name": "大厅通道",
+            "pipeline_id": "sec",
+            "created": now() + i,
+            "status": "pending",
+            "triage_result": "confirmed",
+            "small_model": {"score": 0.9, "detections": [{"label": "person", "score": 0.9}]},
+            "visual_index": {
+                "objects": ["person"],
+                "object_zh": ["人"],
+                "colors": ["蓝色"],
+                "tags": ["人", "蓝色上衣"],
+                "caption": format!("大厅通道出现穿蓝色上衣人员 {i}")
+            }
+        });
+        app.db.put("alerts", &alert).unwrap();
+        app.index_alert_record(&alert).unwrap();
+    }
+
+    let base = serve(app.clone().router("")).await;
+    let cookie = admin_cookie(&app);
+    let client = reqwest::Client::new();
+
+    // 1. Raw-JSON fast path returns exact valid JSON array in newest-first order
+    let runs: Vec<Value> = client
+        .get(format!("{base}/api/v1/runs?limit=3"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0]["id"], "run_4");
+
+    // 2. Bootstrap single-query kind counts match stored rows
+    let boot: Value = client
+        .get(format!("{base}/api/v1/bootstrap"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot["counts"]["runs"], 5);
+    assert_eq!(boot["counts"]["alerts"], 5);
+
+    // 3. Concurrent alert searches share AlertTextCache via RwLock without deadlock or error
+    let mut futs = Vec::new();
+    for _ in 0..8 {
+        let c = client.clone();
+        let url = format!("{base}/api/v1/alerts/search");
+        let ck = cookie.clone();
+        futs.push(tokio::spawn(async move {
+            let r: Value = c
+                .post(url)
+                .header(header::COOKIE, ck)
+                .json(&json!({"query": "蓝色上衣", "rerank": false}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            r["total"].as_u64().unwrap_or(0)
+        }));
+    }
+    for f in futs {
+        assert_eq!(f.await.unwrap(), 5);
+    }
+
+    // 4. Logout immediately invalidates the short-TTL session cache
+    let out = client
+        .post(format!("{base}/api/v1/auth/logout"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::OK);
+    let after_logout = client
+        .get(format!("{base}/api/v1/runs"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+}

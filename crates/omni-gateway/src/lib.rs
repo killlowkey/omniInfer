@@ -37,16 +37,18 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, RwLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Notify, Semaphore, broadcast};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::Instrument;
 
 type Api = Result<Json<Value>, Error>;
 type AppCache = Arc<RwLock<(u64, Option<HashMap<String, Value>>)>>;
+type SessionCacheEntry = (String, u64, Instant);
+type SessionCache = Arc<RwLock<HashMap<String, SessionCacheEntry>>>;
 
 /// Per-stream async mutex registry so slow start/stop RPCs for one stream never block others.
 #[derive(Default)]
@@ -227,9 +229,13 @@ pub struct App {
     login_buckets: Arc<Mutex<HashMap<String, auth::Bucket>>>,
     usage_buffer: Arc<Mutex<HashMap<(String, String), AppUsageDelta>>>,
     app_cache: AppCache,
+    session_cache: SessionCache,
     stream_locks: Arc<StreamLocks>,
     bg_semaphore: Arc<Semaphore>,
     vlm_semaphore: Arc<Semaphore>,
+    vlm_backfill_inflight: Arc<Mutex<HashSet<String>>>,
+    foreground_llm_inflight: Arc<AtomicUsize>,
+    foreground_llm_notify: Arc<Notify>,
     active_stream_pipelines: Arc<Mutex<HashSet<String>>>,
     trigger_queue: Arc<flows::TriggerQueue>,
     streams: ShardedStreamRegistry,
@@ -237,7 +243,7 @@ pub struct App {
     artifacts: artifacts::ArtifactStore,
     embed_cache: Arc<Mutex<dispatch::EmbedCache>>,
     rerank_cache: Arc<Mutex<alerts::RerankCache>>,
-    alert_text_cache: Arc<Mutex<alerts::AlertTextCache>>,
+    alert_text_cache: Arc<RwLock<alerts::AlertTextCache>>,
     vlm_review_cache: Arc<Mutex<flows::VlmReviewCache>>,
     logs: logging::LogHub,
     started_at: u64,
@@ -351,9 +357,13 @@ impl App {
             login_buckets: Default::default(),
             usage_buffer: Default::default(),
             app_cache: Arc::new(RwLock::new((0, None))),
+            session_cache: Arc::new(RwLock::new(HashMap::new())),
             stream_locks: Default::default(),
             bg_semaphore: Arc::new(Semaphore::new(32)),
             vlm_semaphore: Arc::new(Semaphore::new(vlm_concurrency)),
+            vlm_backfill_inflight: Default::default(),
+            foreground_llm_inflight: Arc::new(AtomicUsize::new(0)),
+            foreground_llm_notify: Arc::new(Notify::new()),
             active_stream_pipelines: Default::default(),
             trigger_queue: Arc::new(flows::TriggerQueue::default()),
             streams: ShardedStreamRegistry::new(),
@@ -361,7 +371,7 @@ impl App {
             artifacts,
             embed_cache: Default::default(),
             rerank_cache: Default::default(),
-            alert_text_cache: Default::default(),
+            alert_text_cache: Arc::new(RwLock::new(alerts::AlertTextCache::default())),
             vlm_review_cache: Default::default(),
             logs,
             started_at: now(),

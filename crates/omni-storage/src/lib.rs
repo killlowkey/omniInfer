@@ -232,6 +232,76 @@ impl Sqlite {
         })
     }
 
+    /// Reads up to `limit` latest resource JSON bodies and assembles a JSON array directly
+    /// without intermediate `serde_json::Value` parsing and re-serialization.
+    pub fn list_limit_raw_json(&self, kind: &str, limit: usize) -> Result<String> {
+        self.with_read(|db| {
+            let mut stmt = db
+                .prepare("SELECT body FROM resources WHERE kind=?1 ORDER BY rowid DESC LIMIT ?2")?;
+            let rows = stmt.query_map(params![kind, limit as i64], |r| r.get::<_, String>(0))?;
+            let mut items = Vec::new();
+            let mut total_bytes = 2usize;
+            for raw in rows {
+                let s = raw?;
+                total_bytes += s.len() + 1;
+                items.push(s);
+            }
+            let mut out = String::with_capacity(total_bytes);
+            out.push('[');
+            for (idx, s) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(s);
+            }
+            out.push(']');
+            Ok(out)
+        })
+    }
+
+    /// Reads all resource JSON bodies of `kind` directly as a JSON array without intermediate
+    /// `serde_json::Value` parsing and re-serialization.
+    pub fn list_raw_json(&self, kind: &str) -> Result<String> {
+        self.with_read(|db| {
+            let mut stmt =
+                db.prepare("SELECT body FROM resources WHERE kind=?1 ORDER BY rowid DESC")?;
+            let rows = stmt.query_map(params![kind], |r| r.get::<_, String>(0))?;
+            let mut items = Vec::new();
+            let mut total_bytes = 2usize;
+            for raw in rows {
+                let s = raw?;
+                total_bytes += s.len() + 1;
+                items.push(s);
+            }
+            let mut out = String::with_capacity(total_bytes);
+            out.push('[');
+            for (idx, s) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(s);
+            }
+            out.push(']');
+            Ok(out)
+        })
+    }
+
+    /// Counts all resource kinds in a single indexed GROUP BY scan.
+    pub fn count_all_kinds(&self) -> Result<HashMap<String, usize>> {
+        self.with_read(|db| {
+            let mut stmt = db.prepare("SELECT kind, COUNT(*) FROM resources GROUP BY kind")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+            })?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (k, cnt) = row?;
+                map.insert(k, cnt);
+            }
+            Ok(map)
+        })
+    }
+
     /// Queries up to `limit` latest resources matching JSON field filters in a single SQL statement.
     pub fn query_list(
         &self,
@@ -973,6 +1043,18 @@ fn restartable_schema_counters_and_json_index() {
         .unwrap();
     assert!(existing.contains("a0"));
     assert!(!existing.contains("missing"));
+
+    let raw_limited = db.list_limit_raw_json("alerts", 2).unwrap();
+    let parsed_limited: Vec<Value> = serde_json::from_str(&raw_limited).unwrap();
+    assert_eq!(parsed_limited.len(), 2);
+    assert_eq!(parsed_limited[0]["id"], "a4");
+    assert_eq!(parsed_limited[1]["id"], "a3");
+    let raw_all = db.list_raw_json("alerts").unwrap();
+    let parsed_all: Vec<Value> = serde_json::from_str(&raw_all).unwrap();
+    assert_eq!(parsed_all.len(), 5);
+    let counts = db.count_all_kinds().unwrap();
+    assert_eq!(counts.get("alerts").copied(), Some(5));
+    assert_eq!(counts.get("devices").copied(), Some(1));
 }
 
 #[test]

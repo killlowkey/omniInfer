@@ -663,13 +663,34 @@ impl App {
         Ok((token, expires_at))
     }
 
+    pub(crate) fn invalidate_session_cache(&self, jti_hash: Option<&str>) {
+        if let Ok(mut cache) = self.session_cache.write() {
+            if let Some(h) = jti_hash {
+                cache.remove(h);
+            } else {
+                cache.clear();
+            }
+        }
+    }
+
     pub(crate) fn check_admin_session(&self, headers: &HeaderMap) -> Result<Principal, StatusCode> {
+        const SESSION_CACHE_TTL: Duration = Duration::from_secs(5);
+        const SESSION_CACHE_MAX: usize = 512;
+
         let raw = session_cookie(headers)
             .or_else(|| bearer_token(headers).map(str::to_owned))
             .ok_or(StatusCode::UNAUTHORIZED)?;
         let ts = now();
         let claims = verify_jwt(&raw, &self.jwt_secret, ts).ok_or(StatusCode::UNAUTHORIZED)?;
         let jti_hash = hash(&claims.jti);
+        if let Ok(cache) = self.session_cache.read()
+            && let Some((cached_user, cached_exp, stored_at)) = cache.get(&jti_hash)
+            && stored_at.elapsed() <= SESSION_CACHE_TTL
+            && *cached_exp > ts
+            && cached_user == &claims.sub
+        {
+            return Ok(Principal::admin(cached_user, jti_hash));
+        }
         let username = self
             .db
             .get_session(&jti_hash, ts)
@@ -677,6 +698,18 @@ impl App {
             .ok_or(StatusCode::UNAUTHORIZED)?;
         if username != claims.sub {
             return Err(StatusCode::UNAUTHORIZED);
+        }
+        if let Ok(mut cache) = self.session_cache.write() {
+            if cache.len() >= SESSION_CACHE_MAX {
+                cache.retain(|_, (_, exp, at)| *exp > ts && at.elapsed() <= SESSION_CACHE_TTL);
+                if cache.len() >= SESSION_CACHE_MAX {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                jti_hash.clone(),
+                (username.clone(), claims.exp, Instant::now()),
+            );
         }
         Ok(Principal::admin(&username, jti_hash))
     }
@@ -1009,7 +1042,9 @@ pub async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Respon
         session_cookie(&headers).or_else(|| bearer_token(&headers).map(str::to_owned))
         && let Some(claims) = verify_jwt_with_time(&raw, &app.jwt_secret, None)
     {
-        let _ = app.db.delete_session(&hash(&claims.jti));
+        let jti_hash = hash(&claims.jti);
+        let _ = app.db.delete_session(&jti_hash);
+        app.invalidate_session_cache(Some(&jti_hash));
     }
     let cookie = build_session_cookie("", 0, is_https_request(&headers));
     let mut resp = Json(json!({"ok": true})).into_response();
@@ -1072,6 +1107,7 @@ pub async fn change_password(
         .update_admin_password(username, &new_salt, &new_hash, now())?;
     app.db
         .delete_user_sessions(username, principal.session_token_hash.as_deref())?;
+    app.invalidate_session_cache(None);
     tracing::info!(username = %username, "administrator password updated");
     Ok(Json(json!({"ok": true})))
 }

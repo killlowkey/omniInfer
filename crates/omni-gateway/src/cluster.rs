@@ -40,27 +40,40 @@ fn combined_stream_stats(app: &App) -> ClusterStreamStats {
 /// Single-request lightweight console bootstrap summary (replaces 13-endpoint polling storms).
 pub async fn bootstrap(State(app): State<App>) -> Api {
     let stats = combined_stream_stats(&app);
-    let metrics = app.db.metrics()?;
-    let nodes = app.db.list("nodes")?;
-    let recent_events = app.db.list_limit("events", 50)?;
+    let artifact_version = app.artifacts.version();
+    let db = app.db.clone();
+    let (metrics, nodes, recent_events, kind_counts, pending_app_reqs) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let metrics = db.metrics()?;
+            let nodes = db.list("nodes")?;
+            let recent_events = db.list_limit("events", 50)?;
+            let kind_counts = db.count_all_kinds()?;
+            let pending_app_reqs = db
+                .count_by_json_eq("app_requests", "status", "pending")
+                .unwrap_or(0);
+            Ok((metrics, nodes, recent_events, kind_counts, pending_app_reqs))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("bootstrap task failed: {e}"))??;
+    let cnt = |k: &str| kind_counts.get(k).copied().unwrap_or(0);
     let counts = json!({
-        "models": app.db.count_kind("models")?,
-        "algorithms": app.db.count_kind("algorithms")?,
-        "knowledge-bases": app.db.count_kind("knowledge-bases")?,
-        "pipelines": app.db.count_kind("pipelines")?,
-        "streams": app.db.count_kind("streams")?,
-        "apps": app.db.count_kind("apps")?,
-        "webhooks": app.db.count_kind("webhooks")?,
-        "devices": app.db.count_kind("devices")?,
+        "models": cnt("models"),
+        "algorithms": cnt("algorithms"),
+        "knowledge-bases": cnt("knowledge-bases"),
+        "pipelines": cnt("pipelines"),
+        "streams": cnt("streams"),
+        "apps": cnt("apps"),
+        "webhooks": cnt("webhooks"),
+        "devices": cnt("devices"),
         "nodes": nodes.len(),
-        "events": app.db.count_kind("events")?,
-        "deliveries": app.db.count_kind("deliveries")?,
-        "runs": app.db.count_kind("runs")?,
-        "jobs": app.db.count_kind("jobs")?,
-        "alerts": app.db.count_kind("alerts")?,
-        "app_requests_pending": app.db.count_by_json_eq("app_requests", "status", "pending").unwrap_or(0),
-        "feedback_samples": app.db.count_kind("feedback_samples")?,
-        "negative_memories": app.db.count_kind("negative_memories")?,
+        "events": cnt("events"),
+        "deliveries": cnt("deliveries"),
+        "runs": cnt("runs"),
+        "jobs": cnt("jobs"),
+        "alerts": cnt("alerts"),
+        "app_requests_pending": pending_app_reqs,
+        "feedback_samples": cnt("feedback_samples"),
+        "negative_memories": cnt("negative_memories"),
     });
     Ok(Json(json!({
         "counts": counts,
@@ -68,7 +81,7 @@ pub async fn bootstrap(State(app): State<App>) -> Api {
         "metrics": metrics,
         "streams_summary": node_distribution_json(&stats),
         "recent_events": recent_events,
-        "artifact_version": app.artifacts.version(),
+        "artifact_version": artifact_version,
     })))
 }
 

@@ -2,7 +2,9 @@ import importlib.util
 import platform
 import shutil
 import subprocess
+import time
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import psutil
@@ -213,8 +215,33 @@ detectors = [
 ]
 
 
-def devices() -> list[dict[str, Any]]:
-    return [device for detect in detectors for device in detect()]
+_DEVICES_CACHE_LOCK = Lock()
+_DEVICES_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_DEVICES_CACHE_TTL_SEC = 15.0
+
+
+def clear_devices_cache() -> None:
+    global _DEVICES_CACHE
+    with _DEVICES_CACHE_LOCK:
+        _DEVICES_CACHE = None
+
+
+def devices(*, force: bool = False) -> list[dict[str, Any]]:
+    """Probes available compute devices with a short TTL cache to avoid spawning
+    expensive GPU/NPU CLI tools (e.g. nvidia-smi) on every 5-second heartbeat."""
+    global _DEVICES_CACHE
+    now_ts = time.monotonic()
+    if not force:
+        with _DEVICES_CACHE_LOCK:
+            if (
+                _DEVICES_CACHE is not None
+                and (now_ts - _DEVICES_CACHE[0]) < _DEVICES_CACHE_TTL_SEC
+            ):
+                return [dict(d) for d in _DEVICES_CACHE[1]]
+    probed = [device for detect in detectors for device in detect()]
+    with _DEVICES_CACHE_LOCK:
+        _DEVICES_CACHE = (time.monotonic(), [dict(d) for d in probed])
+    return probed
 
 
 def _has_module(name: str) -> bool:

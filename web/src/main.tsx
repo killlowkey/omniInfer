@@ -661,9 +661,15 @@ function App() {
         if (!ctrl.signal.aborted) {
           setData((prev) => {
             if (!prev) return prev
-            const mergedEvents = [...boot.recent_events, ...prev.events]
-              .filter((ev, idx, arr) => arr.findIndex((x) => x.id === ev.id) === idx)
-              .slice(0, 500)
+            const seen = new Set<string>()
+            const mergedEvents: Log[] = []
+            for (const ev of [...boot.recent_events, ...prev.events]) {
+              if (!seen.has(ev.id)) {
+                seen.add(ev.id)
+                mergedEvents.push(ev)
+                if (mergedEvents.length >= 500) break
+              }
+            }
             return {
               ...prev,
               nodes: boot.nodes,
@@ -691,8 +697,19 @@ function App() {
     }
   }, [authUser, version])
 
+  const lastSlicePageRef = useRef<PageId | null>(null)
   useEffect(() => {
-    if (!active || authError) return
+    if (!active || authError) {
+      lastSlicePageRef.current = null
+      return
+    }
+    // Skip redundant immediate slice fetch right after initial full load() hydrated all collections.
+    if (lastSlicePageRef.current === null) {
+      lastSlicePageRef.current = page
+      return
+    }
+    if (lastSlicePageRef.current === page) return
+    lastSlicePageRef.current = page
     const PAGE_SLICES: Partial<Record<PageId, readonly (keyof Data)[]>> = {
       streams: ['streams', 'nodes'],
       nodes: ['nodes', 'streams'],

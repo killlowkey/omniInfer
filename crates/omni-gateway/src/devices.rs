@@ -123,6 +123,8 @@ pub(crate) fn merge_heartbeat_gb_devices(app: &App, node_id: &str, live_devs: &[
         let Ok(existing) = find_device_by_gb_id(app, gb_id) else {
             continue;
         };
+        let was_existing = existing.is_some();
+        let prev = existing.clone();
         let mut record = existing.unwrap_or_else(|| {
             json!({
                 "id": format!("gb-{}", sanitize_slug_part(gb_id)),
@@ -148,6 +150,21 @@ pub(crate) fn merge_heartbeat_gb_devices(app: &App, node_id: &str, live_devs: &[
                 && let Some(s) = ld[k].as_str().filter(|s| !s.is_empty())
             {
                 record[k] = json!(s);
+            }
+        }
+        if was_existing && let Some(old) = prev {
+            let unchanged = old["ip"] == record["ip"]
+                && old["port"] == record["port"]
+                && old["status"] == record["status"]
+                && old["node_id"] == record["node_id"]
+                && old["channels"] == record["channels"]
+                && old["manufacturer"] == record["manufacturer"]
+                && old["model"] == record["model"]
+                && old["firmware"] == record["firmware"];
+            let old_seen = old["last_seen"].as_u64().unwrap_or(0);
+            let new_seen = record["last_seen"].as_u64().unwrap_or(0);
+            if unchanged && new_seen.saturating_sub(old_seen) < 15 {
+                continue;
             }
         }
         let _ = app.db.put("devices", &record);

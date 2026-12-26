@@ -27,9 +27,11 @@ from .engines import (
     Data,
     Registry,
     _parse_embedded_names,
+    clear_shared_onnx_sessions,
     decode,
     encode,
     env_truthy,
+    get_cached_onnx_weight_meta,
     weights_dir,
 )
 from .gb28181 import Gb28181Config, Gb28181Server
@@ -117,6 +119,7 @@ def _evict_weight_info_cache(path: Path) -> None:
     with _WEIGHT_INFO_LOCK:
         for key in [k for k in _WEIGHT_INFO_CACHE if k[0] == target]:
             _WEIGHT_INFO_CACHE.pop(key, None)
+    clear_shared_onnx_sessions(path)
 
 
 def _inspect_weight(path: Path) -> Data:
@@ -138,20 +141,44 @@ def _inspect_weight(path: Path) -> Data:
         "modified": int(stat.st_mtime),
     }
     if ext == "onnx":
-        try:
-            import onnxruntime as ort
-
-            sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-            meta = sess.get_modelmeta().custom_metadata_map
-            names = _parse_embedded_names(meta.get("names"))
+        cached_meta = get_cached_onnx_weight_meta(path)
+        if cached_meta is not None:
+            names, shape = cached_meta
             if names:
                 info["labels"] = [names[k] for k in sorted(names)]
-            inp = sess.get_inputs()[0]
-            info["input_shape"] = [d if isinstance(d, int) else -1 for d in inp.shape]
-        except Exception as exc:  # noqa: BLE001 - metadata inspection is best-effort
-            logging.getLogger(__name__).debug(
-                "weight metadata skipped (%s)", type(exc).__name__
-            )
+            if shape:
+                info["input_shape"] = shape
+        else:
+            try:
+                import onnxruntime as ort
+
+                # Disable graph optimizations and memory arenas when only inspecting metadata
+                # so GET /weights doesn't spend seconds compiling the graph.
+                meta_opts = ort.SessionOptions()
+                meta_opts.graph_optimization_level = (
+                    ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+                )
+                meta_opts.enable_mem_pattern = False
+                meta_opts.enable_cpu_mem_arena = False
+                meta_opts.intra_op_num_threads = 1
+                meta_opts.inter_op_num_threads = 1
+                sess = ort.InferenceSession(
+                    str(path),
+                    sess_options=meta_opts,
+                    providers=["CPUExecutionProvider"],
+                )
+                meta = sess.get_modelmeta().custom_metadata_map
+                names = _parse_embedded_names(meta.get("names"))
+                if names:
+                    info["labels"] = [names[k] for k in sorted(names)]
+                inp = sess.get_inputs()[0]
+                info["input_shape"] = [
+                    d if isinstance(d, int) else -1 for d in inp.shape
+                ]
+            except Exception as exc:  # noqa: BLE001 - metadata inspection is best-effort
+                logging.getLogger(__name__).debug(
+                    "weight metadata skipped (%s)", type(exc).__name__
+                )
 
     with _WEIGHT_INFO_LOCK:
         _WEIGHT_INFO_CACHE[cache_key] = dict(info)
@@ -340,12 +367,37 @@ async def lifespan(app: FastAPI):
         },
     )
     task = asyncio.create_task(heartbeat(registry, streams, gb28181, syncer))
+    warmup_task: asyncio.Task[None] | None = None
+    if (
+        not env_truthy("OMNI_SKIP_WARMUP", default=False)
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    ):
+
+        async def _prewarm_default_detector() -> None:
+            t0 = time.monotonic()
+            det = await asyncio.to_thread(_get_local_detector)
+            if det is not None:
+                log.info(
+                    "default local ONNX detector pre-warmed",
+                    extra={
+                        "omni_fields": {
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000),
+                            "providers": det.active_providers,
+                        }
+                    },
+                )
+
+        warmup_task = asyncio.create_task(_prewarm_default_detector())
     try:
         yield
     finally:
         log.info("OmniInfer worker shutting down")
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        if warmup_task is not None:
+            warmup_task.cancel()
+            await asyncio.gather(task, warmup_task, return_exceptions=True)
+        else:
+            await asyncio.gather(task, return_exceptions=True)
         await streams.close_all(shutdown_pools=True)
         await gb28181.stop()
         await _close_control_client()
@@ -532,7 +584,7 @@ async def capabilities():
 
 @app.post("/chat")
 async def chat(req: Chat):
-    provider = await asyncio.to_thread(adapter, req.model)
+    provider = adapter(req.model)
     if not req.stream:
         async with aclosing(provider.generate(req)) as stream:
             async for item in stream:
@@ -553,7 +605,7 @@ async def chat(req: Chat):
 
 @app.post("/embed")
 async def embed(req: Embed):
-    provider = await asyncio.to_thread(adapter, req.model)
+    provider = adapter(req.model)
     return {"vectors": await provider.embed(req.input)}
 
 
