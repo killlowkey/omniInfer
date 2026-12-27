@@ -147,10 +147,13 @@ def _probe_domestic_cli(
 
 
 def rknn() -> list[dict[str, Any]]:
-    if any(
-        Path(p).exists()
-        for p in ("/sys/kernel/debug/rknpu", "/dev/rknpu", "/usr/lib/librknnrt.so")
-    ):
+    for path in ("/sys/kernel/debug/rknpu", "/dev/rknpu", "/usr/lib/librknnrt.so"):
+        try:
+            if not Path(path).exists():
+                continue
+        except OSError:
+            # Unprivileged workers may not be able to inspect debugfs.
+            continue
         return [
             {
                 "kind": "rknn",

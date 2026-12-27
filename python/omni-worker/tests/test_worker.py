@@ -1,5 +1,6 @@
 import json
 import threading
+from unittest.mock import Mock
 
 import httpx
 import numpy as np
@@ -47,6 +48,21 @@ def client(monkeypatch):
         c.messages = messages
         c.event = event
         yield c
+
+
+@pytest.mark.parametrize("device_present", [False, True])
+def test_rknn_probe_skips_restricted_debugfs(monkeypatch, device_present):
+    def probe_path(path):
+        probe = Mock()
+        if path == "/sys/kernel/debug/rknpu":
+            probe.exists.side_effect = PermissionError("debugfs is restricted")
+        else:
+            probe.exists.return_value = device_present and path == "/dev/rknpu"
+        return probe
+
+    monkeypatch.setattr(worker.hal, "Path", probe_path)
+    devices = worker.hal.rknn()
+    assert [d["kind"] for d in devices] == (["rknn"] if device_present else [])
 
 
 def test_mock(client):
