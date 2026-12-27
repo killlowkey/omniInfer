@@ -245,6 +245,7 @@ pub struct App {
     rerank_cache: Arc<Mutex<alerts::RerankCache>>,
     alert_text_cache: Arc<RwLock<alerts::AlertTextCache>>,
     vlm_review_cache: Arc<Mutex<flows::VlmReviewCache>>,
+    vlm_review_locks: Arc<StreamLocks>,
     logs: logging::LogHub,
     started_at: u64,
 }
@@ -373,6 +374,7 @@ impl App {
             rerank_cache: Default::default(),
             alert_text_cache: Arc::new(RwLock::new(alerts::AlertTextCache::default())),
             vlm_review_cache: Default::default(),
+            vlm_review_locks: Default::default(),
             logs,
             started_at: now(),
         };

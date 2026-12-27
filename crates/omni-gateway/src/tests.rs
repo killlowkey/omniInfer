@@ -3828,6 +3828,74 @@ async fn alerts_reindex_backfills_visual_index_from_worker_describe() {
 }
 
 #[tokio::test]
+async fn concurrent_vlm_reviews_share_only_matching_successful_results() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let worker = serve(Router::new().route(
+        "/chat",
+        post(move || {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let text = if call == 0 {
+                    "invalid"
+                } else {
+                    r#"{"confirmed":true,"description":"person","confidence":0.9}"#
+                };
+                Json(json!({"text":text,"input_tokens":120,"output_tokens":21}))
+            }
+        }),
+    ))
+    .await;
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id":"w_review","url":worker,"seen":now(),"capabilities":["ollama"]}),
+        )
+        .unwrap();
+    let review = |mut state: Value| {
+        let app = &app;
+        async move {
+            app.execute_vlm_review("ollama-qwen3-vl", "review", &mut state)
+                .await?;
+            Ok::<_, anyhow::Error>(state)
+        }
+    };
+    let input = json!({
+        "stream_id":"cam_a", "image":"AQIDBA==",
+        "detections":[{"label":"person","score":0.9,"box":[10,10,100,100]}]
+    });
+    // All three futures start before the mock worker can return its first response.
+    let (a, b, c) =
+        tokio::join!(biased; review(input.clone()), review(input.clone()), review(input.clone()));
+    assert!(a.is_err());
+    let (b, c) = (b.unwrap(), c.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(b["vlm_input_tokens"], 120);
+    assert_eq!(c["vlm_input_tokens"], 0);
+    assert_eq!(c["vlm_dedup_hit"], true);
+    assert_eq!(c["description"], "person");
+    assert_eq!(c["vlm_confidence"], 0.9);
+
+    let mut other = input.clone();
+    other["stream_id"] = json!("cam_b");
+    let (first, duplicate) = tokio::join!(biased; review(other.clone()), review(other));
+    assert_eq!(first.unwrap()["vlm_input_tokens"], 120);
+    assert_eq!(duplicate.unwrap()["vlm_dedup_hit"], true);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let mut moved = input.clone();
+    moved["detections"][0]["box"] = json!([200, 200, 290, 290]);
+    assert_eq!(review(moved).await.unwrap()["vlm_input_tokens"], 120);
+    let mut anonymous = input;
+    anonymous.as_object_mut().unwrap().remove("stream_id");
+    let (d, e) = tokio::join!(review(anonymous.clone()), review(anonymous));
+    assert_eq!(d.unwrap()["vlm_input_tokens"], 120);
+    assert_eq!(e.unwrap()["vlm_input_tokens"], 120);
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
 async fn vlm_review_uses_batch_crop_compact_prompt_system_and_persists_scene_tags() {
     let crop_batch_req = Arc::new(Mutex::new(None::<Value>));
     let crop_batch_srv = crop_batch_req.clone();

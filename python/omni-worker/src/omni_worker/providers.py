@@ -310,10 +310,40 @@ def _vlm_max_image_side() -> int:
     return 640
 
 
+def _jpeg_fits(url: str, start: int, max_side: int) -> bool:
+    """Check only a bounded prefix of ordinary JPEGs. Unknown headers fall back to OpenCV."""
+    try:
+        header = base64.b64decode(url[start : start + 4096], validate=True)
+    except ValueError:
+        return False
+    if not header.startswith(b"\xff\xd8"):
+        return False
+    pos = 2
+    while pos + 4 <= len(header) and header[pos] == 0xFF:
+        marker = header[pos + 1]
+        length = int.from_bytes(header[pos + 2 : pos + 4], "big")
+        if length < 2 or pos + 2 + length > len(header):
+            return False
+        if marker in (0xC0, 0xC1, 0xC2) and length >= 11:
+            height = int.from_bytes(header[pos + 5 : pos + 7], "big")
+            width = int.from_bytes(header[pos + 7 : pos + 9], "big")
+            return 0 < height <= max_side and 0 < width <= max_side
+        if not (0xE0 <= marker <= 0xEF or marker in (0xDB, 0xC4, 0xFE, 0xDD)):
+            return False
+        pos += 2 + length
+    return False
+
+
 def _downscale_image_data_url(url: str, max_side: int, quality: int = 78) -> str:
-    if max_side <= 0 or not url.startswith("data:image/") or ";base64," not in url:
+    if max_side <= 0 or not url.startswith("data:image/"):
         return url
-    _, payload = url.split(";base64,", 1)
+    separator = url.find(";base64,")
+    if separator < 0:
+        return url
+    start = separator + len(";base64,")
+    if _jpeg_fits(url, start, max_side):
+        return url
+    payload = url[start:]
     if not payload.strip():
         return url
     try:

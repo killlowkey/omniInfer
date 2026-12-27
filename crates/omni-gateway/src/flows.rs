@@ -832,7 +832,17 @@ impl App {
         // Short-term stream-level dedup cache for repeated identical static scenes
         let dedup_info = stream_id
             .as_deref()
+            .filter(|_| !VlmReviewCache::window().is_zero())
             .map(|sid| vlm_dedup_key(sid, model, &base_prompt, state));
+        // Wait for identical in-flight reviews before looking up the result or taking a
+        // global VLM slot. Different boxes can still run concurrently. On error or
+        // cancellation the guard drops without publishing a result, so a waiter retries.
+        let _review_guard = if let Some((key, primary_box)) = &dedup_info {
+            let lock_key = format!("{key}\0{primary_box:?}");
+            Some(self.vlm_review_locks.lock_for(&lock_key).await)
+        } else {
+            None
+        };
         if let Some((ref key, primary_box)) = dedup_info
             && let Ok(mut cache) = self.vlm_review_cache.lock()
             && let Some(hit) = cache.get(key, primary_box)

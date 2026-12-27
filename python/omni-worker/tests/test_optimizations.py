@@ -1,6 +1,8 @@
+import base64
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import httpx
@@ -150,6 +152,34 @@ def test_onnx_blob_preprocessing_and_warmup(tmp_path, monkeypatch):
     assert np.allclose(batched[0], fast_blob[0], atol=1e-5)
 
 
+def test_onnx_input_reuse_is_thread_local_and_matches_opencv(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMNI_WEIGHTS_DIR", str(tmp_path))
+    path = tmp_path / "input.onnx"
+    _make_dummy_yolo_onnx(path, hw=(16, 32))
+    engine = OnnxEngine(
+        AlgorithmSpec(id="input", name="test", engine="onnx", path=str(path))
+    )
+    pixels = np.arange(16 * 64 * 3, dtype=np.uint8).reshape(16, 64, 3)
+    frames = [pixels[:, ::2], pixels[:, 1::2]]
+    expected = cv2.dnn.blobFromImages(frames, scalefactor=1 / 255, swapRB=True)
+    first = engine._prepare_batch_blob(frames[0])
+    assert engine._prepare_batch_blob(frames[0]) is first
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        second = pool.submit(engine._prepare_batch_blob, frames[1]).result()
+    assert not np.shares_memory(first, second)
+    np.testing.assert_array_equal(first, expected[:1])
+    np.testing.assert_array_equal(second, expected[1:])
+    for kind, ref in (
+        ("float", expected),
+        ("float16", expected.astype(np.float16)),
+        ("uint8", np.stack(frames).transpose(0, 3, 1, 2)[:, ::-1]),
+    ):
+        engine._input_type = f"tensor({kind})"
+        got = engine._prepare_batch_blobs(frames)
+        assert got.flags.c_contiguous and got.dtype == ref.dtype
+        np.testing.assert_array_equal(got, ref)
+
+
 def test_decode_yolo_outputs_consistency():
     rng = np.random.default_rng(7)
     # YOLOv8/11 [1, 84, 8400]
@@ -173,6 +203,9 @@ def test_decode_yolo_outputs_consistency():
     ref_v5 = _ref_decode_yolo(v5, 0.25)
     assert fast_v5 == ref_v5
     assert len(fast_v5) == 1
+    v5[0, 100, 5 + 2] = 0.8  # ties must keep the first class
+    v5[0, 200, :7] = [320, 320, 50, 80, -0.9, -0.6, -0.9]
+    assert _decode_yolo_outputs(v5, 0.25) == _ref_decode_yolo(v5, 0.25)
 
     # End-to-end [1, N, 6]
     e2e = np.array(
@@ -461,6 +494,32 @@ async def test_ollama_think_false_cache_and_image_downscale(monkeypatch):
         _downscale_image_data_url("data:image/jpeg;base64,YQ==", 640)
         == "data:image/jpeg;base64,YQ=="
     )
+
+
+def test_vlm_skips_decoding_small_jpegs_and_falls_back_for_unknown_headers(monkeypatch):
+    from omni_worker import providers
+
+    decoded = []
+
+    def spy(payload):
+        decoded.append(payload)
+        return decode(payload)
+
+    monkeypatch.setattr(providers, "decode", spy)
+    prefix = "data:image/jpeg;base64,"
+    small = prefix + encode(np.zeros((320, 640, 3), np.uint8))
+    assert _downscale_image_data_url(small, 640) is small
+    assert not decoded
+
+    # A large APP segment hides the frame dimensions beyond the header budget.
+    raw = base64.b64decode(encode(np.zeros((800, 400, 3), np.uint8)))
+    padded = raw[:2] + b"\xff\xe2\x10\x02" + bytes(4096) + raw[2:]
+    for image in (raw, padded):
+        url = prefix + base64.b64encode(image).decode()
+        assert decode(_downscale_image_data_url(url, 640)).shape == (640, 320, 3)
+    assert len(decoded) == 2
+    for malformed in ("%%%", "/9j/4QAA", "/9j/"):
+        assert _downscale_image_data_url(prefix + malformed, 640) == prefix + malformed
 
 
 def test_crop_batch_and_max_side(client):

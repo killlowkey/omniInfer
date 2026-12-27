@@ -14,7 +14,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Lock, RLock, local
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
@@ -371,6 +371,8 @@ def _letterbox(
         if (new_w, new_h) != (w, h)
         else frame
     )
+    if (new_w, new_h) == (target_w, target_h):
+        return resized, scale, 0, 0
     pad_w = (target_w - new_w) / 2.0
     pad_h = (target_h - new_h) / 2.0
     top = round(pad_h - 0.1)
@@ -939,15 +941,21 @@ def _decode_yolo_outputs(
 
     # Format 3: YOLOv5 / YOLOX [N, 5 + C] (cx, cy, w, h, obj, cls...)
     if cols > 6:
-        class_scores = arr[:, 5:] * arr[:, 4:5]
-        max_scores = class_scores.max(axis=1)
+        # Reduce first to avoid allocating an N x C product for rejected anchors.
+        # Retain the original multiplication order for negative objectness and ties.
+        obj = arr[:, 4]
+        if np.any(obj < 0):
+            max_scores = (arr[:, 5:] * obj[:, None]).max(axis=1)
+        else:
+            max_scores = arr[:, 5:].max(axis=1) * obj
         mask = max_scores >= conf_thres
         if not np.any(mask):
             return []
-        cand_class_scores = class_scores[mask]
+        candidates = arr[mask]
+        cand_class_scores = candidates[:, 5:] * candidates[:, 4:5]
         class_ids = np.argmax(cand_class_scores, axis=1)
         scores = max_scores[mask]
-        xywh = arr[mask, :4]
+        xywh = candidates[:, :4]
         half_w = xywh[:, 2] * 0.5
         half_h = xywh[:, 3] * 0.5
         boxes = np.column_stack(
@@ -1207,6 +1215,11 @@ def _get_or_create_shared_ort_entry(
         return built
 
 
+# A synchronous session.run consumes its input before the next inference on this
+# thread. Keep one bounded buffer per thread, shared across model instances.
+_ORT_INPUT = local()
+
+
 class OnnxEngine(InferenceEngine):
     def __init__(self, spec: AlgorithmSpec, path_override: Path | None = None):
         super().__init__(spec)
@@ -1255,51 +1268,33 @@ class OnnxEngine(InferenceEngine):
         # Let garbage collection release ORT session once all in-flight infer() calls finish
         return None
 
-    def _prepare_batch_blob(self, padded: np.ndarray) -> np.ndarray:
+    def _input_buffer(self, count: int) -> np.ndarray:
+        shape = (count, 3, self._input_h, self._input_w)
+        dtype: Any = np.float32
         if "uint8" in self._input_type:
-            rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-            return np.ascontiguousarray(rgb.transpose(2, 0, 1), dtype=np.uint8)[None]
-        blob = cv2.dnn.blobFromImage(
-            padded,
-            scalefactor=1.0 / 255.0,
-            size=(self._input_w, self._input_h),
-            swapRB=True,
-            crop=False,
-        )
-        if "float16" in self._input_type:
-            return blob.astype(np.float16, copy=False)
+            dtype = np.uint8
+        elif "float16" in self._input_type:
+            dtype = np.float16
+        blob = getattr(_ORT_INPUT, "blob", None)
+        if blob is None or blob.shape != shape or blob.dtype != dtype:
+            blob = np.empty(shape, dtype=dtype)
+            if blob.nbytes <= 8 * 1024 * 1024:
+                _ORT_INPUT.blob = blob
         return blob
+
+    def _prepare_batch_blob(self, padded: np.ndarray) -> np.ndarray:
+        return self._prepare_batch_blobs([padded])
 
     def _prepare_batch_blobs(self, padded_frames: list[np.ndarray]) -> np.ndarray:
-        if "uint8" in self._input_type:
-            tensors = [
-                np.ascontiguousarray(
-                    cv2.cvtColor(pf, cv2.COLOR_BGR2RGB).transpose(2, 0, 1),
-                    dtype=np.uint8,
-                )
-                for pf in padded_frames
-            ]
-            return np.stack(tensors, axis=0)
-        blob = cv2.dnn.blobFromImages(
-            padded_frames,
-            scalefactor=1.0 / 255.0,
-            size=(self._input_w, self._input_h),
-            swapRB=True,
-            crop=False,
-        )
-        if "float16" in self._input_type:
-            return blob.astype(np.float16, copy=False)
+        blob = self._input_buffer(len(padded_frames))
+        for dst, frame in zip(blob, padded_frames, strict=True):
+            # Transpose and reverse channels as views, writing RGB directly into NCHW.
+            rgb = frame.transpose(2, 0, 1)[::-1]
+            if dst.dtype == np.uint8:
+                dst[:] = rgb
+            else:
+                np.multiply(rgb, np.float32(1.0 / 255.0), out=dst)
         return blob
-
-    def _prepare_tensor(self, rgb: np.ndarray) -> np.ndarray:
-        chw = rgb.transpose(2, 0, 1)
-        if "uint8" in self._input_type:
-            return np.ascontiguousarray(chw, dtype=np.uint8)
-        if "float16" in self._input_type:
-            return (np.ascontiguousarray(chw, dtype=np.float32) * (1.0 / 255.0)).astype(
-                np.float16
-            )
-        return np.ascontiguousarray(chw, dtype=np.float32) * np.float32(1.0 / 255.0)
 
     def _require_session(self) -> Any:
         if self.session is None:
