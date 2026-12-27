@@ -72,6 +72,7 @@ def _enabled_plugin_mounts(s: Stream) -> list[Any]:
         return []
     return [m for m in s.plugins if m.enabled and (m.plugin or "").strip()]
 
+
 MUX_KIND_KEEPALIVE = 0
 MUX_KIND_FRAME = 1
 MUX_KIND_META = 2
@@ -96,6 +97,7 @@ def _resize_max_side(frame: np.ndarray, max_side: int) -> np.ndarray:
         (max(1, round(w * scale)), max(1, round(h * scale))),
         interpolation=cv2.INTER_LINEAR,
     )
+
 
 STATIC_IMAGE_EXTS: frozenset[str] = frozenset(
     {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -294,11 +296,11 @@ class _FfmpegStreamDecoder:
         if stdin is None:
             return
         try:
-            for chunk in preroll:
+            for preroll_chunk in preroll:
                 if self._closed.is_set() or self._receiver.is_closed:
                     return
-                if chunk:
-                    stdin.write(chunk)
+                if preroll_chunk:
+                    stdin.write(preroll_chunk)
                     stdin.flush()
             while not self._closed.is_set() and not self._receiver.is_closed:
                 try:
@@ -887,10 +889,10 @@ class Streams:
         cpu_n = os.cpu_count() or 4
         # Keep infer_workers * ORT intra_op_threads (~2) within physical core budget to prevent HT thrashing
         default_infer_workers = max(1, min(4, cpu_n // 4))
-        infer_workers = int(os.getenv("OMNI_INFER_WORKERS", "") or default_infer_workers)
-        io_workers = int(
-            os.getenv("OMNI_IO_WORKERS", "") or max(4, min(16, cpu_n * 2))
+        infer_workers = int(
+            os.getenv("OMNI_INFER_WORKERS", "") or default_infer_workers
         )
+        io_workers = int(os.getenv("OMNI_IO_WORKERS", "") or max(4, min(16, cpu_n * 2)))
         capture_workers = int(
             os.getenv("OMNI_CAPTURE_WORKERS", "") or max(8, min(32, cpu_n * 4))
         )
@@ -905,19 +907,37 @@ class Streams:
             max_workers=max(4, capture_workers), thread_name_prefix="omni-cap"
         )
 
-    def _run_infer_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Awaitable[Any]:
+    def _run_infer_sync(
+        self, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Awaitable[Any]:
         loop = asyncio.get_running_loop()
-        call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
+        call = (
+            functools.partial(fn, *args, **kwargs)
+            if kwargs
+            else functools.partial(fn, *args)
+        )
         return loop.run_in_executor(self._infer_pool, call)
 
-    def _run_io_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Awaitable[Any]:
+    def _run_io_sync(
+        self, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Awaitable[Any]:
         loop = asyncio.get_running_loop()
-        call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
+        call = (
+            functools.partial(fn, *args, **kwargs)
+            if kwargs
+            else functools.partial(fn, *args)
+        )
         return loop.run_in_executor(self._io_pool, call)
 
-    def _run_capture_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Awaitable[Any]:
+    def _run_capture_sync(
+        self, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Awaitable[Any]:
         loop = asyncio.get_running_loop()
-        call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
+        call = (
+            functools.partial(fn, *args, **kwargs)
+            if kwargs
+            else functools.partial(fn, *args)
+        )
         return loop.run_in_executor(self._capture_pool, call)
 
     def active_realtime_ids(self) -> list[str]:
@@ -1332,14 +1352,22 @@ class Streams:
     def _build_base_engine_spec(self, s: Stream) -> AlgorithmSpec:
         cfg = s.engine_config
         engine = (cfg.engine if cfg and cfg.engine else None) or (
-            s.algorithm.engine if s.algorithm and s.algorithm.engine != "plugin" else "onnx"
+            s.algorithm.engine
+            if s.algorithm and s.algorithm.engine != "plugin"
+            else "onnx"
         )
-        raw_path = (cfg.weight or cfg.path) if cfg else (s.algorithm.path if s.algorithm else None)
+        raw_path = (
+            (cfg.weight or cfg.path)
+            if cfg
+            else (s.algorithm.path if s.algorithm else None)
+        )
         if not raw_path and engine not in ("mock", "http", "triton"):
             default_w = find_default_onnx_weight()
             if default_w is not None:
                 raw_path = str(default_w)
-        device = (cfg.device if cfg else None) or (s.algorithm.device if s.algorithm else None)
+        device = (cfg.device if cfg else None) or (
+            s.algorithm.device if s.algorithm else None
+        )
         precision = (cfg.precision if cfg else None) or (
             s.algorithm.precision if s.algorithm else None
         )
@@ -1347,11 +1375,13 @@ class Streams:
         base_thres = (
             cfg.threshold
             if cfg and cfg.threshold is not None
-            else (s.algorithm.threshold if s.algorithm and s.algorithm.threshold is not None else 0.2)
+            else (
+                s.algorithm.threshold
+                if s.algorithm and s.algorithm.threshold is not None
+                else 0.2
+            )
         )
-        cache_id = (
-            f"_base:{engine}:{raw_path or ''}:{device or 'auto'}:{precision or 'default'}:{url or ''}"
-        )
+        cache_id = f"_base:{engine}:{raw_path or ''}:{device or 'auto'}:{precision or 'default'}:{url or ''}"
         return AlgorithmSpec(
             id=cache_id,
             name=f"Stream Base ({engine})",
@@ -1372,9 +1402,8 @@ class Streams:
         mounts = _enabled_plugin_mounts(s)
         if not mounts:
             if s.algorithm is None:
-                base_spec = self._build_base_engine_spec(s)
                 res = self.registry.infer(
-                    base_spec,
+                    self._build_base_engine_spec(s),
                     {
                         "_frame": frame,
                         "annotate": False,
@@ -1445,14 +1474,18 @@ class Streams:
         max_plugin_score = 0.0
         for m in mounts:
             cls = plugin_classes.get(m.plugin)
-            uses_base = bool(cls is not None and getattr(cls, "requires_base_model", False))
+            uses_base = bool(
+                cls is not None and getattr(cls, "requires_base_model", False)
+            )
             mount_spec = AlgorithmSpec(
                 id=f"_mount:{s.id}:{m.plugin}",
                 name=m.plugin,
                 engine="plugin",
                 plugin=m.plugin,
                 path=base_spec.path if base_spec else None,
-                device=base_spec.device if base_spec else (s.engine_config.device if s.engine_config else None),
+                device=base_spec.device
+                if base_spec
+                else (s.engine_config.device if s.engine_config else None),
                 threshold=m.threshold,
                 classes=m.classes,
                 roi=s.roi,
@@ -1490,7 +1523,9 @@ class Streams:
         det_score = max((float(d["score"]) for d in merged_dets), default=0.0)
         return {
             "detections": merged_dets,
-            "all_detections": list(base_dets) if base_dets is not None else list(merged_dets),
+            "all_detections": list(base_dets)
+            if base_dets is not None
+            else list(merged_dets),
             "score": max(det_score, max_plugin_score),
             "engine": engine_label,
             "latency_ms": round(total_ms, 2),
@@ -1697,7 +1732,10 @@ class Streams:
                         if recovered_or_first:
                             state.updated_at = time.time()
                             state.meta_seq += 1
-                            self.snapshots[s.id] = {**state.meta_payload(), "image": None}
+                            self.snapshots[s.id] = {
+                                **state.meta_payload(),
+                                "image": None,
+                            }
                             state.notify_meta()
                     elif gb_session is not None and gb_session.receiver is not None:
                         rec = gb_session.receiver
@@ -1707,7 +1745,8 @@ class Streams:
                         if (
                             rec.packets == 0
                             and gb_started_mono > 0.0
-                            and (now_mono - gb_started_mono) >= _GB_NO_PACKET_RECONNECT_SEC
+                            and (now_mono - gb_started_mono)
+                            >= _GB_NO_PACKET_RECONNECT_SEC
                         ):
                             raise OSError(
                                 f"GB28181 RTP timeout: no packets received on port {rec.rtp_port}"
@@ -1715,7 +1754,8 @@ class Streams:
                         if (
                             rec.packets > 0
                             and rec.last_packet_at > 0.0
-                            and (time.time() - rec.last_packet_at) >= _GB_STALE_PACKET_RECONNECT_SEC
+                            and (time.time() - rec.last_packet_at)
+                            >= _GB_STALE_PACKET_RECONNECT_SEC
                         ):
                             raise OSError("GB28181 RTP media stream stalled")
                 except asyncio.CancelledError:
@@ -1737,9 +1777,7 @@ class Streams:
                                 self._run_capture_sync(old_sampler.close)
                             )
                         if self.gb28181 is not None:
-                            await asyncio.shield(
-                                self.gb28181.stop_play(old_gb.call_id)
-                            )
+                            await asyncio.shield(self.gb28181.stop_play(old_gb.call_id))
                     now_mono = time.monotonic()
                     if (
                         err_msg != last_err_msg
@@ -1898,7 +1936,9 @@ class Streams:
                     eff_classes = (
                         None
                         if mounts
-                        else (s.classes or (s.algorithm.classes if s.algorithm else None))
+                        else (
+                            s.classes or (s.algorithm.classes if s.algorithm else None)
+                        )
                     )
                     filtered = filter_detections(
                         raw_dets,
@@ -1964,7 +2004,8 @@ class Streams:
                     eligible = [
                         d
                         for d in tracked
-                        if float(d.get("dwell_sec", 0.0)) >= float(s.min_dwell_sec or 0.0)
+                        if float(d.get("dwell_sec", 0.0))
+                        >= float(s.min_dwell_sec or 0.0)
                         and (not s.tripwire or bool(d.get("crossed_line")))
                     ]
                     should_trigger = False
@@ -2125,8 +2166,8 @@ class Streams:
             if strip_b64:
                 trigger_input["keyframes_strip"] = strip_b64
             vlm_prompt = (
-                (s.vlm_review.prompt if s.vlm_review else None) or s.zero_shot_prompt
-            )
+                s.vlm_review.prompt if s.vlm_review else None
+            ) or s.zero_shot_prompt
             if eff_mode == "large_only" and vlm_prompt:
                 trigger_input["query"] = vlm_prompt
             await self.send(

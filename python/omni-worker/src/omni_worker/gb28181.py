@@ -598,10 +598,10 @@ class RtpStreamReceiver:
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 try:
-                    for chunk in preroll:
-                        if not chunk:
+                    for preroll_chunk in preroll:
+                        if not preroll_chunk:
                             continue
-                        self.wfile.write(chunk)
+                        self.wfile.write(preroll_chunk)
                         self.wfile.flush()
                     while not receiver._closed.is_set():
                         try:
@@ -678,7 +678,9 @@ class RtpStreamReceiver:
             return [joined]
         return preroll
 
-    def _enqueue_stream_bytes(self, data: bytes, *, is_keyframe_start: bool = False) -> None:
+    def _enqueue_stream_bytes(
+        self, data: bytes, *, is_keyframe_start: bool = False
+    ) -> None:
         if not data:
             return
         with self._queues_lock:
@@ -731,7 +733,8 @@ class RtpStreamReceiver:
                     self._mismatch_buf.append(packet)
                 if (
                     len(self._mismatch_buf) >= _SSRC_MISMATCH_PROMOTE_PKTS
-                    or (now_mono - self._mismatch_first_mono) >= _SSRC_MISMATCH_GRACE_SEC
+                    or (now_mono - self._mismatch_first_mono)
+                    >= _SSRC_MISMATCH_GRACE_SEC
                 ):
                     self._expected_ssrc = pkt_ssrc
                     buffered = self._mismatch_buf
@@ -1682,9 +1685,7 @@ class Gb28181Server:
                 return  # Ignore 100 Trying / 180 Ringing
             if msg.status_code >= 300 and addr is not None:
                 # RFC 3261: non-2xx final responses to INVITE are ACKed hop-by-hop.
-                self._send_raw(
-                    self._build_non_2xx_ack(msg, proto), addr, writer=writer
-                )
+                self._send_raw(self._build_non_2xx_ack(msg, proto), addr, writer=writer)
             fut.set_result(msg)
             return
         if 200 <= msg.status_code < 300 and call_id in self.sessions:

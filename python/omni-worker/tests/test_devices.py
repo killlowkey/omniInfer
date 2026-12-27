@@ -924,7 +924,12 @@ def test_gb28181_ssrc_mismatch_preserves_initial_keyframe_and_preroll(client):
     try:
         actual_ssrc = 0x55AA1234
         # Packet 1 carries PS Pack Header + System Header + PSM (keyframe anchor)
-        ps_key = b"\x00\x00\x01\xba" + b"\x00" * 10 + b"\x00\x00\x01\xbb\x00\x06" + b"\x11" * 6
+        ps_key = (
+            b"\x00\x00\x01\xba"
+            + b"\x00" * 10
+            + b"\x00\x00\x01\xbb\x00\x06"
+            + b"\x11" * 6
+        )
         ps_p = b"\x00\x00\x01\xe0\x00\x08\x80\x00\x00" + b"FRAME"
         for seq, payload in enumerate([ps_key, ps_p, ps_p, ps_p], start=1):
             pkt = (
@@ -971,7 +976,9 @@ def test_gb28181_ssrc_mismatch_preserves_initial_keyframe_and_preroll(client):
         deadline = time.monotonic() + 3.0
         snap_small = None
         while time.monotonic() < deadline:
-            r = client.get("/streams/snap-resize-test/snapshot?include_image=true&max_width=160")
+            r = client.get(
+                "/streams/snap-resize-test/snapshot?include_image=true&max_width=160"
+            )
             assert r.status_code == 200
             data = r.json()
             if data.get("image"):
@@ -990,4 +997,3 @@ def test_gb28181_ssrc_mismatch_preserves_initial_keyframe_and_preroll(client):
         assert snap_no_img["image"] is None
     finally:
         client.post("/streams/stop", json={"id": "snap-resize-test"})
-

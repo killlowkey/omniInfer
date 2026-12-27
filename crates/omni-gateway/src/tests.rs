@@ -518,7 +518,10 @@ async fn cluster_100k_streams_engines_and_metrics() {
         .collect();
     assert_eq!(ids.len(), 5, "unexpected page2: {page2}");
     assert!(ids.iter().all(|id| id.starts_with("page-real-")));
-    assert!(ids.contains(&"page-real-06"), "page2 should contain real stream beyond first 5: {ids:?}");
+    assert!(
+        ids.contains(&"page-real-06"),
+        "page2 should contain real stream beyond first 5: {ids:?}"
+    );
     assert_eq!(page2["page"], 2);
 
     // 4. Cluster overview & Prometheus metrics
@@ -3454,7 +3457,11 @@ async fn alert_semantic_search_caches_rerank_and_cools_down_failing_llm() {
         assert_eq!(r["search_mode"], "llm_rerank");
         assert_eq!(r["total"], 1);
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "second search should hit rerank cache");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "second search should hit rerank cache"
+    );
 
     // 2. Upstream LLM error falls back to lexical_hybrid and puts model into cooldown.
     let fail_r: Value = client
@@ -3469,7 +3476,10 @@ async fn alert_semantic_search_caches_rerank_and_cools_down_failing_llm() {
         .unwrap();
     assert_eq!(fail_r["search_mode"], "lexical_hybrid");
     let calls_after_fail = calls.load(Ordering::SeqCst);
-    assert!(calls_after_fail >= 2, "failing search should attempt /chat at least once");
+    assert!(
+        calls_after_fail >= 2,
+        "failing search should attempt /chat at least once"
+    );
 
     // Next distinct query during cooldown skips /chat immediately and uses lexical_hybrid.
     let cooled: Value = client
@@ -3602,7 +3612,12 @@ async fn visual_search_matches_color_clothing_phone_and_rejects_wrong_color() {
         },
         "vlm_review": null
     });
-    for a in [&white_and_phone, &black_and_phone, &white_only, &layered_jacket] {
+    for a in [
+        &white_and_phone,
+        &black_and_phone,
+        &white_only,
+        &layered_jacket,
+    ] {
         app.db.put("alerts", a).unwrap();
         app.index_alert_record(a).unwrap();
     }
@@ -3632,10 +3647,22 @@ async fn visual_search_matches_color_clothing_phone_and_rejects_wrong_color() {
             .iter()
             .filter_map(|x| x["id"].as_str())
             .collect();
-        assert!(ids.contains(&"al_white_phone"), "query {q} missed al_white_phone: {res}");
-        assert!(ids.contains(&"al_white_only"), "query {q} missed al_white_only: {res}");
-        assert!(ids.contains(&"al_layered_white"), "query {q} missed al_layered_white: {res}");
-        assert!(!ids.contains(&"al_black_phone"), "query {q} falsely matched black shirt: {res}");
+        assert!(
+            ids.contains(&"al_white_phone"),
+            "query {q} missed al_white_phone: {res}"
+        );
+        assert!(
+            ids.contains(&"al_white_only"),
+            "query {q} missed al_white_only: {res}"
+        );
+        assert!(
+            ids.contains(&"al_layered_white"),
+            "query {q} missed al_layered_white: {res}"
+        );
+        assert!(
+            !ids.contains(&"al_black_phone"),
+            "query {q} falsely matched black shirt: {res}"
+        );
         assert!(
             res["items"][0]["search_reason"]
                 .as_str()
@@ -3677,7 +3704,11 @@ async fn visual_search_matches_color_clothing_phone_and_rejects_wrong_color() {
         .await
         .unwrap();
     let items = comp_res["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1, "strict AND should return only 2/2 match: {comp_res}");
+    assert_eq!(
+        items.len(),
+        1,
+        "strict AND should return only 2/2 match: {comp_res}"
+    );
     assert_eq!(items[0]["id"], "al_white_phone");
     assert!(
         items[0]["search_reason"]
@@ -3971,7 +4002,10 @@ async fn vlm_review_uses_batch_crop_compact_prompt_system_and_persists_scene_tag
         ]
     });
 
-    let r1 = app.run("batch_vlm_pipe", input.clone(), None).await.unwrap();
+    let r1 = app
+        .run("batch_vlm_pipe", input.clone(), None)
+        .await
+        .unwrap();
     assert_eq!(r1["confirmed"], true);
 
     // Check /crop/batch payload
@@ -3980,28 +4014,40 @@ async fn vlm_review_uses_batch_crop_compact_prompt_system_and_persists_scene_tag
     assert_eq!(batch_payload["boxes"].as_array().unwrap().len(), 2);
 
     // Check /chat payload: system prompt, max_tokens=320, reasoning_effort=none, compact detections, scene_tags schema
-    let reqs = chat_reqs.lock().unwrap();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0]["max_tokens"], 320);
-    assert_eq!(reqs[0]["temperature"], 0.1);
-    assert_eq!(reqs[0]["reasoning_effort"], "none");
-    assert_eq!(reqs[0]["messages"][0]["role"], "system");
-    let sys_txt = reqs[0]["messages"][0]["content"].as_str().unwrap();
-    assert!(sys_txt.contains("scene_tags"));
-    assert!(sys_txt.contains("海报"));
-    let user_txt = reqs[0]["messages"][1]["content"][0]["text"].as_str().unwrap();
-    assert!(user_txt.contains("1. no_helmet 72% [120,40,211,181] 停留5.2s"), "got: {user_txt}");
-    assert!(!user_txt.contains("0.723456789012345"), "raw float leaked: {user_txt}");
-    assert_eq!(
-        reqs[0]["response_format"]["json_schema"]["schema"]["properties"]["scene_tags"]["type"],
-        "string"
-    );
-    drop(reqs);
+    {
+        let reqs = chat_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["max_tokens"], 320);
+        assert_eq!(reqs[0]["temperature"], 0.1);
+        assert_eq!(reqs[0]["reasoning_effort"], "none");
+        assert_eq!(reqs[0]["messages"][0]["role"], "system");
+        let sys_txt = reqs[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(sys_txt.contains("scene_tags"));
+        assert!(sys_txt.contains("海报"));
+        let user_txt = reqs[0]["messages"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            user_txt.contains("1. no_helmet 72% [120,40,211,181] 停留5.2s"),
+            "got: {user_txt}"
+        );
+        assert!(
+            !user_txt.contains("0.723456789012345"),
+            "raw float leaked: {user_txt}"
+        );
+        assert_eq!(
+            reqs[0]["response_format"]["json_schema"]["schema"]["properties"]["scene_tags"]["type"],
+            "string"
+        );
+    }
 
     // Verify scene_tags persisted into vlm_review & visual_index & searchable
     let alert_id = r1["alert_id"].as_str().unwrap();
     let alert = app.db.get("alerts", alert_id).unwrap();
-    assert_eq!(alert["vlm_review"]["scene_tags"], json!(["白色上衣", "手持手机", "车间通道"]));
+    assert_eq!(
+        alert["vlm_review"]["scene_tags"],
+        json!(["白色上衣", "手持手机", "车间通道"])
+    );
     assert!(
         alert["visual_index"]["tags"]
             .as_array()
@@ -4092,10 +4138,17 @@ async fn default_alert_search_skips_slow_llm_and_returns_fast() {
         .await
         .unwrap();
     let elapsed_ms = t0.elapsed().as_millis();
-    assert!(elapsed_ms < 500, "default search should be fast, took {elapsed_ms}ms");
+    assert!(
+        elapsed_ms < 500,
+        "default search should be fast, took {elapsed_ms}ms"
+    );
     assert_eq!(res["search_mode"], "lexical_hybrid");
     assert_eq!(res["total"], 1);
-    assert_eq!(chat_calls.load(Ordering::SeqCst), 0, "default search must not call slow LLM");
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "default search must not call slow LLM"
+    );
 
     // Opt-in rerank=true respects strict 2200ms timeout and falls back gracefully
     let t1 = std::time::Instant::now();
@@ -4110,7 +4163,10 @@ async fn default_alert_search_skips_slow_llm_and_returns_fast() {
         .await
         .unwrap();
     let rerank_elapsed_ms = t1.elapsed().as_millis();
-    assert!(rerank_elapsed_ms < 3500, "rerank should time out at ~2200ms, took {rerank_elapsed_ms}ms");
+    assert!(
+        rerank_elapsed_ms < 3500,
+        "rerank should time out at ~2200ms, took {rerank_elapsed_ms}ms"
+    );
     assert_eq!(rerank_res["search_mode"], "lexical_hybrid");
     assert_eq!(rerank_res["total"], 1);
 }
@@ -4119,7 +4175,9 @@ async fn default_alert_search_skips_slow_llm_and_returns_fast() {
 async fn open_vocab_vlm_caption_string_scene_tags_and_compound_chinese_queries() {
     // 1. normalize_scene_tags accepts both comma-separated strings (qwen3-vl:2b safe) and arrays
     assert_eq!(
-        flows::normalize_scene_tags(Some(&json!("白色上衣，手持手机、红色凳子; 办公室\n白色上衣"))),
+        flows::normalize_scene_tags(Some(&json!(
+            "白色上衣，手持手机、红色凳子; 办公室\n白色上衣"
+        ))),
         vec!["白色上衣", "手持手机", "红色凳子", "办公室"]
     );
     assert_eq!(
@@ -4295,7 +4353,10 @@ async fn open_vocab_vlm_caption_string_scene_tags_and_compound_chinese_queries()
         assert_eq!(res["search_mode"], "visual_hybrid", "query={q}");
         let items = res["items"].as_array().unwrap();
         assert!(!items.is_empty(), "query {q} returned no hits: {res}");
-        assert_eq!(items[0]["id"], "al_openvocab", "query {q} ranked wrong top item: {res}");
+        assert_eq!(
+            items[0]["id"], "al_openvocab",
+            "query {q} ranked wrong top item: {res}"
+        );
         if items.len() > 1 {
             let top = items[0]["search_score"].as_f64().unwrap();
             let second = items[1]["search_score"].as_f64().unwrap();
@@ -4314,7 +4375,10 @@ async fn strict_and_gender_exclusivity_unmatched_remainder_light_white_and_v1_up
     assert_eq!(c_girl.len(), 2, "got: {c_girl:?}");
     let c_rem = alerts::parse_query_clauses_for_test("白色衣服戴口罩");
     assert_eq!(c_rem.len(), 2, "got: {c_rem:?}");
-    assert!(c_rem.iter().any(|s| s.contains("戴口罩")), "unmatched remainder lost: {c_rem:?}");
+    assert!(
+        c_rem.iter().any(|s| s.contains("戴口罩")),
+        "unmatched remainder lost: {c_rem:?}"
+    );
     let c_glass = alerts::parse_query_clauses_for_test("白色衣服戴眼镜");
     assert_eq!(c_glass.len(), 2, "got: {c_glass:?}");
 
@@ -4671,41 +4735,69 @@ async fn strict_and_gender_exclusivity_unmatched_remainder_light_white_and_v1_up
     let wg = search("白色衣服的女孩").await;
     let wg_items = wg["items"].as_array().unwrap();
     let wg_ids: Vec<&str> = wg_items.iter().filter_map(|x| x["id"].as_str()).collect();
-    assert_eq!(wg_ids, vec!["al_white_girl", "al_light_jacket_girl"], "got: {wg}");
+    assert_eq!(
+        wg_ids,
+        vec!["al_white_girl", "al_light_jacket_girl"],
+        "got: {wg}"
+    );
     assert!(
-        wg_items[0]["search_score"].as_f64().unwrap() > wg_items[1]["search_score"].as_f64().unwrap(),
+        wg_items[0]["search_score"].as_f64().unwrap()
+            > wg_items[1]["search_score"].as_f64().unwrap(),
         "pure white must rank strictly above light jacket: {wg}"
     );
 
     // b) "拿着手机的女孩" returns only phone_girl
     let pg = search("拿着手机的女孩").await;
-    let pg_ids: Vec<&str> = pg["items"].as_array().unwrap().iter().filter_map(|x| x["id"].as_str()).collect();
+    let pg_ids: Vec<&str> = pg["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
     assert_eq!(pg_ids, vec!["al_phone_girl"], "got: {pg}");
 
     // c) "白色衣服的男人" returns only white_man (never "其他"/"human" false positives or women)
     let wm = search("白色衣服的男人").await;
-    let wm_ids: Vec<&str> = wm["items"].as_array().unwrap().iter().filter_map(|x| x["id"].as_str()).collect();
+    let wm_ids: Vec<&str> = wm["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
     assert_eq!(wm_ids, vec!["al_white_man"], "got: {wm}");
 
     // d) "白色衣服戴眼镜" enforces both white clothes AND glasses
     let wgla = search("白色衣服戴眼镜").await;
-    let wgla_ids: Vec<&str> = wgla["items"].as_array().unwrap().iter().filter_map(|x| x["id"].as_str()).collect();
+    let wgla_ids: Vec<&str> = wgla["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
     assert_eq!(wgla_ids, vec!["al_white_glasses"], "got: {wgla}");
 
     // e) Controlled fallback when strict AND returns 0: keeps color & gender exclusivity, caps score <= 0.52
     let no_color_girl = search("紫色衣服的女孩").await;
-    assert_eq!(no_color_girl["total"], 0, "single-color & gender exclusivity must hold in fallback: {no_color_girl}");
+    assert_eq!(
+        no_color_girl["total"], 0,
+        "single-color & gender exclusivity must hold in fallback: {no_color_girl}"
+    );
 
     let mask_fb = search("白色衣服戴口罩").await;
     let fb_items = mask_fb["items"].as_array().unwrap();
-    assert!(!fb_items.is_empty(), "expected controlled fallback for white clothes: {mask_fb}");
+    assert!(
+        !fb_items.is_empty(),
+        "expected controlled fallback for white clothes: {mask_fb}"
+    );
     for item in fb_items {
         assert!(
             item["search_score"].as_f64().unwrap() <= 0.52,
             "fallback score must be <= 0.52: {item}"
         );
         assert!(
-            item["search_reason"].as_str().is_some_and(|r| r.starts_with("部分命中：")),
+            item["search_reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("部分命中：")),
             "fallback reason must be labeled 部分命中：: {item}"
         );
     }
@@ -4722,7 +4814,10 @@ async fn strict_and_gender_exclusivity_unmatched_remainder_light_white_and_v1_up
         .await
         .unwrap();
     assert_eq!(reidx["ok"], true);
-    assert_eq!(reidx["vlm_queued"], 1, "expected v1 alert to be queued for upgrade: {reidx}");
+    assert_eq!(
+        reidx["vlm_queued"], 1,
+        "expected v1 alert to be queued for upgrade: {reidx}"
+    );
 
     for _ in 0..40 {
         let cur = app.db.get("alerts", "al_v1_stale").unwrap();
@@ -4762,7 +4857,10 @@ async fn default_fast_vlm_compact_hits_rerank_and_timeout_fallback() {
                 cc.fetch_add(1, Ordering::SeqCst);
                 *lr.lock().unwrap() = Some(body.clone());
                 if fm.load(Ordering::SeqCst) {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "vlm down"})));
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": "vlm down"})),
+                    );
                 }
                 let prompt = body["messages"][0]["content"].as_str().unwrap_or("");
                 let mut hit_idx = None;
@@ -4971,16 +5069,34 @@ async fn default_fast_vlm_compact_hits_rerank_and_timeout_fallback() {
         .iter()
         .filter_map(|x| x["id"].as_str())
         .collect();
-    assert_eq!(fb_ids, vec!["al_girl_glasses"], "0 men may leak on fallback: {fb_res}");
+    assert_eq!(
+        fb_ids,
+        vec!["al_girl_glasses"],
+        "0 men may leak on fallback: {fb_res}"
+    );
 
     // 4. Lightweight model matcher rejects 14b/32b/72b while accepting 2b/3b/1.5b/flash
-    assert!(!alerts::is_lightweight_rerank_model(&json!({"id": "m1", "type": "llm", "model": "qwen2.5:14b"})));
-    assert!(!alerts::is_lightweight_rerank_model(&json!({"id": "m2", "type": "llm", "model": "qwen2.5:32b"})));
-    assert!(!alerts::is_lightweight_rerank_model(&json!({"id": "m3", "type": "llm", "model": "qwen2.5:72b"})));
-    assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m4", "type": "vlm", "model": "qwen3-vl:2b"})));
-    assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m5", "type": "llm", "model": "qwen2.5:3b"})));
-    assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m6", "type": "llm", "model": "qwen2.5:1.5b"})));
-    assert!(alerts::is_lightweight_rerank_model(&json!({"id": "m7", "type": "llm", "model": "gemini-2.5-flash"})));
+    assert!(!alerts::is_lightweight_rerank_model(
+        &json!({"id": "m1", "type": "llm", "model": "qwen2.5:14b"})
+    ));
+    assert!(!alerts::is_lightweight_rerank_model(
+        &json!({"id": "m2", "type": "llm", "model": "qwen2.5:32b"})
+    ));
+    assert!(!alerts::is_lightweight_rerank_model(
+        &json!({"id": "m3", "type": "llm", "model": "qwen2.5:72b"})
+    ));
+    assert!(alerts::is_lightweight_rerank_model(
+        &json!({"id": "m4", "type": "vlm", "model": "qwen3-vl:2b"})
+    ));
+    assert!(alerts::is_lightweight_rerank_model(
+        &json!({"id": "m5", "type": "llm", "model": "qwen2.5:3b"})
+    ));
+    assert!(alerts::is_lightweight_rerank_model(
+        &json!({"id": "m6", "type": "llm", "model": "qwen2.5:1.5b"})
+    ));
+    assert!(alerts::is_lightweight_rerank_model(
+        &json!({"id": "m7", "type": "llm", "model": "gemini-2.5-flash"})
+    ));
 }
 
 #[tokio::test]
@@ -5101,7 +5217,11 @@ async fn multi_person_search_binds_attributes_to_same_person_including_rerank() 
         .iter()
         .filter_map(|x| x["id"].as_str())
         .collect();
-    assert_eq!(s1_ids, vec!["al_same_person"], "cross-person attributes must not stitch: {s1}");
+    assert_eq!(
+        s1_ids,
+        vec!["al_same_person"],
+        "cross-person attributes must not stitch: {s1}"
+    );
 
     // Stage 2 (rerank: true): stitched alert must be excluded both before and after rerank
     let s2: Value = client
@@ -5121,7 +5241,11 @@ async fn multi_person_search_binds_attributes_to_same_person_including_rerank() 
         .iter()
         .filter_map(|x| x["id"].as_str())
         .collect();
-    assert_eq!(s2_ids, vec!["al_same_person"], "rerank must also enforce single-person binding: {s2}");
+    assert_eq!(
+        s2_ids,
+        vec!["al_same_person"],
+        "rerank must also enforce single-person binding: {s2}"
+    );
     assert!(
         rerank_prompt_seen.lock().unwrap().contains("同一个人"),
         "rerank prompt should state single-person constraint"
@@ -5219,7 +5343,12 @@ async fn multi_person_search_binds_attributes_to_same_person_including_rerank() 
         },
         "vlm_review": null
     });
-    for a in [&only_stitched, &single_vlm_rescue, &multi_no_pos_vlm_rescue, &img_seed] {
+    for a in [
+        &only_stitched,
+        &single_vlm_rescue,
+        &multi_no_pos_vlm_rescue,
+        &img_seed,
+    ] {
         stitched_only_app.db.put("alerts", a).unwrap();
         stitched_only_app.index_alert_record(a).unwrap();
     }
@@ -5237,7 +5366,10 @@ async fn multi_person_search_binds_attributes_to_same_person_including_rerank() 
         .json()
         .await
         .unwrap();
-    assert_eq!(fb_stitched["total"], 0, "stitched alert must not leak via fallback: {fb_stitched}");
+    assert_eq!(
+        fb_stitched["total"], 0,
+        "stitched alert must not leak via fallback: {fb_stitched}"
+    );
 
     // Image + text combined search must also exclude stitched alert
     let img_txt_stitched: Value = client
@@ -5250,7 +5382,10 @@ async fn multi_person_search_binds_attributes_to_same_person_including_rerank() 
         .json()
         .await
         .unwrap();
-    assert_eq!(img_txt_stitched["total"], 0, "image+text search must not leak stitched alert: {img_txt_stitched}");
+    assert_eq!(
+        img_txt_stitched["total"], 0,
+        "image+text search must not leak stitched alert: {img_txt_stitched}"
+    );
 
     // Single-person alert with has_phone=false keeps VLM fallback recall
     let single_res: Value = client
@@ -5263,7 +5398,10 @@ async fn multi_person_search_binds_attributes_to_same_person_including_rerank() 
         .json()
         .await
         .unwrap();
-    assert_eq!(single_res["total"], 1, "single-person VLM fallback must be preserved: {single_res}");
+    assert_eq!(
+        single_res["total"], 1,
+        "single-person VLM fallback must be preserved: {single_res}"
+    );
     assert_eq!(single_res["items"][0]["id"], "al_single_vlm");
 
     // Multi-person alert with all has_phone=false (no positive evidence) keeps VLM fallback recall
@@ -5277,7 +5415,10 @@ async fn multi_person_search_binds_attributes_to_same_person_including_rerank() 
         .json()
         .await
         .unwrap();
-    assert_eq!(multi_res["total"], 1, "multi-person without positive phone evidence must keep VLM fallback: {multi_res}");
+    assert_eq!(
+        multi_res["total"], 1,
+        "multi-person without positive phone evidence must keep VLM fallback: {multi_res}"
+    );
     assert_eq!(multi_res["items"][0]["id"], "al_multi_no_pos_vlm");
 }
 
@@ -5292,18 +5433,16 @@ async fn image_search_supports_upload_and_source_alert_with_filters_tenant_and_l
     let ws_srv = worker_status.clone();
 
     let hist_a = vec![
-        0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8,
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.8,
+        0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.8,
         0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.2,
     ];
     let mut hist_a_comp = hist_a.clone();
     hist_a_comp[0] = 0.78;
     hist_a_comp[8] = 0.22;
     let hist_diff_layout = vec![
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.2,
-        0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.2, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8,
         0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.8, 0.0,
     ];
     let hist_q_ret = hist_a.clone();
@@ -5471,7 +5610,14 @@ async fn image_search_supports_upload_and_source_alert_with_filters_tenant_and_l
         }
     });
 
-    for a in [&al_src, &al_compressed, &al_same_color_diff_img, &al_legacy, &al_empty, &al_other_tenant] {
+    for a in [
+        &al_src,
+        &al_compressed,
+        &al_same_color_diff_img,
+        &al_legacy,
+        &al_empty,
+        &al_other_tenant,
+    ] {
         app.db.put("alerts", a).unwrap();
     }
 
@@ -5499,11 +5645,28 @@ async fn image_search_supports_upload_and_source_alert_with_filters_tenant_and_l
         .collect();
     assert!(!src_ids.contains(&"al_src"), "must exclude self");
     assert!(!src_ids.contains(&"al_t2"), "must isolate tenant");
-    assert!(!src_ids.contains(&"al_empty"), "empty visual_index must not match");
-    assert!(!src_ids.contains(&"al_diff_layout"), "same-color different layout should not beat/match");
-    assert_eq!(src_ids.first().copied(), Some("al_comp"), "compressed match must rank #1: {r_src}");
-    assert!(src_ids.contains(&"al_legacy"), "legacy index should degrade gracefully: {r_src}");
-    assert_eq!(describe_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "featured source alert needs 0 worker calls");
+    assert!(
+        !src_ids.contains(&"al_empty"),
+        "empty visual_index must not match"
+    );
+    assert!(
+        !src_ids.contains(&"al_diff_layout"),
+        "same-color different layout should not beat/match"
+    );
+    assert_eq!(
+        src_ids.first().copied(),
+        Some("al_comp"),
+        "compressed match must rank #1: {r_src}"
+    );
+    assert!(
+        src_ids.contains(&"al_legacy"),
+        "legacy index should degrade gracefully: {r_src}"
+    );
+    assert_eq!(
+        describe_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "featured source alert needs 0 worker calls"
+    );
 
     // 2. Cross-tenant source_alert_id is denied with 403
     let r_forbid = client
@@ -5526,7 +5689,11 @@ async fn image_search_supports_upload_and_source_alert_with_filters_tenant_and_l
         .json()
         .await
         .unwrap();
-    assert_eq!(describe_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "upload must call worker once");
+    assert_eq!(
+        describe_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "upload must call worker once"
+    );
     let up_ids: Vec<&str> = r_up["items"]
         .as_array()
         .unwrap()
@@ -5534,7 +5701,10 @@ async fn image_search_supports_upload_and_source_alert_with_filters_tenant_and_l
         .filter_map(|x| x["id"].as_str())
         .collect();
     assert!(up_ids.contains(&"al_src") && up_ids.contains(&"al_comp"));
-    assert!(!up_ids.contains(&"al_legacy"), "stream_id=cam_a filter must exclude cam_b");
+    assert!(
+        !up_ids.contains(&"al_legacy"),
+        "stream_id=cam_a filter must exclude cam_b"
+    );
 
     // 4. Reject SVG & GIF payloads with 400
     let r_svg = client
@@ -5553,7 +5723,11 @@ async fn image_search_supports_upload_and_source_alert_with_filters_tenant_and_l
         .send()
         .await
         .unwrap();
-    assert_eq!(r_gif.status(), StatusCode::BAD_REQUEST, "GIF must be rejected consistently with worker");
+    assert_eq!(
+        r_gif.status(),
+        StatusCode::BAD_REQUEST,
+        "GIF must be rejected consistently with worker"
+    );
 
     // 5. Worker 400 decode error maps to 400 (not 503)
     worker_status.store(400, std::sync::atomic::Ordering::SeqCst);
@@ -5564,7 +5738,11 @@ async fn image_search_supports_upload_and_source_alert_with_filters_tenant_and_l
         .send()
         .await
         .unwrap();
-    assert_eq!(r_bad_decode.status(), StatusCode::BAD_REQUEST, "worker 4xx decode error must return 400");
+    assert_eq!(
+        r_bad_decode.status(),
+        StatusCode::BAD_REQUEST,
+        "worker 4xx decode error must return 400"
+    );
 
     // 6. Worker 500 failure on upload keeps returning 503 cleanly
     worker_status.store(500, std::sync::atomic::Ordering::SeqCst);
@@ -5610,23 +5788,28 @@ async fn alerts_reindex_backfills_missing_image_features_on_legacy_index() {
     app.artifacts
         .save_evidence_base64(aid, "full.jpg", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=")
         .unwrap();
-    app.db.put("alerts", &json!({
-        "id": aid,
-        "stream_id": "cam_1",
-        "pipeline_id": "sec",
-        "created": now(),
-        "status": "pending",
-        "triage_result": "confirmed",
-        "small_model": {"score": 0.9, "detections": [{"label": "person", "score": 0.9}]},
-        "visual_index": {
-            "objects": ["person"],
-            "object_zh": ["人"],
-            "colors": ["蓝色"],
-            "tags": ["人", "蓝色上衣"],
-            "caption": "旧索引文本"
-        },
-        "evidence": {"full": "full.jpg"}
-    })).unwrap();
+    app.db
+        .put(
+            "alerts",
+            &json!({
+                "id": aid,
+                "stream_id": "cam_1",
+                "pipeline_id": "sec",
+                "created": now(),
+                "status": "pending",
+                "triage_result": "confirmed",
+                "small_model": {"score": 0.9, "detections": [{"label": "person", "score": 0.9}]},
+                "visual_index": {
+                    "objects": ["person"],
+                    "object_zh": ["人"],
+                    "colors": ["蓝色"],
+                    "tags": ["人", "蓝色上衣"],
+                    "caption": "旧索引文本"
+                },
+                "evidence": {"full": "full.jpg"}
+            }),
+        )
+        .unwrap();
 
     let base = serve(app.clone().router("")).await;
     let cookie = admin_cookie(&app);
@@ -5641,7 +5824,10 @@ async fn alerts_reindex_backfills_missing_image_features_on_legacy_index() {
         .json()
         .await
         .unwrap();
-    assert_eq!(res["updated"], 1, "legacy alert lacking image features should backfill even with force=false: {res}");
+    assert_eq!(
+        res["updated"], 1,
+        "legacy alert lacking image features should backfill even with force=false: {res}"
+    );
     let updated = app.db.get("alerts", aid).unwrap();
     assert_eq!(updated["visual_index"]["dhash"], "1234567890abcdef");
     assert_eq!(updated["visual_index"]["color_hist"], json!([0.5, 0.5]));

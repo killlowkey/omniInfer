@@ -6,7 +6,9 @@ services:
       dockerfile: deploy/Dockerfile.server
     restart: unless-stopped
     environment:
-      OMNI_ADMIN_KEY: ${OMNI_ADMIN_KEY:?set OMNI_ADMIN_KEY}
+      OMNI_ADMIN_USER: ${OMNI_ADMIN_USER:-admin}
+      # Older installs generated OMNI_ADMIN_KEY in .env.
+      OMNI_ADMIN_PASSWORD: ${OMNI_ADMIN_PASSWORD:-${OMNI_ADMIN_KEY:?set OMNI_ADMIN_PASSWORD}}
       OMNI_WORKER_TOKEN: ${OMNI_WORKER_TOKEN:?set OMNI_WORKER_TOKEN}
       OMNI_ALLOW_PLUGIN_EDIT: ${OMNI_ALLOW_PLUGIN_EDIT:-0}
       OMNI_LOG_LEVEL: ${OMNI_LOG_LEVEL:-info,tower_http=warn}

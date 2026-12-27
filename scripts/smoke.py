@@ -67,14 +67,16 @@ def wait(check, seconds=120):
 
 def run(env, sink, children):
     base = env["OMNI_SERVER_URL"]
-    admin = env["OMNI_ADMIN_KEY"]
+    admin = None
     prefix = "/api/v1/"
 
-    def call(path, data=None, key=admin, stream=False):
+    def call(path, data=None, key=None, stream=False):
+        if key is None:
+            key = admin
         headers = {"Content-Type": "application/json"}
         if path == "/v1/messages":
             headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
-        else:
+        elif key is not None:
             headers.update({"Authorization": "Bearer " + key})
         req = Request(
             base + path,
@@ -92,6 +94,10 @@ def run(env, sink, children):
             return json.load(resp)
 
     wait(lambda: call("/health"))
+    admin = call(
+        prefix + "auth/login",
+        {"username": env["OMNI_ADMIN_USER"], "password": env["OMNI_ADMIN_PASSWORD"]},
+    )["token"]
     wait(
         lambda: (
             call(prefix + "nodes")
@@ -128,7 +134,7 @@ def run(env, sink, children):
         call(prefix + "nodes", key=key)
         raise AssertionError("scope bypass")
     except HTTPError as e:
-        assert e.code == 403
+        assert e.code == 401
     body = {
         "model": "demo",
         "max_tokens": 128,
@@ -261,7 +267,8 @@ if __name__ == "__main__":
                 OMNI_WORKER_HOST="127.0.0.1",
                 OMNI_WORKER_URL=f"http://127.0.0.1:{worker}",
                 OMNI_DB=str(Path(tmp) / "smoke.sqlite"),
-                OMNI_ADMIN_KEY=secrets.token_hex(24),
+                OMNI_ADMIN_USER="admin",
+                OMNI_ADMIN_PASSWORD=secrets.token_hex(24),
                 OMNI_WORKER_TOKEN=secrets.token_hex(24),
                 OMNI_ALLOW_PLUGIN_EDIT="1",
                 OMNI_ALLOW_PRIVATE_URLS="1",

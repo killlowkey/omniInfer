@@ -394,9 +394,16 @@ impl VectorStore for SqliteHybridVectorStore {
             };
             let mut sims = Vec::with_capacity(cached.len());
             for item in cached.iter() {
-                ensure!(vector.len() == item.values.len(), "embedding dimensions changed");
+                ensure!(
+                    vector.len() == item.values.len(),
+                    "embedding dimensions changed"
+                );
                 // Vectors are sparse frequency histograms: skip full cosine when dot product is zero.
-                let dot: f32 = vector.iter().zip(item.values.iter()).map(|(a, b)| a * b).sum();
+                let dot: f32 = vector
+                    .iter()
+                    .zip(item.values.iter())
+                    .map(|(a, b)| a * b)
+                    .sum();
                 if dot <= 0.0 {
                     continue;
                 }
@@ -422,11 +429,7 @@ impl VectorStore for SqliteHybridVectorStore {
 
         // Phase 3: fetch only the top-K chunk bodies in one IN query via pooled reader.
         let ids: Vec<i64> = hits.iter().map(|(id, _)| *id).collect();
-        let placeholders = ids
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(",");
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
             "SELECT id,document,title,ordinal,content FROM kb_chunks WHERE id IN ({placeholders})"
         );

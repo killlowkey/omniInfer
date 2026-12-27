@@ -212,7 +212,10 @@ async def test_ollama_reasoning_extraction_and_structured_options(monkeypatch):
                         "created": 10,
                         "model": "qwen3-vl:2b",
                         "choices": [
-                            {"index": 0, "delta": {"content": "", "reasoning": "think "}}
+                            {
+                                "index": 0,
+                                "delta": {"content": "", "reasoning": "think "},
+                            }
                         ],
                     },
                     {
@@ -220,9 +223,7 @@ async def test_ollama_reasoning_extraction_and_structured_options(monkeypatch):
                         "object": "chat.completion.chunk",
                         "created": 10,
                         "model": "qwen3-vl:2b",
-                        "choices": [
-                            {"index": 0, "delta": {"content": "最终答复"}}
-                        ],
+                        "choices": [{"index": 0, "delta": {"content": "最终答复"}}],
                     },
                 ]
             )

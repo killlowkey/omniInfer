@@ -852,8 +852,16 @@ def test_exclude_rois_tripwire_schedule_strip_and_padded_crop(client):
 
     # 1. Exclude ROI polygon filters detections inside masked zone while keeping others
     dets = [
-        {"label": "person", "score": 0.9, "box": [10, 10, 30, 30]},  # center (20,20) -> inside exclude
-        {"label": "person", "score": 0.85, "box": [120, 120, 160, 160]},  # center (140,140) -> kept
+        {
+            "label": "person",
+            "score": 0.9,
+            "box": [10, 10, 30, 30],
+        },  # center (20,20) -> inside exclude
+        {
+            "label": "person",
+            "score": 0.85,
+            "box": [120, 120, 160, 160],
+        },  # center (140,140) -> kept
     ]
     exclude_poly = [[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]]
     kept = filter_detections(dets, 200, 200, exclude_rois=[exclude_poly])
@@ -931,7 +939,11 @@ def test_multi_plugin_shared_engine_and_supported_labels(client):
             "engine_config": {"engine": "mock", "threshold": 0.25},
             "plugins": [
                 {"plugin": "object_detect", "enabled": True, "classes": ["person"]},
-                {"plugin": "ppe_safety", "enabled": True, "classes": ["no_helmet", "no_vest"]},
+                {
+                    "plugin": "ppe_safety",
+                    "enabled": True,
+                    "classes": ["no_helmet", "no_vest"],
+                },
                 {"plugin": "fire_smoke", "enabled": True, "classes": ["fire", "smoke"]},
             ],
         }
@@ -955,8 +967,14 @@ def test_multi_plugin_shared_engine_and_supported_labels(client):
 
     assert base_calls == 1, f"expected shared base engine to run once, got {base_calls}"
     assert set(out["active_plugins"]) == {"object_detect", "ppe_safety", "fire_smoke"}
-    assert any(d.get("plugin") == "object_detect" and d["label"] == "person" for d in out["detections"])
-    assert any(d.get("plugin") == "ppe_safety" and d["label"] in ("no_helmet", "no_vest") for d in out["detections"])
+    assert any(
+        d.get("plugin") == "object_detect" and d["label"] == "person"
+        for d in out["detections"]
+    )
+    assert any(
+        d.get("plugin") == "ppe_safety" and d["label"] in ("no_helmet", "no_vest")
+        for d in out["detections"]
+    )
     assert "object_detect" in out["plugin_results"]
     assert "ppe_safety" in out["plugin_results"]
     assert "fire_smoke" in out["plugin_results"]
@@ -974,7 +992,9 @@ def test_multi_plugin_shared_engine_and_supported_labels(client):
                 "cooldown": 5.0,
                 "analysis_mode": "small_only",
                 "engine_config": {"engine": "mock"},
-                "plugins": [{"plugin": "object_detect", "enabled": True, "classes": ["person"]}],
+                "plugins": [
+                    {"plugin": "object_detect", "enabled": True, "classes": ["person"]}
+                ],
             },
         ),
         (
@@ -994,7 +1014,6 @@ def test_multi_plugin_shared_engine_and_supported_labels(client):
         r = client.post("/streams/start", json=payload)
         assert r.status_code == 200, r.text
         client.post("/streams/stop", json={"id": mode_id})
-
 
     # 5. /crop with pad_ratio expands cropped area
     canvas = np.zeros((200, 200, 3), dtype=np.uint8)

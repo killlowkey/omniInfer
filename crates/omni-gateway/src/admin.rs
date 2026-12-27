@@ -692,9 +692,7 @@ pub(crate) fn normalize_and_validate_stream(app: &App, v: &mut Value) -> anyhow:
         }
         v["vlm_review"] = normalized_review;
     } else {
-        let has_plugins = v["plugins"]
-            .as_array()
-            .is_some_and(|arr| !arr.is_empty());
+        let has_plugins = v["plugins"].as_array().is_some_and(|arr| !arr.is_empty());
         if has_plugins {
             let arr = v["plugins"].as_array().context("plugins must be a list")?;
             let mut normalized_plugins = Vec::with_capacity(arr.len());
@@ -745,7 +743,9 @@ pub(crate) fn normalize_and_validate_stream(app: &App, v: &mut Value) -> anyhow:
             } else {
                 let fallback_eng = v["engine"]
                     .as_str()
-                    .filter(|s| !s.is_empty() && *s != "plugin" && *s != "large_only" && *s != "zero_shot")
+                    .filter(|s| {
+                        !s.is_empty() && *s != "plugin" && *s != "large_only" && *s != "zero_shot"
+                    })
                     .unwrap_or("onnx");
                 json!({"engine": fallback_eng})
             };
@@ -783,7 +783,9 @@ pub(crate) fn normalize_and_validate_stream(app: &App, v: &mut Value) -> anyhow:
         } else {
             let algo = app.db.get("algorithms", field(v, "algorithm_id")?)?;
             if v["engine"].is_null()
-                || v["engine"].as_str().is_some_and(|s| s.is_empty() || s == "zero_shot" || s == "large_only")
+                || v["engine"]
+                    .as_str()
+                    .is_some_and(|s| s.is_empty() || s == "zero_shot" || s == "large_only")
             {
                 v["engine"] = algo["engine"].clone();
             }
@@ -873,7 +875,12 @@ pub(crate) fn build_worker_stream_payload(
         .map(|arr| {
             arr.iter()
                 .filter(|p| p["enabled"].as_bool().unwrap_or(true))
-                .filter_map(|p| p["plugin"].as_str().map(str::trim).filter(|n| !n.is_empty()))
+                .filter_map(|p| {
+                    p["plugin"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                })
                 .map(str::to_owned)
                 .collect()
         })
@@ -883,7 +890,11 @@ pub(crate) fn build_worker_stream_payload(
         let eng = s["engine_config"]["engine"]
             .as_str()
             .filter(|x| !x.is_empty())
-            .or_else(|| s["engine"].as_str().filter(|x| !x.is_empty() && *x != "plugin"))
+            .or_else(|| {
+                s["engine"]
+                    .as_str()
+                    .filter(|x| !x.is_empty() && *x != "plugin")
+            })
             .unwrap_or("onnx");
         let device = s["engine_config"]["device"].as_str().unwrap_or("auto");
         let weight = s["engine_config"]["weight"]
@@ -1079,7 +1090,11 @@ pub async fn heartbeat(State(app): State<App>, Json(mut node): Json<Value>) -> A
 
             // Passively merge GB28181 live device snapshots carried in heartbeat (if any).
             if let Some(live_devs) = node["gb28181"]["devices"].as_array() {
-                devices::merge_heartbeat_gb_devices(&app_for_blocking, &key_for_blocking, live_devs);
+                devices::merge_heartbeat_gb_devices(
+                    &app_for_blocking,
+                    &key_for_blocking,
+                    live_devs,
+                );
             }
 
             let mut resp = json!({
@@ -1456,15 +1471,12 @@ pub async fn stream_snapshot(
         ))
     };
     match tokio::time::timeout(Duration::from_secs(6), app.get(&node, &path)).await {
-        Ok(Ok(resp)) => match tokio::time::timeout(
-            Duration::from_secs(6),
-            resp.json::<Value>(),
-        )
-        .await
-        {
-            Ok(Ok(body)) => Ok(Json(body)),
-            _ => fallback(),
-        },
+        Ok(Ok(resp)) => {
+            match tokio::time::timeout(Duration::from_secs(6), resp.json::<Value>()).await {
+                Ok(Ok(body)) => Ok(Json(body)),
+                _ => fallback(),
+            }
+        }
         _ => fallback(),
     }
 }

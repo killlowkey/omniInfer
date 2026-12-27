@@ -42,10 +42,7 @@ fn validate_json_path(path: &str) -> Result<()> {
         !path.is_empty()
             && path.len() <= 128
             && path.split('.').all(|seg| {
-                !seg.is_empty()
-                    && seg
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             }),
         "invalid json path"
     );
@@ -93,10 +90,7 @@ fn build_where(
                 for (field, value) in *pairs {
                     validate_json_field(field)?;
                     params.push(rusqlite::types::Value::Text((*value).to_owned()));
-                    clauses.push(format!(
-                        "json_extract(body, '$.{field}')=?{}",
-                        params.len()
-                    ));
+                    clauses.push(format!("json_extract(body, '$.{field}')=?{}", params.len()));
                 }
                 sql.push_str(" AND (");
                 sql.push_str(&clauses.join(" OR "));
@@ -318,10 +312,9 @@ impl Sqlite {
         );
         self.with_read(|db| {
             let mut stmt = db.prepare(&sql)?;
-            let rows = stmt.query_map(
-                rusqlite::params_from_iter(params.iter()),
-                |r| r.get::<_, String>(0),
-            )?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                r.get::<_, String>(0)
+            })?;
             let mut out = Vec::new();
             for raw in rows {
                 out.push(serde_json::from_str(&raw?)?);
@@ -339,7 +332,10 @@ impl Sqlite {
         filter: Option<(&str, &str)>,
         limit: usize,
     ) -> Result<Vec<Vec<Value>>> {
-        ensure!(!paths.is_empty(), "at least one projection path is required");
+        ensure!(
+            !paths.is_empty(),
+            "at least one projection path is required"
+        );
         for p in paths {
             validate_json_path(p)?;
         }
@@ -364,16 +360,13 @@ impl Sqlite {
         self.with_read(|db| {
             let mut stmt = db.prepare(&sql)?;
             let col_count = paths.len();
-            let rows = stmt.query_map(
-                rusqlite::params_from_iter(params.iter()),
-                |r| {
-                    let mut row = Vec::with_capacity(col_count);
-                    for i in 0..col_count {
-                        row.push(sqlite_value_to_json(r.get::<_, rusqlite::types::Value>(i)?));
-                    }
-                    Ok(row)
-                },
-            )?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                let mut row = Vec::with_capacity(col_count);
+                for i in 0..col_count {
+                    row.push(sqlite_value_to_json(r.get::<_, rusqlite::types::Value>(i)?));
+                }
+                Ok(row)
+            })?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);
@@ -399,19 +392,17 @@ impl Sqlite {
             "SELECT body FROM resources WHERE {where_sql} ORDER BY rowid DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
         self.with_read(|db| {
-            let total: i64 = db.query_row(
-                &count_sql,
-                rusqlite::params_from_iter(params.iter()),
-                |r| r.get(0),
-            )?;
+            let total: i64 =
+                db.query_row(&count_sql, rusqlite::params_from_iter(params.iter()), |r| {
+                    r.get(0)
+                })?;
             let mut page_params: Vec<rusqlite::types::Value> = params.clone();
             page_params.push(rusqlite::types::Value::Integer(limit as i64));
             page_params.push(rusqlite::types::Value::Integer(offset as i64));
             let mut stmt = db.prepare(&page_sql)?;
-            let rows = stmt.query_map(
-                rusqlite::params_from_iter(page_params.iter()),
-                |r| r.get::<_, String>(0),
-            )?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
+                r.get::<_, String>(0)
+            })?;
             let mut out = Vec::new();
             for raw in rows {
                 out.push(serde_json::from_str(&raw?)?);
@@ -438,7 +429,11 @@ impl Sqlite {
 
     /// Returns which of `ids` exist for `kind` in a single indexed query (chunked to stay
     /// under SQLite's parameter limit).
-    pub fn existing_ids(&self, kind: &str, ids: &[String]) -> Result<std::collections::HashSet<String>> {
+    pub fn existing_ids(
+        &self,
+        kind: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
         use std::collections::HashSet;
         let mut found = HashSet::with_capacity(ids.len());
         for chunk in ids.chunks(400) {

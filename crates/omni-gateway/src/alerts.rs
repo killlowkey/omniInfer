@@ -710,11 +710,17 @@ impl App {
 
     /// Calls worker `POST /vision/describe` on the saved `full.jpg` for one alert,
     /// merges existing `vlm_review.scene_tags`, persists `visual_index`, and re-indexes KB.
-    pub(crate) async fn describe_and_update_alert(&self, alert_id: &str) -> Result<bool, anyhow::Error> {
+    pub(crate) async fn describe_and_update_alert(
+        &self,
+        alert_id: &str,
+    ) -> Result<bool, anyhow::Error> {
         let app_read = self.clone();
         let aid_read = alert_id.to_owned();
         let b64_opt = tokio::task::spawn_blocking(move || -> Option<String> {
-            let bytes = match app_read.artifacts.read_evidence_bytes(&aid_read, "full.jpg") {
+            let bytes = match app_read
+                .artifacts
+                .read_evidence_bytes(&aid_read, "full.jpg")
+            {
                 Ok(b) if !b.is_empty() => b,
                 _ => return None,
             };
@@ -748,7 +754,8 @@ impl App {
         tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
             // Re-read latest alert to avoid clobbering concurrent human triage or VLM caption updates.
             let mut alert = app_write.db.get("alerts", &aid_write)?;
-            let prev_vlm_cap = extract_str(&alert["visual_index"], "vlm_caption").map(str::to_owned);
+            let prev_vlm_cap =
+                extract_str(&alert["visual_index"], "vlm_caption").map(str::to_owned);
             let prev_vlm_indexed = alert["visual_index"]["vlm_indexed"].as_bool() == Some(true);
             let prev_vlm_version = alert["visual_index"]["vlm_caption_version"].as_u64();
             let mut merged_tags: Vec<String> = Vec::new();
@@ -833,7 +840,10 @@ impl App {
             if !force && has_current_vlm_caption(&alert) {
                 return None;
             }
-            let bytes = match app_read.artifacts.read_evidence_bytes(&aid_read, "full.jpg") {
+            let bytes = match app_read
+                .artifacts
+                .read_evidence_bytes(&aid_read, "full.jpg")
+            {
                 Ok(b) if !b.is_empty() => b,
                 _ => return None,
             };
@@ -963,35 +973,34 @@ impl App {
         let cap = limit.clamp(1, 2000);
         let scan_limit = cap.saturating_mul(5).clamp(500, 5000);
         let db = self.db.clone();
-        let alerts = match tokio::task::spawn_blocking(move || db.list_limit("alerts", scan_limit))
-            .await
-        {
-            Ok(Ok(list)) => list,
-            Ok(Err(e)) => {
-                return json!({
-                    "ok": false,
-                    "error": e.to_string(),
-                    "processed": 0,
-                    "updated": 0,
-                    "skipped": 0,
-                    "failed": 0,
-                    "vlm_queued": 0,
-                    "latency_ms": start.elapsed().as_millis() as u64,
-                });
-            }
-            Err(e) => {
-                return json!({
-                    "ok": false,
-                    "error": e.to_string(),
-                    "processed": 0,
-                    "updated": 0,
-                    "skipped": 0,
-                    "failed": 0,
-                    "vlm_queued": 0,
-                    "latency_ms": start.elapsed().as_millis() as u64,
-                });
-            }
-        };
+        let alerts =
+            match tokio::task::spawn_blocking(move || db.list_limit("alerts", scan_limit)).await {
+                Ok(Ok(list)) => list,
+                Ok(Err(e)) => {
+                    return json!({
+                        "ok": false,
+                        "error": e.to_string(),
+                        "processed": 0,
+                        "updated": 0,
+                        "skipped": 0,
+                        "failed": 0,
+                        "vlm_queued": 0,
+                        "latency_ms": start.elapsed().as_millis() as u64,
+                    });
+                }
+                Err(e) => {
+                    return json!({
+                        "ok": false,
+                        "error": e.to_string(),
+                        "processed": 0,
+                        "updated": 0,
+                        "skipped": 0,
+                        "failed": 0,
+                        "vlm_queued": 0,
+                        "latency_ms": start.elapsed().as_millis() as u64,
+                    });
+                }
+            };
         let mut targets: Vec<String> = Vec::new();
         let mut vlm_targets: Vec<String> = Vec::new();
         let mut skipped = 0usize;
@@ -1359,11 +1368,11 @@ impl App {
         self.enrich_alert_evidence(&mut alert, None);
 
         // Non-blocking async visual description backfill when `visual_index` or `vlm_caption` is missing.
-        let need_local = (!has_meaningful_visual_index(&alert) || !has_visual_image_features(&alert))
+        let need_local = (!has_meaningful_visual_index(&alert)
+            || !has_visual_image_features(&alert))
             && self.worker_for(&Value::Null).is_ok();
-        let need_vlm = !cfg!(test)
-            && !has_current_vlm_caption(&alert)
-            && self.pick_real_vlm_model().is_some();
+        let need_vlm =
+            !cfg!(test) && !has_current_vlm_caption(&alert) && self.pick_real_vlm_model().is_some();
         if alert["evidence"]["full"].is_string()
             && (need_local || need_vlm)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -1371,18 +1380,14 @@ impl App {
             let bg_app = self.clone();
             let bg_alert_id = alert_id.clone();
             handle.spawn(async move {
-                if need_local
-                    && let Err(e) = bg_app.describe_and_update_alert(&bg_alert_id).await
-                {
+                if need_local && let Err(e) = bg_app.describe_and_update_alert(&bg_alert_id).await {
                     tracing::debug!(
                         alert_id = %bg_alert_id,
                         error = %e,
                         "background visual_index backfill skipped"
                     );
                 }
-                if need_vlm
-                    && let Err(e) = bg_app.describe_alert_with_vlm(&bg_alert_id).await
-                {
+                if need_vlm && let Err(e) = bg_app.describe_alert_with_vlm(&bg_alert_id).await {
                     tracing::debug!(
                         alert_id = %bg_alert_id,
                         error = %e,
@@ -1545,10 +1550,9 @@ pub async fn list_alerts(State(app): State<App>, Query(q): Query<HashMap<String,
                 filters.push(JsonFilter::OrEq { pairs });
             }
             let offset = (page - 1).saturating_mul(page_size);
-            let (mut items, total) =
-                app_for_blocking
-                    .db
-                    .query_page("alerts", &filters, page_size, offset)?;
+            let (mut items, total) = app_for_blocking
+                .db
+                .query_page("alerts", &filters, page_size, offset)?;
             for item in &mut items {
                 app_for_blocking.enrich_alert_evidence(item, None);
             }
@@ -1888,10 +1892,7 @@ pub struct ReindexAlertsBody {
     pub limit: Option<usize>,
 }
 
-pub async fn reindex_alerts(
-    State(app): State<App>,
-    body: Option<Json<ReindexAlertsBody>>,
-) -> Api {
+pub async fn reindex_alerts(State(app): State<App>, body: Option<Json<ReindexAlertsBody>>) -> Api {
     let opts = body.map(|Json(b)| b).unwrap_or_default();
     let limit = opts.limit.unwrap_or(500).clamp(1, 2000);
     Ok(Json(app.reindex_alert_visuals(opts.force, limit).await))
@@ -2010,17 +2011,61 @@ struct ColorDef {
 }
 
 const COLOR_DEFS: &[ColorDef] = &[
-    ColorDef { canonical: "白色", aliases: &["白色", "纯白", "米白", "浅白", "乳白"], short_char: "白" },
-    ColorDef { canonical: "黑色", aliases: &["黑色", "纯黑", "深黑", "墨黑"], short_char: "黑" },
-    ColorDef { canonical: "灰色", aliases: &["灰色", "浅灰", "深灰", "银灰"], short_char: "灰" },
-    ColorDef { canonical: "红色", aliases: &["红色", "深红", "暗红", "大红"], short_char: "红" },
-    ColorDef { canonical: "蓝色", aliases: &["蓝色", "深蓝", "浅蓝", "天蓝", "藏蓝", "牛仔蓝"], short_char: "蓝" },
-    ColorDef { canonical: "绿色", aliases: &["绿色", "深绿", "浅绿", "军绿", "墨绿"], short_char: "绿" },
-    ColorDef { canonical: "黄色", aliases: &["黄色", "亮黄", "明黄", "浅黄"], short_char: "黄" },
-    ColorDef { canonical: "橙色", aliases: &["橙色", "橘色", "橘黄", "橙红"], short_char: "橙" },
-    ColorDef { canonical: "棕色", aliases: &["棕色", "褐色", "咖啡色", "卡其色", "米色"], short_char: "棕" },
-    ColorDef { canonical: "紫色", aliases: &["紫色", "深紫", "浅紫"], short_char: "紫" },
-    ColorDef { canonical: "粉色", aliases: &["粉色", "粉红", "浅粉"], short_char: "粉" },
+    ColorDef {
+        canonical: "白色",
+        aliases: &["白色", "纯白", "米白", "浅白", "乳白"],
+        short_char: "白",
+    },
+    ColorDef {
+        canonical: "黑色",
+        aliases: &["黑色", "纯黑", "深黑", "墨黑"],
+        short_char: "黑",
+    },
+    ColorDef {
+        canonical: "灰色",
+        aliases: &["灰色", "浅灰", "深灰", "银灰"],
+        short_char: "灰",
+    },
+    ColorDef {
+        canonical: "红色",
+        aliases: &["红色", "深红", "暗红", "大红"],
+        short_char: "红",
+    },
+    ColorDef {
+        canonical: "蓝色",
+        aliases: &["蓝色", "深蓝", "浅蓝", "天蓝", "藏蓝", "牛仔蓝"],
+        short_char: "蓝",
+    },
+    ColorDef {
+        canonical: "绿色",
+        aliases: &["绿色", "深绿", "浅绿", "军绿", "墨绿"],
+        short_char: "绿",
+    },
+    ColorDef {
+        canonical: "黄色",
+        aliases: &["黄色", "亮黄", "明黄", "浅黄"],
+        short_char: "黄",
+    },
+    ColorDef {
+        canonical: "橙色",
+        aliases: &["橙色", "橘色", "橘黄", "橙红"],
+        short_char: "橙",
+    },
+    ColorDef {
+        canonical: "棕色",
+        aliases: &["棕色", "褐色", "咖啡色", "卡其色", "米色"],
+        short_char: "棕",
+    },
+    ColorDef {
+        canonical: "紫色",
+        aliases: &["紫色", "深紫", "浅紫"],
+        short_char: "紫",
+    },
+    ColorDef {
+        canonical: "粉色",
+        aliases: &["粉色", "粉红", "浅粉"],
+        short_char: "粉",
+    },
 ];
 
 struct ConceptDef {
@@ -2044,11 +2089,39 @@ const CONCEPT_DEFS: &[ConceptDef] = &[
     ConceptDef {
         canonical: "衣服",
         aliases: &[
-            "白色衣服", "黑色衣服", "灰色衣服", "红色衣服", "蓝色衣服", "绿色衣服", "黄色衣服",
-            "橙色衣服", "棕色衣服", "紫色衣服", "粉色衣服",
-            "衣服", "上衣", "外套", "羽绒服", "夹克", "卫衣", "毛衣", "风衣", "大衣",
-            "着装", "衬衫", "t恤", "服装", "衣着", "上装",
-            "白衣", "黑衣", "灰衣", "红衣", "蓝衣", "绿衣", "黄衣",
+            "白色衣服",
+            "黑色衣服",
+            "灰色衣服",
+            "红色衣服",
+            "蓝色衣服",
+            "绿色衣服",
+            "黄色衣服",
+            "橙色衣服",
+            "棕色衣服",
+            "紫色衣服",
+            "粉色衣服",
+            "衣服",
+            "上衣",
+            "外套",
+            "羽绒服",
+            "夹克",
+            "卫衣",
+            "毛衣",
+            "风衣",
+            "大衣",
+            "着装",
+            "衬衫",
+            "t恤",
+            "服装",
+            "衣着",
+            "上装",
+            "白衣",
+            "黑衣",
+            "灰衣",
+            "红衣",
+            "蓝衣",
+            "绿衣",
+            "黄衣",
         ],
         kind: ConceptKind::UpperWear,
     },
@@ -2059,17 +2132,47 @@ const CONCEPT_DEFS: &[ConceptDef] = &[
     },
     ConceptDef {
         canonical: "手机",
-        aliases: &["拿着手机", "手持手机", "拿手机", "玩手机", "打电话", "看手机", "用手机", "手机", "cell phone", "cellphone", "phone", "移动电话"],
+        aliases: &[
+            "拿着手机",
+            "手持手机",
+            "拿手机",
+            "玩手机",
+            "打电话",
+            "看手机",
+            "用手机",
+            "手机",
+            "cell phone",
+            "cellphone",
+            "phone",
+            "移动电话",
+        ],
         kind: ConceptKind::Phone,
     },
     ConceptDef {
         canonical: "电脑",
-        aliases: &["操作电脑", "笔记本电脑", "看电脑", "用电脑", "笔记本", "电脑", "laptop", "computer"],
+        aliases: &[
+            "操作电脑",
+            "笔记本电脑",
+            "看电脑",
+            "用电脑",
+            "笔记本",
+            "电脑",
+            "laptop",
+            "computer",
+        ],
         kind: ConceptKind::General,
     },
     ConceptDef {
         canonical: "显示器",
-        aliases: &["显示器", "屏幕", "电视机", "电视", "monitor", "screen", "tv"],
+        aliases: &[
+            "显示器",
+            "屏幕",
+            "电视机",
+            "电视",
+            "monitor",
+            "screen",
+            "tv",
+        ],
         kind: ConceptKind::General,
     },
     ConceptDef {
@@ -2185,22 +2288,60 @@ const CONCEPT_DEFS: &[ConceptDef] = &[
     ConceptDef {
         canonical: "女性",
         aliases: &[
-            "女孩", "女生", "女子", "女性", "女士", "女人", "姑娘", "小姐姐",
-            "女员工", "女工人", "女的", "她", "woman", "female", "girl",
+            "女孩",
+            "女生",
+            "女子",
+            "女性",
+            "女士",
+            "女人",
+            "姑娘",
+            "小姐姐",
+            "女员工",
+            "女工人",
+            "女的",
+            "她",
+            "woman",
+            "female",
+            "girl",
         ],
         kind: ConceptKind::Female,
     },
     ConceptDef {
         canonical: "男性",
         aliases: &[
-            "男孩", "男生", "男子", "男性", "男士", "男人", "小伙",
-            "男员工", "男工人", "男的", "他", "man", "male", "boy",
+            "男孩",
+            "男生",
+            "男子",
+            "男性",
+            "男士",
+            "男人",
+            "小伙",
+            "男员工",
+            "男工人",
+            "男的",
+            "他",
+            "man",
+            "male",
+            "boy",
         ],
         kind: ConceptKind::Male,
     },
     ConceptDef {
         canonical: "人",
-        aliases: &["作业人员", "工作人员", "人员", "人体", "工人", "行人", "员工", "人", "person", "human", "pedestrian", "worker"],
+        aliases: &[
+            "作业人员",
+            "工作人员",
+            "人员",
+            "人体",
+            "工人",
+            "行人",
+            "员工",
+            "人",
+            "person",
+            "human",
+            "pedestrian",
+            "worker",
+        ],
         kind: ConceptKind::General,
     },
 ];
@@ -2267,7 +2408,21 @@ fn split_query_clauses(norm_query: &str) -> Vec<String> {
     for ch in norm_query.chars() {
         let is_sep = matches!(
             ch,
-            ' ' | '\t' | '\n' | '\r' | '，' | ',' | '、' | ';' | '；' | '+' | '/' | '和' | '与' | '且' | '并' | '|'
+            ' ' | '\t'
+                | '\n'
+                | '\r'
+                | '，'
+                | ','
+                | '、'
+                | ';'
+                | '；'
+                | '+'
+                | '/'
+                | '和'
+                | '与'
+                | '且'
+                | '并'
+                | '|'
         );
         if is_sep {
             let trimmed = buf.trim();
@@ -2299,7 +2454,9 @@ fn find_color_spans(norm: &str) -> Vec<(usize, usize, &'static ColorDef)> {
             }
         }
         if best.is_none() {
-            for noun in ["帽", "衣", "衫", "裤", "裙", "包", "车", "鞋", "凳", "椅", "桌"] {
+            for noun in [
+                "帽", "衣", "衫", "裤", "裙", "包", "车", "鞋", "凳", "椅", "桌",
+            ] {
                 let pair = format!("{}{}", c.short_char, noun);
                 if let Some(pos) = norm.find(&pair) {
                     best = Some((pos, pos + c.short_char.len()));
@@ -2330,7 +2487,9 @@ fn find_concept_matches_in_text(norm: &str) -> Vec<(usize, usize, &'static Conce
         for alias in def.aliases {
             if let Some(pos) = find_alias_in_text(norm, alias) {
                 let end = pos + alias.len();
-                if best.is_none_or(|(bp, be)| (end - pos) > (be - bp) || ((end - pos) == (be - bp) && pos < bp)) {
+                if best.is_none_or(|(bp, be)| {
+                    (end - pos) > (be - bp) || ((end - pos) == (be - bp) && pos < bp)
+                }) {
                     best = Some((pos, end));
                 }
             }
@@ -2503,7 +2662,10 @@ fn parse_query_clauses(norm_query: &str) -> Vec<QueryClause> {
                 }
             }
             let mut cursor = 0usize;
-            for (s, e) in merged.into_iter().chain(std::iter::once((effective.len(), effective.len()))) {
+            for (s, e) in merged
+                .into_iter()
+                .chain(std::iter::once((effective.len(), effective.len())))
+            {
                 if cursor < s {
                     let remainder = strip_clause_fillers(&effective[cursor..s]);
                     if is_effective_open_term(remainder) {
@@ -3133,7 +3295,8 @@ fn alert_has_color_for_concept(
         }
 
         // 2. Explicit color+alias co-occurrence in tags / caption / description (e.g. "白色衣服", "白色羽绒服", "黄色安全帽")
-        let mut color_variants: Vec<String> = vec![color.canonical.to_owned(), color.short_char.to_owned()];
+        let mut color_variants: Vec<String> =
+            vec![color.canonical.to_owned(), color.short_char.to_owned()];
         for a in color.aliases {
             color_variants.push((*a).to_owned());
         }
@@ -3142,7 +3305,11 @@ fn alert_has_color_for_concept(
                 let p1 = format!("{cv}{alias}");
                 let p2 = format!("{cv}的{alias}");
                 if norm_full.contains(&p1) || norm_full.contains(&p2) {
-                    let strength = if has_any_visual_tags(alert) { 1.0 } else { 0.88 };
+                    let strength = if has_any_visual_tags(alert) {
+                        1.0
+                    } else {
+                        0.88
+                    };
                     return Some((strength, format!("{}{}", color.canonical, cdef.canonical)));
                 }
             }
@@ -3151,7 +3318,8 @@ fn alert_has_color_for_concept(
         // 2b. For white upper-wear queries, recall "浅色外套/羽绒服/上衣/衣服" at slightly lower strength
         // so pure white still ranks strictly above light-colored clothing.
         if color.canonical == "白色" && cdef.kind == ConceptKind::UpperWear {
-            for light_phrase in ["浅色外套", "浅色羽绒服", "浅色上衣", "浅色衣服"] {
+            for light_phrase in ["浅色外套", "浅色羽绒服", "浅色上衣", "浅色衣服"]
+            {
                 if norm_full.contains(light_phrase) {
                     return Some((0.84, light_phrase.to_owned()));
                 }
@@ -3161,10 +3329,11 @@ fn alert_has_color_for_concept(
         // 3. For non-clothing objects, allow structured color + concept both present (with lower precision)
         if !matches!(cdef.kind, ConceptKind::UpperWear | ConceptKind::LowerWear) {
             let has_concept = concept_matches_text(cdef, norm_full).is_some();
-            let has_color = vi["colors"]
-                .as_array()
-                .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(|s| color_matches_value(color, s)))
-                || color.aliases.iter().any(|a| norm_full.contains(a));
+            let has_color = vi["colors"].as_array().is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| color_matches_value(color, s))
+            }) || color.aliases.iter().any(|a| norm_full.contains(a));
             if has_concept && has_color {
                 return Some((0.88, format!("{}{}", color.canonical, cdef.canonical)));
             }
@@ -3172,7 +3341,9 @@ fn alert_has_color_for_concept(
 
         // 4. For clothing, if no `person_attributes` exist, check `tags` explicitly for `{color}衣`/`{color}上衣`/`{color}衣服`
         if matches!(cdef.kind, ConceptKind::UpperWear | ConceptKind::LowerWear)
-            && !vi["person_attributes"].as_array().is_some_and(|a| !a.is_empty())
+            && !vi["person_attributes"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
             && let Some(tags) = vi["tags"].as_array()
         {
             for tag in tags.iter().filter_map(Value::as_str) {
@@ -3186,7 +3357,10 @@ fn alert_has_color_for_concept(
     } else {
         // Pure color query (no target noun)
         if let Some(colors) = vi["colors"].as_array()
-            && colors.iter().filter_map(Value::as_str).any(|s| color_matches_value(color, s))
+            && colors
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| color_matches_value(color, s))
         {
             return Some((1.0, color.canonical.to_owned()));
         }
@@ -3220,7 +3394,9 @@ fn eval_query_clause(
         // Structured person_attributes fast-match for phone / bag / clothing
         if let Some(attrs) = vi["person_attributes"].as_array() {
             match cdef.kind {
-                ConceptKind::Phone if attrs.iter().any(|p| p["has_phone"].as_bool() == Some(true)) => {
+                ConceptKind::Phone
+                    if attrs.iter().any(|p| p["has_phone"].as_bool() == Some(true)) =>
+                {
                     return (1.0, true, Some("手持手机".to_owned()));
                 }
                 ConceptKind::Bag if attrs.iter().any(|p| p["has_bag"].as_bool() == Some(true)) => {
@@ -3242,7 +3418,11 @@ fn eval_query_clause(
                         .unwrap_or_else(|| "上衣".to_owned());
                     return (0.90, true, Some(lbl));
                 }
-                ConceptKind::LowerWear if attrs.iter().any(|p| extract_str(p, "lower_color").is_some()) => {
+                ConceptKind::LowerWear
+                    if attrs
+                        .iter()
+                        .any(|p| extract_str(p, "lower_color").is_some()) =>
+                {
                     let lbl = attrs
                         .iter()
                         .find_map(|p| extract_str(p, "lower_color"))
@@ -3289,26 +3469,46 @@ fn eval_query_clause(
         return (0.0, false, None);
     }
     if cached.norm_scene.contains(&norm_raw) {
-        let is_vis = cached.visual_tokens.iter().any(|t| normalize_semantic_text(t).contains(&norm_raw));
-        return (if is_vis { 0.96 } else { 0.88 }, is_vis, Some(clause.raw.clone()));
+        let is_vis = cached
+            .visual_tokens
+            .iter()
+            .any(|t| normalize_semantic_text(t).contains(&norm_raw));
+        return (
+            if is_vis { 0.96 } else { 0.88 },
+            is_vis,
+            Some(clause.raw.clone()),
+        );
     }
     if cached.norm_full.contains(&norm_raw) {
         return (0.78, false, Some(clause.raw.clone()));
     }
     let (bgs, ugs) = extract_search_tokens(&norm_raw);
     if !bgs.is_empty() {
-        let hit_bgs = bgs.iter().filter(|t| cached.norm_full.contains(t.as_str())).count();
+        let hit_bgs = bgs
+            .iter()
+            .filter(|t| cached.norm_full.contains(t.as_str()))
+            .count();
         let bg_cov = hit_bgs as f64 / bgs.len() as f64;
         let ug_cov = if ugs.is_empty() {
             0.0
         } else {
-            ugs.iter().filter(|t| cached.norm_full.contains(t.as_str())).count() as f64 / ugs.len() as f64
+            ugs.iter()
+                .filter(|t| cached.norm_full.contains(t.as_str()))
+                .count() as f64
+                / ugs.len() as f64
         };
         if bg_cov >= 0.4 || ug_cov >= 0.8 {
-            return ((0.65 * bg_cov + 0.35 * ug_cov).clamp(0.35, 0.82), false, None);
+            return (
+                (0.65 * bg_cov + 0.35 * ug_cov).clamp(0.35, 0.82),
+                false,
+                None,
+            );
         }
     } else if !ugs.is_empty() {
-        let hit_ugs = ugs.iter().filter(|t| cached.norm_full.contains(t.as_str())).count();
+        let hit_ugs = ugs
+            .iter()
+            .filter(|t| cached.norm_full.contains(t.as_str()))
+            .count();
         if hit_ugs == ugs.len() {
             return (0.72, false, Some(clause.raw.clone()));
         }
@@ -3453,7 +3653,8 @@ fn score_alert_hybrid(
     }
 
     // Compute vector cosine similarity between query and cached scene vector
-    let scene_cos = f64::from(omni_kb::cosine_similarity(&q.q_vec, &cached.scene_vec)).clamp(0.0, 1.0);
+    let scene_cos =
+        f64::from(omni_kb::cosine_similarity(&q.q_vec, &cached.scene_vec)).clamp(0.0, 1.0);
     let vec_signal = scene_cos.max(kb_cos);
 
     // FTS5/BM25 rank signal (smooth decay across top 100)
@@ -3463,7 +3664,10 @@ fn score_alert_hybrid(
     };
 
     // Small-model confidence & verification tier differentiation (breaks identical 93% ties!)
-    let det_conf = alert["small_model"]["score"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
+    let det_conf = alert["small_model"]["score"]
+        .as_f64()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
     let vlm_bonus = match alert["triage_result"].as_str().unwrap_or("") {
         "confirmed" => 0.045,
         "direct_confirmed" => 0.025,
@@ -3495,11 +3699,12 @@ fn score_alert_hybrid(
             + 0.05 * det_conf
             + 0.03 * bigram_cov;
         // Penalty if query had a color clause and this partial multi-clause hit missed the color
-        let missing_color_penalty = if color_clause_total > 0 && color_clause_hits < color_clause_total {
-            0.09 * ((color_clause_total - color_clause_hits) as f64 / color_clause_total as f64)
-        } else {
-            0.0
-        };
+        let missing_color_penalty =
+            if color_clause_total > 0 && color_clause_hits < color_clause_total {
+                0.09 * ((color_clause_total - color_clause_hits) as f64 / color_clause_total as f64)
+            } else {
+                0.0
+            };
         base + exact_phrase_bonus + vlm_bonus + recency_bonus - missing_color_penalty
     } else {
         0.46 * bigram_cov
@@ -3527,7 +3732,12 @@ fn score_alert_hybrid(
 
     // Build concise Chinese explainable search_reason
     let reason = if !hit_reasons.is_empty() {
-        let joined = hit_reasons.iter().take(3).cloned().collect::<Vec<_>>().join("、");
+        let joined = hit_reasons
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("、");
         if is_partial {
             format!("部分命中：{joined}")
         } else if visual_hit_count > 0 {
@@ -3638,8 +3848,7 @@ impl RerankCache {
     }
 
     fn insert(&mut self, key: String, val: HashMap<String, RerankDecision>) {
-        if let std::collections::hash_map::Entry::Occupied(mut e) =
-            self.entries.entry(key.clone())
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(key.clone())
         {
             e.insert((Instant::now(), val));
             return;
@@ -3658,12 +3867,13 @@ impl RerankCache {
 
 fn parse_rerank_hits_str(hits: &str, id_map: &[String]) -> HashMap<String, RerankDecision> {
     let mut map: HashMap<String, RerankDecision> = HashMap::new();
-    for raw_part in hits.split(|c: char| matches!(c, ',' | '，' | ';' | '；' | '\n' | '\r' | ' ' | '\t')) {
+    for raw_part in hits.split([',', '，', ';', '；', '\n', '\r', ' ', '\t']) {
         let part = raw_part.trim();
         if part.is_empty() {
             continue;
         }
-        let Some((idx_raw, score_raw)) = part.split_once(':').or_else(|| part.split_once('：')) else {
+        let Some((idx_raw, score_raw)) = part.split_once(':').or_else(|| part.split_once('：'))
+        else {
             continue;
         };
         let Ok(idx) = idx_raw.trim().parse::<usize>() else {
@@ -3919,7 +4129,13 @@ impl App {
             id_map.push(aid.clone());
             let clean: String = summary
                 .chars()
-                .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+                .map(|c| {
+                    if matches!(c, '\n' | '\r' | '\t') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
                 .take(110)
                 .collect();
             list_text.push_str(&format!("{}. {}\n", i + 1, clean.trim()));
@@ -4033,8 +4249,12 @@ fn validate_search_image_base64(raw: &str) -> Result<Vec<u8>, Error> {
             "uploaded image exceeds 8 MiB limit".into(),
         ));
     }
-    let bytes = artifacts::decode_base64_image(trimmed)
-        .map_err(|e| Error(StatusCode::BAD_REQUEST, format!("invalid image base64: {e}")))?;
+    let bytes = artifacts::decode_base64_image(trimmed).map_err(|e| {
+        Error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid image base64: {e}"),
+        )
+    })?;
     if bytes.len() > MAX_SEARCH_IMAGE_BYTES {
         return Err(Error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -4042,7 +4262,8 @@ fn validate_search_image_base64(raw: &str) -> Result<Vec<u8>, Error> {
         ));
     }
     let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
-    let is_png = bytes.len() >= 8 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let is_png =
+        bytes.len() >= 8 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
     let is_bmp = bytes.len() >= 2 && &bytes[0..2] == b"BM";
     if !(is_jpeg || is_png || is_webp || is_bmp) {
@@ -4353,12 +4574,8 @@ async fn search_alerts_by_image(
                     format!("视觉特征服务暂不可用：{e}"),
                 )
             })?;
-        normalize_visual_index(&resp).ok_or_else(|| {
-            Error(
-                StatusCode::BAD_GATEWAY,
-                "视觉特征服务返回了无效响应".into(),
-            )
-        })?
+        normalize_visual_index(&resp)
+            .ok_or_else(|| Error(StatusCode::BAD_GATEWAY, "视觉特征服务返回了无效响应".into()))?
     } else if let Some(ref sid) = source_alert_id {
         let mut src = app
             .db
@@ -4400,25 +4617,41 @@ async fn search_alerts_by_image(
     let (mut alert_by_id, scored_pairs, visual_indexed_count, image_indexed_count, snippets) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let mut filter_predicates: Vec<JsonFilter<'_>> = Vec::new();
-            if let Some(sid) = body_for_blocking.stream_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(sid) = body_for_blocking
+                .stream_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 filter_predicates.push(JsonFilter::Eq {
                     field: "stream_id",
                     value: sid,
                 });
             }
-            if let Some(tr) = body_for_blocking.triage_result.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(tr) = body_for_blocking
+                .triage_result
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 filter_predicates.push(JsonFilter::Eq {
                     field: "triage_result",
                     value: tr,
                 });
             }
-            if let Some(st) = body_for_blocking.status.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(st) = body_for_blocking
+                .status
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 filter_predicates.push(JsonFilter::Eq {
                     field: "status",
                     value: st,
                 });
             }
-            if let Some(tid) = body_for_blocking.tenant_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(tid) = body_for_blocking
+                .tenant_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 filter_predicates.push(JsonFilter::Eq {
                     field: "tenant_id",
                     value: tid,
@@ -4475,7 +4708,9 @@ async fn search_alerts_by_image(
             // Phase 2: resolve cached texts in batch (brief read lock + lock-free miss build).
             let cached_map = resolve_alert_text_batch(
                 &text_cache,
-                matched_alerts.iter().map(|(aid, a, _, _)| (aid.as_str(), a)),
+                matched_alerts
+                    .iter()
+                    .map(|(aid, a, _, _)| (aid.as_str(), a)),
             );
 
             // Phase 3: combine optional text score outside any lock.
@@ -4754,13 +4989,12 @@ pub async fn search_alerts(State(app): State<App>, Json(body): Json<SearchAlerts
             if let (Some(alert), Some(cached)) = (alert_by_id.get(aid), cached_texts.get(aid)) {
                 let kb_fts_rank = kb_fts_rank_map.get(aid).copied();
                 let kb_cos = kb_cos_map.get(aid).copied().unwrap_or(0.0);
-                let hs =
-                    score_alert_hybrid(&lex_query, alert, cached, kb_fts_rank, kb_cos, now_ts)
-                        .unwrap_or(HybridScore {
-                            score: 0.0,
-                            reason: String::new(),
-                            is_partial: false,
-                        });
+                let hs = score_alert_hybrid(&lex_query, alert, cached, kb_fts_rank, kb_cos, now_ts)
+                    .unwrap_or(HybridScore {
+                        score: 0.0,
+                        reason: String::new(),
+                        is_partial: false,
+                    });
                 hybrid_scores.insert(aid.clone(), (hs.score, hs.reason, hs.is_partial));
             }
         }

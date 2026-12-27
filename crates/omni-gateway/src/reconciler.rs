@@ -93,9 +93,7 @@ pub fn start_background_tasks(app: App) {
     tokio::spawn(flows::run_trigger_queue_worker(app.clone()));
 
     // 2.6 Low-priority startup visual index backfill for legacy alerts missing `visual_index`
-    if !cfg!(test)
-        && std::env::var("OMNI_AUTO_REINDEX_VISUALS").ok().as_deref() != Some("0")
-    {
+    if !cfg!(test) && std::env::var("OMNI_AUTO_REINDEX_VISUALS").ok().as_deref() != Some("0") {
         let backfill_app = app.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;

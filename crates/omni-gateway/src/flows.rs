@@ -179,7 +179,10 @@ pub(crate) fn format_detections_compact(val: &Value) -> String {
                 b[3].round() as i64
             ));
         }
-        if let Some(dwell) = d["dwell_sec"].as_f64().filter(|v| v.is_finite() && *v > 0.0) {
+        if let Some(dwell) = d["dwell_sec"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
             parts.push(format!("停留{dwell:.1}s"));
         }
         lines.push(parts.join(" "));
@@ -196,7 +199,13 @@ pub(crate) fn normalize_scene_tags(raw: Option<&Value>) -> Vec<String> {
         if out.len() >= 12 {
             return;
         }
-        let cleaned: String = s.trim().trim_matches(|c| matches!(c, '"' | '\'' | '[' | ']')).trim().chars().take(24).collect();
+        let cleaned: String = s
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '[' | ']'))
+            .trim()
+            .chars()
+            .take(24)
+            .collect();
         if cleaned.is_empty() || out.iter().any(|x: &String| x == &cleaned) {
             return;
         }
@@ -211,7 +220,9 @@ pub(crate) fn normalize_scene_tags(raw: Option<&Value>) -> Vec<String> {
             }
         }
         Some(Value::String(text)) => {
-            for part in text.split(|c: char| matches!(c, ',' | '，' | '、' | ';' | '；' | '\n' | '\r' | '｜' | '|')) {
+            for part in text.split(|c: char| {
+                matches!(c, ',' | '，' | '、' | ';' | '；' | '\n' | '\r' | '｜' | '|')
+            }) {
                 push_tag(part);
             }
         }
@@ -220,7 +231,12 @@ pub(crate) fn normalize_scene_tags(raw: Option<&Value>) -> Vec<String> {
     out
 }
 
-fn vlm_dedup_key(stream_id: &str, model: &str, prompt: &str, state: &Value) -> (String, Option<[f64; 4]>) {
+fn vlm_dedup_key(
+    stream_id: &str,
+    model: &str,
+    prompt: &str,
+    state: &Value,
+) -> (String, Option<[f64; 4]>) {
     let mut labels: Vec<String> = state["detections"]
         .as_array()
         .map(|dets| {
@@ -232,19 +248,21 @@ fn vlm_dedup_key(stream_id: &str, model: &str, prompt: &str, state: &Value) -> (
         .unwrap_or_default();
     labels.sort();
     labels.dedup();
-    let primary_box = state["detections"]
-        .as_array()
-        .and_then(|dets| {
-            dets.iter()
-                .filter_map(|d| {
-                    let b = parse_box(d.get("box")?)?;
-                    let sc = d.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                    Some((sc, b))
-                })
-                .max_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, b)| b)
-        });
-    let key = format!("{stream_id}\0{model}\0{}\0{}", prompt.trim(), labels.join(","));
+    let primary_box = state["detections"].as_array().and_then(|dets| {
+        dets.iter()
+            .filter_map(|d| {
+                let b = parse_box(d.get("box")?)?;
+                let sc = d.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                Some((sc, b))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, b)| b)
+    });
+    let key = format!(
+        "{stream_id}\0{model}\0{}\0{}",
+        prompt.trim(),
+        labels.join(",")
+    );
     (key, primary_box)
 }
 
@@ -603,7 +621,9 @@ impl App {
         let mut system_prompt: Option<String> = None;
         let mut extra_map = extra.as_object().cloned();
         if let Some(src) = extra_map.as_mut()
-            && let Some(sys) = src.remove("system").and_then(|v| v.as_str().map(str::to_owned))
+            && let Some(sys) = src
+                .remove("system")
+                .and_then(|v| v.as_str().map(str::to_owned))
             && !sys.trim().is_empty()
         {
             system_prompt = Some(sys);
@@ -817,9 +837,7 @@ impl App {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let algo_id = state["algorithm_id"]
-            .as_str()
-            .filter(|s| !s.is_empty());
+        let algo_id = state["algorithm_id"].as_str().filter(|s| !s.is_empty());
         let memories = self.negative_memories_for(stream_id.as_deref(), algo_id);
         let mut base_prompt = prompt.to_owned();
         if !memories.is_empty() {
@@ -1009,7 +1027,11 @@ impl App {
         let engine = state["engine"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .or_else(|| stream["engine_config"]["engine"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                stream["engine_config"]["engine"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            })
             .or_else(|| stream["engine"].as_str().filter(|s| !s.is_empty()))
             .unwrap_or("onnx")
             .to_owned();
@@ -1326,10 +1348,7 @@ impl App {
                     }
                     state["triage_result"] = alert["triage_result"].clone();
                     state["risk_level"] = alert["risk_level"].clone();
-                    alert_triage = alert["triage_result"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
+                    alert_triage = alert["triage_result"].as_str().unwrap_or("").to_owned();
                     for k in [
                         "tenant_id",
                         "external_id",
@@ -1416,9 +1435,7 @@ fn build_auto_vlm_prompt(
         focus.join("、")
     };
     let prefix = if trigger_strategy == "gray_zone" {
-        format!(
-            "当前小模型置信度处于灰区({score:.2}，设定灰区 {low:.2}~{high:.2})，"
-        )
+        format!("当前小模型置信度处于灰区({score:.2}，设定灰区 {low:.2}~{high:.2})，")
     } else {
         format!("当前小模型触发置信度为 {score:.2}，")
     };

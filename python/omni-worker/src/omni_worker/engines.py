@@ -448,9 +448,7 @@ def decode(image: str) -> np.ndarray:
 
 
 def encode_jpeg_bytes(frame: np.ndarray, quality: int = 80) -> bytes:
-    ok, buf = cv2.imencode(
-        ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)]
-    )
+    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
     if not ok:
         raise ValueError("JPEG encoding failed")
     return buf.tobytes()
@@ -1102,9 +1100,7 @@ def get_cached_onnx_weight_meta(path: Path) -> tuple[dict[int, str], list[int]] 
     return None
 
 
-def _build_shared_ort_entry(
-    model_path: Path, providers: list[str]
-) -> _SharedOrtEntry:
+def _build_shared_ort_entry(model_path: Path, providers: list[str]) -> _SharedOrtEntry:
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
@@ -1255,9 +1251,7 @@ class OnnxEngine(InferenceEngine):
                 dtype = np.float16
             else:
                 dtype = np.float32
-            dummy = np.zeros(
-                (batch_n, 3, self._input_h, self._input_w), dtype=dtype
-            )
+            dummy = np.zeros((batch_n, 3, self._input_h, self._input_w), dtype=dtype)
             self.session.run(None, {self._input_name: dummy})
         except Exception as exc:  # noqa: BLE001 - warmup is best-effort
             logging.getLogger(__name__).debug(

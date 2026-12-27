@@ -321,7 +321,9 @@ impl App {
     ) -> anyhow::Result<Value> {
         let resp = tokio::time::timeout(timeout, self.dispatch(spec, path, &body))
             .await
-            .map_err(|_| anyhow::anyhow!("worker {path} timed out after {}ms", timeout.as_millis()))??;
+            .map_err(|_| {
+                anyhow::anyhow!("worker {path} timed out after {}ms", timeout.as_millis())
+            })??;
         Ok(tokio::time::timeout(timeout, resp.json())
             .await
             .map_err(|_| {
@@ -404,14 +406,9 @@ impl App {
                 let mut fetched: HashMap<String, Vec<f32>> = HashMap::new();
                 for batch in pending.chunks(64) {
                     let r = self
-                        .call(
-                            &spec,
-                            "/embed",
-                            json!({"model":spec,"input":batch}),
-                        )
+                        .call(&spec, "/embed", json!({"model":spec,"input":batch}))
                         .await?;
-                    let vectors: Vec<Vec<f32>> =
-                        serde_json::from_value(r["vectors"].clone())?;
+                    let vectors: Vec<Vec<f32>> = serde_json::from_value(r["vectors"].clone())?;
                     ensure!(vectors.len() == batch.len(), "embedding count mismatch");
                     for (text, vec) in batch.iter().zip(vectors) {
                         if let Ok(mut cache) = self.embed_cache.lock() {

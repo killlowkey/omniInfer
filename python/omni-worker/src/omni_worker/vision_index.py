@@ -223,9 +223,13 @@ def _classify_color_counts(crop_bgr: np.ndarray) -> dict[str, int]:
 
     white = ((s_ch <= 28) & (v_ch >= 158)) | ((l_ch >= 74.0) & (chroma <= 8.5))
     black = (v_ch <= 58) | ((l_ch <= 22.0) & (chroma <= 9.0))
-    gray = (~white) & (~black) & (
-        ((s_ch <= 45) & (v_ch > 58) & (v_ch < 158))
-        | ((chroma <= 8.5) & (l_ch > 22.0) & (l_ch < 74.0))
+    gray = (
+        (~white)
+        & (~black)
+        & (
+            ((s_ch <= 45) & (v_ch > 58) & (v_ch < 158))
+            | ((chroma <= 8.5) & (l_ch > 22.0) & (l_ch < 74.0))
+        )
     )
 
     chromatic = ~(white | black | gray)
@@ -290,17 +294,15 @@ def _extract_upper_colors(
         return "", []
     primary = selected[0]
     # Indoor white shirts often pick up gray shadow folds; prioritize white over gray when both meet threshold.
-    if (
-        primary == "灰色"
-        and "白色" in ratios
-        and ratios["白色"] >= min_secondary
-    ):
+    if primary == "灰色" and "白色" in ratios and ratios["白色"] >= min_secondary:
         primary = "白色"
         selected = ["白色", *[c for c in selected if c != "白色"]]
     return primary, selected
 
 
-def _top_colors(crop_bgr: np.ndarray, *, limit: int = 2, min_ratio: float = 0.18) -> list[str]:
+def _top_colors(
+    crop_bgr: np.ndarray, *, limit: int = 2, min_ratio: float = 0.18
+) -> list[str]:
     counts = _classify_color_counts(crop_bgr)
     total = sum(counts.values())
     if total <= 0:
@@ -322,7 +324,9 @@ def _box_iou(a: list[float], b: list[float]) -> float:
     return inter / max(1e-6, area_a + area_b - inter)
 
 
-def _is_near_person(pbox: list[float], obox: list[float], pad_frac: float = 0.15) -> bool:
+def _is_near_person(
+    pbox: list[float], obox: list[float], pad_frac: float = 0.15
+) -> bool:
     if _box_iou(pbox, obox) > 0.02:
         return True
     pw = max(1.0, pbox[2] - pbox[0])
@@ -497,7 +501,9 @@ def describe_frame_visuals(
             bags.append((label, box))
 
         if label in COLORABLE_OBJECTS:
-            obj_crop = _inset_crop(frame, x1, y1, x2, y2, pad_x_frac=0.18, pad_y_frac=0.18)
+            obj_crop = _inset_crop(
+                frame, x1, y1, x2, y2, pad_x_frac=0.18, pad_y_frac=0.18
+            )
             obj_color = extract_dominant_color(obj_crop, min_ratio=0.25)
             if obj_color:
                 colors.append(obj_color)
@@ -588,7 +594,11 @@ def describe_frame_visuals(
         g_colors = _top_colors(center_crop, limit=2, min_ratio=0.22)
         colors = _dedup(g_colors)
         gray_mean = float(np.mean(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)))
-        tone = "画面偏亮" if gray_mean >= 175 else ("画面偏暗" if gray_mean <= 65 else "光线适中")
+        tone = (
+            "画面偏亮"
+            if gray_mean >= 175
+            else ("画面偏暗" if gray_mean <= 65 else "光线适中")
+        )
         tags = _dedup([*colors, tone])
         color_part = "、".join(colors) if colors else "未识别主色"
         caption = f"未检出明确目标（主色调：{color_part}，{tone}）"

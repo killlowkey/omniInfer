@@ -112,14 +112,18 @@ def test_onnx_blob_preprocessing_and_warmup(tmp_path, monkeypatch):
     monkeypatch.setenv("OMNI_WEIGHTS_DIR", str(tmp_path))
     fp32_path = tmp_path / "m_fp32.onnx"
     _make_dummy_yolo_onnx(fp32_path, dtype=T.FLOAT, hw=(32, 32))
-    spec = AlgorithmSpec(id="onnx_fp32", name="fp32", engine="onnx", path=str(fp32_path))
+    spec = AlgorithmSpec(
+        id="onnx_fp32", name="fp32", engine="onnx", path=str(fp32_path)
+    )
     eng = OnnxEngine(spec)
 
     rng = np.random.default_rng(42)
     padded = rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8)
     fast_blob = eng._prepare_batch_blob(padded)
     ref_rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-    ref_blob = (np.ascontiguousarray(ref_rgb.transpose(2, 0, 1), dtype=np.float32) / 255.0)[None]
+    ref_blob = (
+        np.ascontiguousarray(ref_rgb.transpose(2, 0, 1), dtype=np.float32) / 255.0
+    )[None]
     assert fast_blob.dtype == np.float32
     assert fast_blob.shape == (1, 3, 32, 32)
     assert np.allclose(fast_blob, ref_blob, atol=1e-5)
@@ -219,26 +223,40 @@ def test_decode_yolo_outputs_consistency():
 def test_iou_tracker_velocity_ema_and_small_target():
     tracker = IoUTracker(iou_threshold=0.3, max_age_sec=2.5, ema_alpha=0.5)
     # 1. Small fast-moving target: frames 1 & 2 establish velocity, frame 3 skips far enough that IoU == 0
-    r1 = tracker.update([{"label": "person", "score": 0.80, "box": [10, 10, 40, 40]}], now_ts=1.0)
+    r1 = tracker.update(
+        [{"label": "person", "score": 0.80, "box": [10, 10, 40, 40]}], now_ts=1.0
+    )
     tid = r1[0]["track_id"]
-    r2 = tracker.update([{"label": "person", "score": 0.80, "box": [30, 10, 60, 40]}], now_ts=1.1)
+    r2 = tracker.update(
+        [{"label": "person", "score": 0.80, "box": [30, 10, 60, 40]}], now_ts=1.1
+    )
     assert r2[0]["track_id"] == tid
     # Next step jumps +40px (no overlap with [30,10,60,40] -> [70,10,100,40]!), predicted box matches
-    r3 = tracker.update([{"label": "person", "score": 0.80, "box": [70, 10, 100, 40]}], now_ts=1.3)
+    r3 = tracker.update(
+        [{"label": "person", "score": 0.80, "box": [70, 10, 100, 40]}], now_ts=1.3
+    )
     assert r3[0]["track_id"] == tid
     assert r3[0]["dwell_sec"] == pytest.approx(0.3, abs=0.01)
 
     # 2. EMA confidence smoothing suppresses single-frame spike and dip
-    r4 = tracker.update([{"label": "person", "score": 0.20, "box": [72, 10, 102, 40]}], now_ts=1.4)
+    r4 = tracker.update(
+        [{"label": "person", "score": 0.20, "box": [72, 10, 102, 40]}], now_ts=1.4
+    )
     assert r4[0]["track_id"] == tid
     assert r4[0]["score"] == pytest.approx(0.50, abs=0.01)  # 0.5*0.2 + 0.5*0.8
-    r5 = tracker.update([{"label": "person", "score": 0.98, "box": [74, 10, 104, 40]}], now_ts=1.5)
+    r5 = tracker.update(
+        [{"label": "person", "score": 0.98, "box": [74, 10, 104, 40]}], now_ts=1.5
+    )
     assert r5[0]["score"] == pytest.approx(0.74, abs=0.01)  # 0.5*0.98 + 0.5*0.50
 
     # 3. Small-target center-distance auxiliary match works on zero-IoU slight jump even without velocity
     t_small = IoUTracker(iou_threshold=0.3)
-    s1 = t_small.update([{"label": "cell phone", "score": 0.7, "box": [10, 10, 26, 26]}], now_ts=0.0)
-    s2 = t_small.update([{"label": "cell phone", "score": 0.7, "box": [28, 10, 44, 26]}], now_ts=0.1)
+    s1 = t_small.update(
+        [{"label": "cell phone", "score": 0.7, "box": [10, 10, 26, 26]}], now_ts=0.0
+    )
+    s2 = t_small.update(
+        [{"label": "cell phone", "score": 0.7, "box": [28, 10, 44, 26]}], now_ts=0.1
+    )
     assert s2[0]["track_id"] == s1[0]["track_id"]
 
     # 4. Distant target gets a brand-new track_id
@@ -266,11 +284,18 @@ def test_ppe_safety_white_helmet_truncation_and_calibration(client):
     res_white = client.post(
         "/infer",
         json={
-            "algorithm": {"id": "ppe_w", "name": "PPE", "engine": "plugin", "plugin": "ppe_safety"},
+            "algorithm": {
+                "id": "ppe_w",
+                "name": "PPE",
+                "engine": "plugin",
+                "plugin": "ppe_safety",
+            },
             "input": {
                 "image": encode(white_hat_frame),
                 "annotate": False,
-                "detections": [{"label": "person", "score": 0.91, "box": [40, 40, 140, 240]}],
+                "detections": [
+                    {"label": "person", "score": 0.91, "box": [40, 40, 140, 240]}
+                ],
             },
         },
     ).json()
@@ -288,11 +313,18 @@ def test_ppe_safety_white_helmet_truncation_and_calibration(client):
     res_wall = client.post(
         "/infer",
         json={
-            "algorithm": {"id": "ppe_wall", "name": "PPE", "engine": "plugin", "plugin": "ppe_safety"},
+            "algorithm": {
+                "id": "ppe_wall",
+                "name": "PPE",
+                "engine": "plugin",
+                "plugin": "ppe_safety",
+            },
             "input": {
                 "image": encode(white_wall),
                 "annotate": False,
-                "detections": [{"label": "person", "score": 0.91, "box": [40, 40, 140, 240]}],
+                "detections": [
+                    {"label": "person", "score": 0.91, "box": [40, 40, 140, 240]}
+                ],
             },
         },
     ).json()
@@ -309,11 +341,18 @@ def test_ppe_safety_white_helmet_truncation_and_calibration(client):
     res_trunc = client.post(
         "/infer",
         json={
-            "algorithm": {"id": "ppe_tr", "name": "PPE", "engine": "plugin", "plugin": "ppe_safety"},
+            "algorithm": {
+                "id": "ppe_tr",
+                "name": "PPE",
+                "engine": "plugin",
+                "plugin": "ppe_safety",
+            },
             "input": {
                 "image": encode(trunc_frame),
                 "annotate": False,
-                "detections": [{"label": "person", "score": 0.91, "box": [60, 0, 140, 100]}],
+                "detections": [
+                    {"label": "person", "score": 0.91, "box": [60, 0, 140, 100]}
+                ],
             },
         },
     ).json()
@@ -326,11 +365,18 @@ def test_ppe_safety_white_helmet_truncation_and_calibration(client):
     res_tiny = client.post(
         "/infer",
         json={
-            "algorithm": {"id": "ppe_tiny", "name": "PPE", "engine": "plugin", "plugin": "ppe_safety"},
+            "algorithm": {
+                "id": "ppe_tiny",
+                "name": "PPE",
+                "engine": "plugin",
+                "plugin": "ppe_safety",
+            },
             "input": {
                 "image": encode(trunc_frame),
                 "annotate": False,
-                "detections": [{"label": "person", "score": 0.91, "box": [60, 100, 86, 158]}],
+                "detections": [
+                    {"label": "person", "score": 0.91, "box": [60, 100, 86, 158]}
+                ],
             },
         },
     ).json()
@@ -345,7 +391,12 @@ def test_other_plugins_dedup_and_threshold(client):
     fs = client.post(
         "/infer",
         json={
-            "algorithm": {"id": "fs", "name": "FS", "engine": "plugin", "plugin": "fire_smoke"},
+            "algorithm": {
+                "id": "fs",
+                "name": "FS",
+                "engine": "plugin",
+                "plugin": "fire_smoke",
+            },
             "input": {"image": encode(orange_wall), "annotate": False},
         },
     ).json()
@@ -356,7 +407,12 @@ def test_other_plugins_dedup_and_threshold(client):
     od = client.post(
         "/infer",
         json={
-            "algorithm": {"id": "od", "name": "OD", "engine": "plugin", "plugin": "object_detect"},
+            "algorithm": {
+                "id": "od",
+                "name": "OD",
+                "engine": "plugin",
+                "plugin": "object_detect",
+            },
             "input": {
                 "image": blank,
                 "annotate": False,
@@ -373,12 +429,20 @@ def test_other_plugins_dedup_and_threshold(client):
     intr = client.post(
         "/infer",
         json={
-            "algorithm": {"id": "intr", "name": "I", "engine": "plugin", "plugin": "intrusion", "threshold": 0.2},
+            "algorithm": {
+                "id": "intr",
+                "name": "I",
+                "engine": "plugin",
+                "plugin": "intrusion",
+                "threshold": 0.2,
+            },
             "input": {
                 "image": blank,
                 "annotate": False,
                 "threshold": 0.7,
-                "detections": [{"label": "person", "score": 0.5, "box": [20, 20, 100, 150]}],
+                "detections": [
+                    {"label": "person", "score": 0.5, "box": [20, 20, 100, 150]}
+                ],
             },
         },
     ).json()
@@ -429,7 +493,10 @@ async def test_ollama_think_false_cache_and_image_downscale(monkeypatch):
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": '{"confirmed": true}'},
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"confirmed": true}',
+                        },
                         "finish_reason": "stop",
                     }
                 ],
@@ -610,8 +677,12 @@ def test_vision_index_coco_and_describe_endpoint(client):
         "latency_ms",
     }
     assert desc["image_feature_version"] == 1
-    assert len(desc["dhash"]) == 16 and all(c in "0123456789abcdef" for c in desc["dhash"])
-    assert len(desc["color_hist"]) == 48 and all(0.0 <= v <= 1.0 for v in desc["color_hist"])
+    assert len(desc["dhash"]) == 16 and all(
+        c in "0123456789abcdef" for c in desc["dhash"]
+    )
+    assert len(desc["color_hist"]) == 48 and all(
+        0.0 <= v <= 1.0 for v in desc["color_hist"]
+    )
     assert "person" in desc["objects"] and "cell phone" in desc["objects"]
     assert "人" in desc["object_zh"] and "手机" in desc["object_zh"]
     assert "白色" in desc["colors"] and "黑色" in desc["colors"]
@@ -620,7 +691,17 @@ def test_vision_index_coco_and_describe_endpoint(client):
     assert pa["lower_color"] == "黑色"
     assert pa["has_phone"] is True
     assert pa["has_bag"] is True
-    for tag in ("人", "手机", "白色衣服", "白色上衣", "白衣", "黑色裤子", "手持手机", "背背包", "白色汽车"):
+    for tag in (
+        "人",
+        "手机",
+        "白色衣服",
+        "白色上衣",
+        "白衣",
+        "黑色裤子",
+        "手持手机",
+        "背背包",
+        "白色汽车",
+    ):
         assert tag in desc["tags"], f"missing tag {tag} in {desc['tags']}"
     assert "白色上衣" in desc["caption"] and "手持手机" in desc["caption"]
 
@@ -656,9 +737,9 @@ def test_vision_index_coco_and_describe_endpoint(client):
     d_orig = int(desc["dhash"], 16)
     d_comp = int(desc_comp["dhash"], 16)
     hamming_comp = (d_orig ^ d_comp).bit_count()
-    hist_inter_comp = sum(min(a, b) for a, b in zip(desc["color_hist"], desc_comp["color_hist"])) / max(
-        sum(desc["color_hist"]), sum(desc_comp["color_hist"])
-    )
+    hist_inter_comp = sum(
+        min(a, b) for a, b in zip(desc["color_hist"], desc_comp["color_hist"])
+    ) / max(sum(desc["color_hist"]), sum(desc_comp["color_hist"]))
 
     # Rearrange the exact same pixels across quadrants (same global palette, different layout)
     rearranged = np.rot90(np.flipud(frame), 1)
@@ -672,20 +753,24 @@ def test_vision_index_coco_and_describe_endpoint(client):
     assert hamming_rearr > hamming_comp + 8, (
         f"rearranged layout should differ from compressed original: {hamming_rearr} vs {hamming_comp}"
     )
-    assert hist_inter_comp >= 0.90, f"JPEG compression drifted color_hist too far: {hist_inter_comp}"
+    assert hist_inter_comp >= 0.90, (
+        f"JPEG compression drifted color_hist too far: {hist_inter_comp}"
+    )
     assert hist_inter_comp > hist_inter_rearr, (
         f"compressed hist {hist_inter_comp} should beat rearranged {hist_inter_rearr}"
     )
 
     # Distinct spatial layout with identical global color ratios (top-red/bottom-blue vs flipped)
     split_a = np.zeros((160, 160, 3), np.uint8)
-    split_a[:80, :] = (30, 30, 220)   # red top (BGR)
-    split_a[80:, :] = (220, 60, 30)   # blue bottom (BGR)
+    split_a[:80, :] = (30, 30, 220)  # red top (BGR)
+    split_a[80:, :] = (220, 60, 30)  # blue bottom (BGR)
     split_b = np.flipud(split_a)
     ha = describe_frame_visuals(split_a, [])["color_hist"]
     hb = describe_frame_visuals(split_b, [])["color_hist"]
     hist_swapped = sum(min(a, b) for a, b in zip(ha, hb)) / max(sum(ha), sum(hb))
-    assert hist_swapped <= 0.20, f"2x2 spatial hist must separate flipped layouts: {hist_swapped}"
+    assert hist_swapped <= 0.20, (
+        f"2x2 spatial hist must separate flipped layouts: {hist_swapped}"
+    )
 
 
 def test_stream_preserves_all_detections_for_visual_index(client):
@@ -830,13 +915,29 @@ def test_vision_index_beige_not_white_noise_filter_and_tag_priority():
     cv2.rectangle(scene, (295, 220), (385, 340), (22, 22, 24), -1)  # black pants
     cv2.rectangle(scene, (490, 250), (560, 330), (30, 30, 220), -1)  # red chair
     noisy_dets = [
-        {"label": "refrigerator", "score": 0.36, "box": [0, 0, 285, 355]},  # low-score huge pillar
-        {"label": "refrigerator", "score": 0.58, "box": [0, 0, 290, 355]},  # >=35% area & score<0.65
+        {
+            "label": "refrigerator",
+            "score": 0.36,
+            "box": [0, 0, 285, 355],
+        },  # low-score huge pillar
+        {
+            "label": "refrigerator",
+            "score": 0.58,
+            "box": [0, 0, 290, 355],
+        },  # >=35% area & score<0.65
         {"label": "book", "score": 0.31, "box": [320, 200, 360, 240]},  # generic <0.42
         {"label": "person", "score": 0.22, "box": [10, 10, 50, 90]},  # person <0.25
         {"label": "person", "score": 0.85, "box": [280, 60, 400, 350]},  # valid person
-        {"label": "cell phone", "score": 0.22, "box": [350, 165, 372, 195]},  # small phone >=0.20
-        {"label": "chair", "score": 0.55, "box": [490, 250, 560, 330]},  # valid generic >=0.42
+        {
+            "label": "cell phone",
+            "score": 0.22,
+            "box": [350, 165, 372, 195],
+        },  # small phone >=0.20
+        {
+            "label": "chair",
+            "score": 0.55,
+            "box": [490, 250, 560, 330],
+        },  # valid generic >=0.42
         {"label": "laptop", "box": [430, 180, 480, 220]},  # no score -> kept for compat
     ]
     desc = describe_frame_visuals(scene, noisy_dets)
@@ -887,7 +988,11 @@ def test_vision_index_beige_not_white_noise_filter_and_tag_priority():
             {"label": "keyboard", "score": 0.6, "box": [180, 150, 260, 190]},
         ],
     )
-    assert d_plain["tags"].index("人") < d_plain["tags"].index("键盘") < d_plain["tags"].index("人员")
+    assert (
+        d_plain["tags"].index("人")
+        < d_plain["tags"].index("键盘")
+        < d_plain["tags"].index("人员")
+    )
 
 
 async def test_openai_adapter_downscales_images_off_event_loop(monkeypatch):
@@ -942,7 +1047,9 @@ async def test_openai_adapter_downscales_images_off_event_loop(monkeypatch):
                 "content": [
                     {
                         "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{encode(big, 85)}"},
+                        "image_url": {
+                            "url": f"data:image/jpeg;base64,{encode(big, 85)}"
+                        },
                     }
                 ],
             }

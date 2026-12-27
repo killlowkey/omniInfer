@@ -240,7 +240,9 @@ class Plugin(AlgorithmPlugin):
                     bg_v_mean = float(np.mean(bg_samples)) if bg_samples else 0.0
 
                     # Edge density checks for a physical helmet dome boundary
-                    crown_gray = cv2.cvtColor(head_crop[:crown_h, cx1:cx2], cv2.COLOR_BGR2GRAY)
+                    crown_gray = cv2.cvtColor(
+                        head_crop[:crown_h, cx1:cx2], cv2.COLOR_BGR2GRAY
+                    )
                     edges = cv2.Canny(crown_gray, 50, 140)
                     edge_density = float(np.count_nonzero(edges)) / crown_area
 
@@ -254,9 +256,8 @@ class Plugin(AlgorithmPlugin):
                         and white_ratio <= bg_white_ratio + 0.18
                         and abs(crown_white_v - bg_v_mean) < 28.0
                     )
-                    has_face_contrast = (
-                        contrast_v >= 18.0
-                        or (white_ratio - lower_white_ratio >= 0.20 and contrast_v >= 10.0)
+                    has_face_contrast = contrast_v >= 18.0 or (
+                        white_ratio - lower_white_ratio >= 0.20 and contrast_v >= 10.0
                     )
                     has_dome_edge = edge_density >= 0.015 and not looks_like_white_wall
                     white_ok = (

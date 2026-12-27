@@ -9,9 +9,9 @@ function New-OmniCredential {
     return [BitConverter]::ToString($bytes).Replace('-', '')
 }
 if (-not (Test-Path -LiteralPath .env)) {
-    @("OMNI_ADMIN_KEY=$(New-OmniCredential)", "OMNI_WORKER_TOKEN=$(New-OmniCredential)") | Set-Content -Path .env -Encoding ascii
+    @("OMNI_ADMIN_PASSWORD=$(New-OmniCredential)", "OMNI_WORKER_TOKEN=$(New-OmniCredential)") | Set-Content -Path .env -Encoding ascii
     icacls .env /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null
 }
 docker compose --env-file .env -f docker-compose.yml up -d --build --wait
 if ($LASTEXITCODE) { throw 'Deployment failed' }
-Write-Output 'OmniInfer http://127.0.0.1:8080 - use OMNI_ADMIN_KEY in deploy/.env'
+Write-Output 'OmniInfer http://127.0.0.1:8080 - sign in as admin with OMNI_ADMIN_PASSWORD in deploy/.env'

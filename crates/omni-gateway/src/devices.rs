@@ -701,10 +701,7 @@ pub async fn bind_channels(
             .map(|s| json!(s))
             .unwrap_or_else(|| json!("onnx"))
     };
-    if !has_plugins
-        && analysis_mode.as_deref() != Some("large_only")
-        && algorithm_id.is_empty()
-    {
+    if !has_plugins && analysis_mode.as_deref() != Some("large_only") && algorithm_id.is_empty() {
         return Err(Error(
             StatusCode::BAD_REQUEST,
             "provide `plugins` or `algorithm_id`".into(),

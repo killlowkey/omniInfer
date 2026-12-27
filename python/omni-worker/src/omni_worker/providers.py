@@ -386,7 +386,9 @@ def _downscale_messages_images(
                 url = str(img_val.get("url", ""))
                 new_url = _downscale_image_data_url(url, max_side, quality)
                 if new_url != url:
-                    new_blocks.append({**block, "image_url": {**img_val, "url": new_url}})
+                    new_blocks.append(
+                        {**block, "image_url": {**img_val, "url": new_url}}
+                    )
                     msg_changed = True
                 else:
                     new_blocks.append(block)
@@ -506,11 +508,7 @@ class OpenAIAdapter(LlmProviderAdapter):
         if "extra_body" in unsupported:
             cur.pop("extra_body", None)
         elif isinstance(cur.get("extra_body"), dict):
-            eb = {
-                k: v
-                for k, v in cur["extra_body"].items()
-                if k not in unsupported
-            }
+            eb = {k: v for k, v in cur["extra_body"].items() if k not in unsupported}
             if eb:
                 cur["extra_body"] = eb
             else:
@@ -691,6 +689,7 @@ class AnthropicAdapter(LlmProviderAdapter):
             raise ValueError(
                 f"missing API key env: {self.spec.key_env or 'ANTHROPIC_API_KEY'}"
             )
+
         def _build() -> anthropic.AsyncAnthropic:
             shared_http = _get_shared_httpx_client()
             if shared_http is None:
