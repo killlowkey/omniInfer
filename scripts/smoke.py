@@ -98,6 +98,11 @@ def run(env, sink, children):
         prefix + "auth/login",
         {"username": env["OMNI_ADMIN_USER"], "password": env["OMNI_ADMIN_PASSWORD"]},
     )["token"]
+    # Background alert enrichment selects its own model independently of the
+    # pipeline. Keep it offline so pending network calls cannot delay restart.
+    for model in call(prefix + "models"):
+        if model["engine"] not in ("mock", "local_vision"):
+            call(prefix + f"models/{model['id']}/status", {"disabled": True})
     wait(
         lambda: (
             call(prefix + "nodes")
