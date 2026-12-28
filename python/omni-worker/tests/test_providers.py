@@ -351,3 +351,151 @@ async def test_openai_compat_downgrades_unsupported_structured_params(monkeypatc
     assert "reasoning_effort" in attempts[0]
     assert "reasoning_effort" not in attempts[1]
     assert attempts[2]["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.parametrize(
+    ("error_msg", "expected_category"),
+    [
+        ("model does not support images", "model does not support image/vision input"),
+        ("model 'qwen2.5:14b' not found", "model not found"),
+        ("maximum context length exceeded", "context length exceeded"),
+    ],
+)
+async def test_openai_compat_stops_immediately_on_non_parameter_400(
+    monkeypatch, error_msg, expected_category
+):
+    from omni_worker.providers import UpstreamBadRequestError
+
+    spec = ModelSpec(id="oll-1", name="ollama", engine="ollama", model="qwen2.5:14b")
+    attempts: list[dict] = []
+
+    def mock(request):
+        attempts.append(json.loads(request.content))
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": (
+                        f"{error_msg} "
+                        '(Bearer sk-secret1234567890, "api_key":"sk-json-999", '
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==)"
+                    )
+                }
+            },
+        )
+
+    monkeypatch.setattr(
+        OpenAIAdapter,
+        "client",
+        lambda self: openai.AsyncOpenAI(
+            api_key="local",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(mock)),
+        ),
+    )
+
+    provider = adapter(spec)
+    c = Chat(
+        model=spec,
+        max_tokens=128,
+        messages=[{"role": "user", "content": "check"}],
+        reasoning_effort="none",
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "s", "schema": {"type": "object"}},
+        },
+    )
+    with pytest.raises(UpstreamBadRequestError) as exc_info:
+        _ = [obj async for obj in provider.generate(c)]
+    assert len(attempts) == 1
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+    msg = str(exc_info.value)
+    assert "qwen2.5:14b" in msg
+    assert expected_category in msg
+    assert "sk-secret1234567890" not in msg
+    assert "sk-json-999" not in msg
+    assert "iVBORw0KGgo" not in msg
+
+
+async def test_openai_compat_unknown_400_returns_generic_message(monkeypatch):
+    from omni_worker.providers import UpstreamBadRequestError
+
+    spec = ModelSpec(id="oll-u", name="ollama", engine="ollama", model="m-unknown")
+
+    def mock(_request):
+        return httpx.Response(
+            400,
+            json={"error": {"message": '{"api_key":"sk-bare-secret","raw":"boom"}'}},
+        )
+
+    monkeypatch.setattr(
+        OpenAIAdapter,
+        "client",
+        lambda self: openai.AsyncOpenAI(
+            api_key="local",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(mock)),
+        ),
+    )
+
+    provider = adapter(spec)
+    c = Chat(model=spec, max_tokens=32, messages=[{"role": "user", "content": "hi"}])
+    with pytest.raises(UpstreamBadRequestError) as exc_info:
+        _ = [obj async for obj in provider.generate(c)]
+    msg = str(exc_info.value)
+    assert "upstream rejected request (HTTP 400)" in msg
+    assert "sk-bare-secret" not in msg
+
+
+async def test_worker_chat_returns_400_sanitized_for_upstream_bad_request(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from omni_worker import app as worker_app
+    from omni_worker.providers import UpstreamBadRequestError
+
+    class FailingProvider:
+        async def generate(self, _chat):
+            raise UpstreamBadRequestError(
+                "upstream rejected request (qwen2.5:14b): model does not support image/vision input"
+            )
+            yield {}  # pragma: no cover
+
+    monkeypatch.setattr(worker_app, "adapter", lambda _spec: FailingProvider())
+    monkeypatch.setattr(worker_app, "auth", lambda: "Bearer test-token")
+
+    client = TestClient(worker_app.app)
+    resp = client.post(
+        "/chat",
+        headers={"Authorization": "Bearer test-token"},
+        json={
+            "model": {
+                "id": "m1",
+                "name": "Text LLM",
+                "engine": "ollama",
+                "model": "qwen2.5:14b",
+            },
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert resp.status_code == 400
+    assert "does not support image/vision input" in resp.json()["detail"]
+
+    stream_resp = client.post(
+        "/chat",
+        headers={"Authorization": "Bearer test-token"},
+        json={
+            "model": {
+                "id": "m1",
+                "name": "Text LLM",
+                "engine": "ollama",
+                "model": "qwen2.5:14b",
+            },
+            "max_tokens": 32,
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert stream_resp.status_code == 200
+    payload = json.loads(stream_resp.text.strip())
+    assert "does not support image/vision input" in payload["error"]
+    assert payload["error"] != "upstream inference error"

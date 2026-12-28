@@ -84,12 +84,17 @@ impl Error {
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
         let is_no_worker = e.downcast_ref::<dispatch::NoWorkerError>().is_some();
-        let is_upstream = e.downcast_ref::<dispatch::WorkerHttpError>().is_some()
-            || e.downcast_ref::<reqwest::Error>().is_some();
+        let worker_http_status = e
+            .downcast_ref::<dispatch::WorkerHttpError>()
+            .map(|w| w.status);
+        let is_upstream =
+            worker_http_status.is_some() || e.downcast_ref::<reqwest::Error>().is_some();
         let msg = format!("{e:#}");
         Self(
             if is_no_worker {
                 StatusCode::SERVICE_UNAVAILABLE
+            } else if worker_http_status == Some(StatusCode::BAD_REQUEST) {
+                StatusCode::BAD_REQUEST
             } else if is_upstream {
                 StatusCode::BAD_GATEWAY
             } else if msg.ends_with("not found") {
@@ -437,6 +442,16 @@ impl App {
             anyhow::bail!("model '{mid}' is disabled");
         }
         self.ensure_engine_enabled_for_model(model)
+    }
+    pub(crate) fn ensure_model_supports_vision(&self, model: &Value) -> anyhow::Result<()> {
+        let mid = model["id"].as_str().unwrap_or("unknown");
+        let mtype = model["type"].as_str().unwrap_or("");
+        if !model_supports_vision(model) {
+            anyhow::bail!(
+                "模型 '{mid}'（type='{mtype}'）不支持图片/视觉输入，请切换至支持视觉的多模态模型（VLM）"
+            );
+        }
+        Ok(())
     }
     fn ensure_vlm_and_disable_aliyun(&self) -> anyhow::Result<()> {
         if self.db.get("meta", "aliyun_disabled_v1").is_ok() {
@@ -1107,4 +1122,165 @@ fn build_cors_layer() -> CorsLayer {
         .allow_methods(methods)
         .allow_headers(allow_headers)
         .expose_headers(expose_headers)
+}
+
+fn has_vision_capability_token(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "vision" | "image" | "images" | "multimodal" | "vlm"
+    )
+}
+
+fn hint_tokens(model: &Value) -> Vec<String> {
+    let raw = format!(
+        "{} {}",
+        model["id"].as_str().unwrap_or(""),
+        model["model"].as_str().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    raw.split(['-', '_', '/', ':', '.', ' ', '\t'])
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn hint_looks_vision(model: &Value) -> bool {
+    let raw = format!(
+        "{} {}",
+        model["id"].as_str().unwrap_or(""),
+        model["model"].as_str().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    let tokens = hint_tokens(model);
+    if tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "vl" | "vlm"
+                | "vision"
+                | "llava"
+                | "qvq"
+                | "internvl"
+                | "pixtral"
+                | "moondream"
+                | "glm4v"
+                | "omnivl"
+        )
+    }) {
+        return true;
+    }
+    [
+        "minicpm-v",
+        "gpt-4o",
+        "gpt-4.1",
+        "gemini",
+        "claude-3",
+        "claude-4",
+        "glm-4v",
+        "qwen-vl",
+        "qwen2-vl",
+        "qwen2.5-vl",
+        "qwen3-vl",
+        "qwen-omni",
+    ]
+    .iter()
+    .any(|kw| raw.contains(kw))
+}
+
+fn hint_looks_text_only(model: &Value) -> bool {
+    let raw = format!(
+        "{} {}",
+        model["id"].as_str().unwrap_or(""),
+        model["model"].as_str().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    [
+        "qwen2.5",
+        "qwen2",
+        "deepseek-chat",
+        "deepseek-r1",
+        "deepseek-v3",
+        "deepseek-coder",
+        "codellama",
+        "llama",
+        "mistral",
+        "starcoder",
+        "bge-",
+        "text-embedding",
+    ]
+    .iter()
+    .any(|kw| raw.contains(kw))
+}
+
+/// True only when a model explicitly declares vision/multimodal capability (used for defaults/auto-pick).
+pub(crate) fn model_is_explicit_vision(model: &Value) -> bool {
+    if let Some(flag) = model["supports_vision"].as_bool() {
+        return flag;
+    }
+    if let Some(caps) = model["capabilities"].as_array()
+        && !caps.is_empty()
+    {
+        return caps
+            .iter()
+            .filter_map(Value::as_str)
+            .any(has_vision_capability_token);
+    }
+    let engine = model["engine"].as_str().unwrap_or("");
+    if engine == "local_vision" {
+        return true;
+    }
+    match model["type"].as_str() {
+        Some("vlm") => true,
+        Some(_) => false,
+        None => hint_looks_vision(model),
+    }
+}
+
+/// Unified vision-input capability check shared across admin validation, pipelines, and /chat.
+/// Prefers explicit metadata (`supports_vision`, `capabilities`, `type`), keeps `mock`/`local_vision`,
+/// rejects known text-only LLMs, and permits custom models with no metadata unless clearly text-only.
+pub(crate) fn model_supports_vision(model: &Value) -> bool {
+    if let Some(flag) = model["supports_vision"].as_bool() {
+        return flag;
+    }
+    if let Some(caps) = model["capabilities"].as_array()
+        && !caps.is_empty()
+    {
+        return caps
+            .iter()
+            .filter_map(Value::as_str)
+            .any(has_vision_capability_token);
+    }
+    let engine = model["engine"].as_str().unwrap_or("");
+    if matches!(engine, "mock" | "local_vision") {
+        return true;
+    }
+    match model["type"].as_str() {
+        Some("vlm") => true,
+        Some("llm" | "cv" | "embedding") => false,
+        Some(_) => false,
+        None => {
+            if hint_looks_vision(model) {
+                true
+            } else {
+                !hint_looks_text_only(model)
+            }
+        }
+    }
+}
+
+/// Returns true if any chat message contains an image content block.
+pub(crate) fn messages_contain_image(messages: &Value) -> bool {
+    let Some(list) = messages.as_array() else {
+        return false;
+    };
+    list.iter().any(|msg| {
+        msg["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                matches!(
+                    b["type"].as_str(),
+                    Some("image_url" | "image" | "input_image")
+                )
+            })
+        })
+    })
 }

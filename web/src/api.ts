@@ -29,8 +29,93 @@ export type Model = Entity &
     fallback_id?: string
     deployed_on?: string
     disabled?: boolean
+    supports_vision?: boolean
+    capabilities?: string[]
     created?: number
   }
+
+const VISION_CAP_KEYS = new Set(['vision', 'image', 'images', 'multimodal', 'vlm'])
+const VISION_TOKEN_SET = new Set([
+  'vl',
+  'vlm',
+  'vision',
+  'llava',
+  'qvq',
+  'internvl',
+  'pixtral',
+  'moondream',
+  'glm4v',
+  'omnivl',
+])
+const VISION_SUBSTR_LIST = [
+  'minicpm-v',
+  'gpt-4o',
+  'gpt-4.1',
+  'gemini',
+  'claude-3',
+  'claude-4',
+  'glm-4v',
+  'qwen-vl',
+  'qwen2-vl',
+  'qwen2.5-vl',
+  'qwen3-vl',
+  'qwen-omni',
+]
+const TEXT_ONLY_SUBSTR_LIST = [
+  'qwen2.5',
+  'qwen2',
+  'deepseek-chat',
+  'deepseek-r1',
+  'deepseek-v3',
+  'deepseek-coder',
+  'codellama',
+  'llama',
+  'mistral',
+  'starcoder',
+  'bge-',
+  'text-embedding',
+]
+
+function hintLooksVision(m: Model): boolean {
+  const raw = `${m.id} ${m.model ?? ''}`.toLowerCase()
+  const tokens = raw.split(/[-_/:.\s]+/).filter(Boolean)
+  if (tokens.some((t) => VISION_TOKEN_SET.has(t))) return true
+  return VISION_SUBSTR_LIST.some((kw) => raw.includes(kw))
+}
+
+function hintLooksTextOnly(m: Model): boolean {
+  const raw = `${m.id} ${m.model ?? ''}`.toLowerCase()
+  return TEXT_ONLY_SUBSTR_LIST.some((kw) => raw.includes(kw))
+}
+
+export function isExplicitVisionModel(m: Model | undefined | null): boolean {
+  if (!m) return false
+  if (typeof m.supports_vision === 'boolean') return m.supports_vision
+  if (Array.isArray(m.capabilities) && m.capabilities.length > 0) {
+    return m.capabilities.some(
+      (c) => typeof c === 'string' && VISION_CAP_KEYS.has(c.trim().toLowerCase()),
+    )
+  }
+  if (m.engine === 'local_vision') return true
+  if (m.type === 'vlm') return true
+  if (m.type) return false
+  return hintLooksVision(m)
+}
+
+export function modelSupportsVision(m: Model | undefined | null): boolean {
+  if (!m) return false
+  if (typeof m.supports_vision === 'boolean') return m.supports_vision
+  if (Array.isArray(m.capabilities) && m.capabilities.length > 0) {
+    return m.capabilities.some(
+      (c) => typeof c === 'string' && VISION_CAP_KEYS.has(c.trim().toLowerCase()),
+    )
+  }
+  if (m.engine === 'mock' || m.engine === 'local_vision') return true
+  if (m.type === 'vlm') return true
+  if (m.type === 'llm' || m.type === 'cv' || m.type === 'embedding') return false
+  if (m.type) return false
+  return hintLooksVision(m) ? true : !hintLooksTextOnly(m)
+}
 
 export type Base = Entity & { embedding_model?: string; created?: number }
 
@@ -474,6 +559,7 @@ export type InferResult = {
 export type PipelineRunResult = {
   run_id?: string
   pipeline_id?: string
+  stream_id?: string
   query?: string
   score?: number
   detections?: Detection[]
@@ -490,6 +576,7 @@ export type RunRecord = {
   id: string
   created: number
   pipeline_id?: string
+  stream_id?: string
   error?: string
   result?: PipelineRunResult
 }

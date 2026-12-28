@@ -371,3 +371,87 @@ test('Pagination: page size change callback and custom pageSize injected into op
   })
   assert.deepEqual(sizeCalls, [20])
 })
+
+test('modelSupportsVision & isExplicitVisionModel unify capability rules', async () => {
+  const { modelSupportsVision, isExplicitVisionModel } = await import('../src/api.ts')
+  assert.equal(modelSupportsVision({ id: 'v', name: 'V', engine: 'ollama', type: 'vlm' }), true)
+  assert.equal(modelSupportsVision({ id: 'l', name: 'L', engine: 'ollama', type: 'llm' }), false)
+  assert.equal(modelSupportsVision({ id: 'demo', name: 'D', engine: 'mock', type: 'llm' }), true)
+  assert.equal(modelSupportsVision({ id: 'lv', name: 'LV', engine: 'local_vision', type: 'vlm' }), true)
+  assert.equal(modelSupportsVision({ id: 'e', name: 'E', engine: 'openai', type: 'embedding' }), false)
+  assert.equal(modelSupportsVision({ id: 'c', name: 'C', engine: 'onnx', type: 'cv' }), false)
+  assert.equal(
+    modelSupportsVision({ id: 'x', name: 'X', engine: 'ollama', type: 'llm', supports_vision: true }),
+    true,
+  )
+  assert.equal(
+    modelSupportsVision({ id: 'x', name: 'X', engine: 'ollama', type: 'vlm', supports_vision: false }),
+    false,
+  )
+  assert.equal(
+    modelSupportsVision({ id: 'x', name: 'X', engine: 'ollama', type: 'llm', capabilities: ['vision'] }),
+    true,
+  )
+  assert.equal(
+    modelSupportsVision({ id: 'x', name: 'X', engine: 'ollama', type: 'vlm', capabilities: ['text'] }),
+    false,
+  )
+  assert.equal(
+    modelSupportsVision({ id: 'u1', name: 'U1', engine: 'ollama', model: 'qwen3-vl:8b' }),
+    true,
+  )
+  assert.equal(
+    modelSupportsVision({ id: 'u2', name: 'U2', engine: 'ollama', model: 'qwen2.5:14b-instruct' }),
+    false,
+  )
+  assert.equal(
+    modelSupportsVision({ id: 'u3', name: 'U3', engine: 'openai', model: 'custom-endpoint' }),
+    true,
+  )
+  assert.equal(
+    isExplicitVisionModel({ id: 'u3', name: 'U3', engine: 'openai', model: 'custom-endpoint' }),
+    false,
+  )
+  assert.equal(
+    isExplicitVisionModel({ id: 'demo', name: 'D', engine: 'mock', type: 'llm' }),
+    false,
+  )
+})
+
+test('resolveRunSource handles empty pipeline_id self-contained streams and normal pipelines', async () => {
+  const { resolveRunSource } = await import('../src/Overview.tsx')
+  const pipelines = [{ id: 'security', name: '安防复核流程', nodes: [], edges: [] }]
+  const streams = [
+    { id: 'gb-cam-1', name: '大厅东门摄像头', url: 'rtsp://x', fps: 2, threshold: 0.35, cooldown: 15, diff: 0.02 },
+  ]
+  const selfContained = resolveRunSource(
+    { id: 'r1', created: 1, pipeline_id: '', stream_id: 'gb-cam-1', error: '502' },
+    pipelines,
+    streams,
+  )
+  assert.equal(selfContained.title, '大厅东门摄像头')
+  assert.equal(selfContained.sourceType, 'stream')
+  assert.equal(selfContained.sourceLabel, '视频流')
+  assert.equal(selfContained.sourceId, 'gb-cam-1')
+
+  const unknownStream = resolveRunSource(
+    { id: 'r2', created: 1, pipeline_id: '', stream_id: 'deleted-cam', error: '502' },
+    pipelines,
+    streams,
+  )
+  assert.equal(unknownStream.title, 'deleted-cam')
+  assert.equal(unknownStream.sourceType, 'stream')
+
+  const normalPipe = resolveRunSource(
+    { id: 'r3', created: 1, pipeline_id: 'security', result: { pipeline_id: 'security' } },
+    pipelines,
+    streams,
+  )
+  assert.equal(normalPipe.title, '安防复核流程')
+  assert.equal(normalPipe.sourceType, 'pipeline')
+  assert.equal(normalPipe.sourceLabel, '流程')
+
+  const emptyAll = resolveRunSource({ id: 'r4', created: 1, pipeline_id: '' }, pipelines, streams)
+  assert.equal(emptyAll.title, '未知来源')
+  assert.equal(emptyAll.sourceType, 'unknown')
+})

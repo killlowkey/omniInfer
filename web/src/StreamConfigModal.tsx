@@ -18,8 +18,10 @@ import {
 } from 'lucide-react'
 import {
   getEngines,
+  isExplicitVisionModel,
   listPlugins,
   listWeights,
+  modelSupportsVision,
   save,
   type Algorithm,
   type AnalysisMode,
@@ -275,12 +277,10 @@ export function StreamConfigModal({
   const { data, notice, confirm, navigate } = useConsole()
 
   const enabledVlmModels = useMemo(() => {
-    const list = data.models.filter(
-      (m) => !m.disabled && (!m.type || m.type === 'vlm' || m.type === 'llm'),
-    )
+    const list = data.models.filter((m) => !m.disabled && modelSupportsVision(m))
     return [...list].sort((a, b) => {
-      const aVlm = a.type === 'vlm' ? 0 : 1
-      const bVlm = b.type === 'vlm' ? 0 : 1
+      const aVlm = isExplicitVisionModel(a) ? 0 : 1
+      const bVlm = isExplicitVisionModel(b) ? 0 : 1
       if (aVlm !== bVlm) return aVlm - bVlm
       return a.name.localeCompare(b.name)
     })
@@ -289,7 +289,7 @@ export function StreamConfigModal({
   const defaultVlmModel = useMemo(
     () =>
       enabledVlmModels.find((m) => m.id === 'ollama-qwen3-vl')?.id ??
-      enabledVlmModels.find((m) => m.type === 'vlm')?.id ??
+      enabledVlmModels.find((m) => isExplicitVisionModel(m))?.id ??
       enabledVlmModels[0]?.id ??
       '',
     [enabledVlmModels],
@@ -1705,12 +1705,29 @@ export function StreamConfigModal({
                           required={!pipelineId}
                         >
                           <option value="">选择视觉大模型</option>
+                          {vlmCfg.model &&
+                            !enabledVlmModels.some((m) => m.id === vlmCfg.model) && (
+                              <option value={vlmCfg.model}>
+                                {(() => {
+                                  const raw = data.models.find((m) => m.id === vlmCfg.model)
+                                  if (!raw) return `[已删除] ${vlmCfg.model}`
+                                  if (raw.disabled) return `[已禁用] ${raw.name}`
+                                  return `[不支持视觉] ${raw.name}`
+                                })()}
+                              </option>
+                            )}
                           {enabledVlmModels.map((m) => (
                             <option key={m.id} value={m.id}>
-                              {m.type === 'vlm' ? '[VLM]' : '[LLM·需支持视觉]'} {m.name} ({m.engine})
+                              {isExplicitVisionModel(m) ? '[VLM]' : '[自定义]'} {m.name} ({m.engine})
                             </option>
                           ))}
                         </select>
+                        {vlmCfg.model &&
+                          !enabledVlmModels.some((m) => m.id === vlmCfg.model) && (
+                            <small style={{ color: 'var(--bad)' }}>
+                              当前配置的模型不可用或不支持图片/视觉输入，请重新选择多模态模型后再保存。
+                            </small>
+                          )}
                       </label>
 
                       {analysisMode === 'large_only' && (

@@ -47,6 +47,7 @@ from .logging_utils import (
 from .onvif import OnvifClient, discover_onvif_devices
 from .providers import (
     LLM_ENGINES,
+    UpstreamBadRequestError,
     _get_local_detector,
     adapter,
     close_shared_http_clients,
@@ -440,6 +441,15 @@ async def protect(request: Request, call_next):
             return resp
         try:
             resp = await call_next(request)
+        except UpstreamBadRequestError as exc:
+            safe_detail = redact_text(str(exc)) or "invalid request"
+            log.warning(
+                "request %s rejected (%s): %s", path, type(exc).__name__, safe_detail
+            )
+            resp = JSONResponse(
+                {"detail": safe_detail, "request_id": rid},
+                status_code=400,
+            )
         except ValueError as exc:
             log.warning(
                 "request %s invalid (%s): %s",
@@ -449,7 +459,10 @@ async def protect(request: Request, call_next):
                 exc_info=True,
             )
             resp = JSONResponse(
-                {"detail": str(exc) or "invalid request", "request_id": rid},
+                {
+                    "detail": redact_text(str(exc)) or "invalid request",
+                    "request_id": rid,
+                },
                 status_code=400,
             )
         except (KeyError, FileNotFoundError) as exc:
@@ -596,6 +609,13 @@ async def chat(req: Chat):
             async with aclosing(provider.generate(req)) as stream:
                 async for item in stream:
                     yield (json.dumps(item, ensure_ascii=False) + "\n").encode()
+        except UpstreamBadRequestError as exc:
+            logging.getLogger(__name__).warning(
+                "streaming /chat rejected (%s)", redact_text(str(exc))
+            )
+            yield (
+                json.dumps({"error": redact_text(str(exc))}, ensure_ascii=False) + "\n"
+            ).encode()
         except Exception:
             logging.getLogger(__name__).exception("streaming /chat failed")
             yield (json.dumps({"error": "upstream inference error"}) + "\n").encode()

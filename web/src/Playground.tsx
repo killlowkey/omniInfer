@@ -40,6 +40,8 @@ import {
 import {
   fetchSampleAsBase64,
   getSampleManifest,
+  isExplicitVisionModel,
+  modelSupportsVision,
   request,
   streamChat,
   type ChatTurn,
@@ -161,23 +163,29 @@ function VideoInferenceLab({
   const [engineUsed, setEngineUsed] = useState<string>()
 
   const enabledVlmCandidates = useMemo(
-    () =>
-      data.models.filter((m) => !m.disabled && (!m.type || m.type === 'vlm' || m.type === 'llm')),
+    () => data.models.filter((m) => !m.disabled && modelSupportsVision(m)),
     [data.models],
   )
-  const [vlmModel, setVlmModel] = useState(
-    enabledVlmCandidates.find((m) => m.id === 'ollama-qwen3-vl')?.id ??
-      enabledVlmCandidates.find((m) => m.type === 'vlm' && m.engine !== 'local_vision')?.id ??
+  const pickDefaultVlm = useCallback(
+    () =>
+      enabledVlmCandidates.find((m) => m.id === 'ollama-qwen3-vl')?.id ??
+      enabledVlmCandidates.find((m) => isExplicitVisionModel(m) && m.engine !== 'local_vision')?.id ??
       enabledVlmCandidates.find((m) => m.id === 'local-vlm')?.id ??
-      enabledVlmCandidates.find((m) => m.type === 'vlm')?.id ??
+      enabledVlmCandidates.find((m) => isExplicitVisionModel(m))?.id ??
       enabledVlmCandidates[0]?.id ??
-      'demo',
+      '',
+    [enabledVlmCandidates],
   )
+  const [vlmModel, setVlmModel] = useState(pickDefaultVlm)
   useEffect(() => {
-    if (enabledVlmCandidates.length && !enabledVlmCandidates.some((m) => m.id === vlmModel)) {
-      setVlmModel(enabledVlmCandidates[0].id)
+    if (!enabledVlmCandidates.length) {
+      if (vlmModel) setVlmModel('')
+      return
     }
-  }, [enabledVlmCandidates, vlmModel])
+    if (!enabledVlmCandidates.some((m) => m.id === vlmModel)) {
+      setVlmModel(pickDefaultVlm())
+    }
+  }, [enabledVlmCandidates, vlmModel, pickDefaultVlm])
 
   const [vlmBusy, setVlmBusy] = useState(false)
   const [vlmText, setVlmText] = useState('')
@@ -461,6 +469,10 @@ function VideoInferenceLab({
     const cap = captureCurrentFrame()
     if (!cap) {
       notice('请先加载并播放视频画面', 'error')
+      return
+    }
+    if (!vlmModel || !enabledVlmCandidates.some((m) => m.id === vlmModel)) {
+      notice('暂无可用的视觉多模态模型，请先在模型广场启用 VLM 模型', 'error')
       return
     }
     const ctrl = new AbortController()
@@ -944,15 +956,20 @@ function VideoInferenceLab({
                   aria-label="复核模型"
                   style={{ maxWidth: 165 }}
                 >
-                  {enabledVlmCandidates.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
+                  {enabledVlmCandidates.length === 0 ? (
+                    <option value="">无可用视觉模型</option>
+                  ) : (
+                    enabledVlmCandidates.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
+                      </option>
+                    ))
+                  )}
                 </select>
                 <button
                   type="button"
                   className={vlmBusy ? 'danger btn-sm' : 'btn-sm'}
+                  disabled={!vlmBusy && !vlmModel}
                   onClick={() => void runVlmOnFrame()}
                 >
                   {vlmBusy ? <Square /> : <Eye />}
@@ -1076,23 +1093,29 @@ function VisionCascadeLab({
   const [promptDirty, setPromptDirty] = useState(false)
 
   const enabledVlmCandidates = useMemo(
-    () =>
-      data.models.filter((m) => !m.disabled && (!m.type || m.type === 'vlm' || m.type === 'llm')),
+    () => data.models.filter((m) => !m.disabled && modelSupportsVision(m)),
     [data.models],
   )
-  const [vlmModel, setVlmModel] = useState(
-    enabledVlmCandidates.find((m) => m.id === 'ollama-qwen3-vl')?.id ??
-      enabledVlmCandidates.find((m) => m.type === 'vlm' && m.engine !== 'local_vision')?.id ??
+  const pickDefaultVisionVlm = useCallback(
+    () =>
+      enabledVlmCandidates.find((m) => m.id === 'ollama-qwen3-vl')?.id ??
+      enabledVlmCandidates.find((m) => isExplicitVisionModel(m) && m.engine !== 'local_vision')?.id ??
       enabledVlmCandidates.find((m) => m.id === 'local-vlm')?.id ??
-      enabledVlmCandidates.find((m) => m.type === 'vlm')?.id ??
+      enabledVlmCandidates.find((m) => isExplicitVisionModel(m))?.id ??
       enabledVlmCandidates[0]?.id ??
-      'demo',
+      '',
+    [enabledVlmCandidates],
   )
+  const [vlmModel, setVlmModel] = useState(pickDefaultVisionVlm)
   useEffect(() => {
-    if (enabledVlmCandidates.length && !enabledVlmCandidates.some((m) => m.id === vlmModel)) {
-      setVlmModel(enabledVlmCandidates[0].id)
+    if (!enabledVlmCandidates.length) {
+      if (vlmModel) setVlmModel('')
+      return
     }
-  }, [enabledVlmCandidates, vlmModel])
+    if (!enabledVlmCandidates.some((m) => m.id === vlmModel)) {
+      setVlmModel(pickDefaultVisionVlm())
+    }
+  }, [enabledVlmCandidates, vlmModel, pickDefaultVisionVlm])
 
   const [runStage, setRunStage] = useState<'idle' | 'cv' | 'vlm'>('idle')
   const running = runStage !== 'idle'
@@ -1191,7 +1214,9 @@ function VisionCascadeLab({
 
       let finalVlmText = ''
       let finalVlmMs: number | undefined
-      if (enableVlm && vlmModel) {
+      if (enableVlm && (!vlmModel || !enabledVlmCandidates.some((m) => m.id === vlmModel))) {
+        notice('当前无可用的视觉多模态模型，请先启用 VLM 模型或关闭 VLM 复核', 'error')
+      } else if (enableVlm && vlmModel) {
         setRunStage('vlm')
         const t0 = performance.now()
         const prompt = effectiveVlmPrompt.trim() || DEFAULT_VISION_PROMPT
@@ -1843,8 +1868,15 @@ function ChatLab({
     'demo'
 
   const [model, setModel] = useState(initialModel)
+  const appliedRouteModelRef = useRef<string | undefined>(undefined)
   useEffect(() => {
-    if (requestedModel && chatModels.some((m) => m.id === requestedModel)) {
+    if (!requestedModel) {
+      appliedRouteModelRef.current = undefined
+      return
+    }
+    if (appliedRouteModelRef.current === requestedModel) return
+    if (chatModels.some((m) => m.id === requestedModel)) {
+      appliedRouteModelRef.current = requestedModel
       setModel(requestedModel)
     }
   }, [requestedModel, chatModels])
@@ -1859,7 +1891,7 @@ function ChatLab({
     () => chatModels.find((m) => m.id === model),
     [chatModels, model],
   )
-  const supportsVision = !currentModelObj?.type || currentModelObj.type === 'vlm'
+  const supportsVision = modelSupportsVision(currentModelObj)
 
   const [protocol, setProtocol] = useState<'openai' | 'anthropic'>('openai')
   const [showParams, setShowParams] = useState(false)
@@ -1883,12 +1915,16 @@ function ChatLab({
   useEffect(() => {
     if (!externalImage) return
     if (!supportsVision) {
-      const vlm = chatModels.find((m) => !m.type || m.type === 'vlm')
+      const vlm =
+        chatModels.find((m) => isExplicitVisionModel(m)) ??
+        chatModels.find((m) => modelSupportsVision(m))
       if (vlm) {
         setModel(vlm.id)
         notice(`已自动切换至多模态模型「${vlm.name}」以支持图片对话`, 'info')
       } else {
-        notice('当前未配置多模态模型，图片可能无法被纯文本模型识别', 'error')
+        notice('当前未配置多模态模型，请先在模型广场启用支持视觉的模型后再发送图片', 'error')
+        onExternalImageConsumed?.()
+        return
       }
     }
     setAttachedImage(externalImage.dataUrl)
@@ -2081,6 +2117,10 @@ function ChatLab({
 
   function send(text = draft) {
     const content = text.trim()
+    if (!supportsVision && attachedImage) {
+      notice('当前模型不支持图片输入，请先移除图片或切换至多模态模型', 'error')
+      return
+    }
     const effectiveImg = supportsVision ? attachedImage : undefined
     if ((!content && !effectiveImg) || streaming) return
     const next: UiMessage[] = [
@@ -2097,7 +2137,9 @@ function ChatLab({
     void runCompletion(next)
   }
 
-  const canSend = Boolean(draft.trim() || (supportsVision && attachedImage))
+  const canSend = Boolean(
+    (!attachedImage || supportsVision) && (draft.trim() || (supportsVision && attachedImage)),
+  )
   const paramsModified =
     systemPrompt !== DEFAULT_SYSTEM_PROMPT ||
     temperature !== DEFAULT_TEMPERATURE ||
@@ -2112,7 +2154,7 @@ function ChatLab({
               {chatModels.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.name} · {ENGINE_LABEL[m.engine] ?? m.engine}
-                  {m.type === 'llm' ? '（纯文本）' : m.type === 'vlm' ? '（多模态）' : ''}
+                  {modelSupportsVision(m) ? '（多模态）' : '（纯文本）'}
                 </option>
               ))}
             </select>
@@ -2266,9 +2308,25 @@ function ChatLab({
                 style={{ height: 48, borderRadius: 6, border: '1px solid var(--sep)' }}
               />
               {!supportsVision && (
-                <small style={{ color: 'var(--warn)' }}>
-                  当前为纯文本模型，发送时将忽略图片（可切换多模态模型）
-                </small>
+                <>
+                  <small style={{ color: 'var(--warn)' }}>
+                    当前为纯文本模型，不支持图片输入；请移除图片或切换多模态模型
+                  </small>
+                  {chatModels.some((m) => modelSupportsVision(m)) && (
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={() => {
+                        const vlm =
+                          chatModels.find((m) => isExplicitVisionModel(m)) ??
+                          chatModels.find((m) => modelSupportsVision(m))
+                        if (vlm) setModel(vlm.id)
+                      }}
+                    >
+                      切回多模态
+                    </button>
+                  )}
+                </>
               )}
               <button
                 type="button"

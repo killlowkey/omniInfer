@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import os
+import re
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import AsyncGenerator
@@ -18,6 +19,8 @@ from weakref import WeakKeyDictionary
 
 import cv2
 import numpy as np
+
+from .logging_utils import redact_text
 
 try:
     import httpx2 as _httpx_pool
@@ -428,6 +431,131 @@ def _messages_have_data_images(messages: list[dict[str, Any]]) -> bool:
     return False
 
 
+class UpstreamBadRequestError(ValueError):
+    """Sanitized upstream HTTP 400 error (returned as 400 without blind retries)."""
+
+
+_NON_PARAMETER_BAD_REQUEST_HINTS = (
+    "does not support images",
+    "does not support vision",
+    "does not support multimodal",
+    "image input is not supported",
+    "images are not supported",
+    "vision is not supported",
+    "not a vision model",
+    "unsupported content type",
+    "image_url is only supported",
+    "invalid image",
+    "cannot decode image",
+    "failed to load image",
+    "model not found",
+    "no such model",
+    "does not exist",
+    "unknown model",
+    "model is required",
+    "context length",
+    "maximum context",
+    "too many tokens",
+    "token limit",
+    "content policy",
+    "safety system",
+)
+
+_PARAMETER_COMPAT_BAD_REQUEST_HINTS = (
+    "unsupported parameter",
+    "unknown parameter",
+    "unrecognized parameter",
+    "invalid parameter",
+    "bad parameter",
+    "unknown field",
+    "unrecognized field",
+    "unexpected keyword",
+    "extra inputs are not permitted",
+    "additional properties",
+    "not permitted",
+    "not supported for this model",
+    "unsupported argument",
+    "unknown argument",
+    "response_format",
+    "json_schema",
+    "reasoning_effort",
+    "extra_body",
+)
+
+
+def _extract_bad_request_message(exc: Exception) -> str:
+    body = getattr(exc, "body", None)
+    raw = ""
+    if isinstance(body, dict):
+        err_obj = body.get("error")
+        if isinstance(err_obj, dict) and err_obj.get("message"):
+            raw = str(err_obj["message"])
+        elif body.get("message"):
+            raw = str(body["message"])
+        elif body.get("detail"):
+            raw = str(body["detail"])
+    if not raw:
+        raw = str(exc)
+    cleaned = redact_text(" ".join(raw.split()))
+    if len(cleaned) > 240:
+        cleaned = cleaned[:237] + "..."
+    return cleaned or "bad request"
+
+
+def _classify_bad_request_category(msg_lower: str) -> str:
+    if any(
+        k in msg_lower
+        for k in (
+            "does not support images",
+            "does not support vision",
+            "does not support multimodal",
+            "image input is not supported",
+            "images are not supported",
+            "vision is not supported",
+            "not a vision model",
+            "unsupported content type",
+            "image_url is only supported",
+        )
+    ):
+        return "model does not support image/vision input"
+    if any(
+        k in msg_lower
+        for k in ("invalid image", "cannot decode image", "failed to load image")
+    ):
+        return "invalid image input"
+    if any(
+        k in msg_lower
+        for k in (
+            "model not found",
+            "no such model",
+            "does not exist",
+            "unknown model",
+            "model is required",
+        )
+    ) or re.search(r"\bmodel\b.{0,80}\bnot found\b", msg_lower):
+        return "model not found"
+    if any(
+        k in msg_lower
+        for k in ("context length", "maximum context", "too many tokens", "token limit")
+    ):
+        return "context length exceeded"
+    if any(k in msg_lower for k in ("content policy", "safety system")):
+        return "request rejected by content policy"
+    if _is_parameter_compat_bad_request(msg_lower):
+        return "unsupported request parameter"
+    return "upstream rejected request (HTTP 400)"
+
+
+def _is_non_parameter_bad_request(msg_lower: str) -> bool:
+    return any(hint in msg_lower for hint in _NON_PARAMETER_BAD_REQUEST_HINTS) or bool(
+        re.search(r"\bmodel\b.{0,80}\bnot found\b", msg_lower)
+    )
+
+
+def _is_parameter_compat_bad_request(msg_lower: str) -> bool:
+    return any(hint in msg_lower for hint in _PARAMETER_COMPAT_BAD_REQUEST_HINTS)
+
+
 class OpenAIAdapter(LlmProviderAdapter):
     def options(self, c: Chat, *, downscale_images: bool = True) -> dict[str, Any]:
         opts = super().options(c)
@@ -534,8 +662,20 @@ class OpenAIAdapter(LlmProviderAdapter):
                     _mark_unsupported_param(endpoint_key, flag)
                 return res
             except openai.BadRequestError as exc:
-                msg = str(exc).lower()
+                clean_msg = _extract_bad_request_message(exc)
+                msg = clean_msg.lower()
+                category = _classify_bad_request_category(msg)
                 next_flag: str | None = None
+                if _is_non_parameter_bad_request(msg):
+                    logging.getLogger(__name__).warning(
+                        "upstream /chat rejected request (model=%s, retrying=no, category=%s)",
+                        self.name,
+                        category,
+                    )
+                    raise UpstreamBadRequestError(
+                        f"upstream rejected request ({self.name}): {category}"
+                    ) from None
+
                 if (
                     "think" in msg
                     and isinstance(cur.get("extra_body"), dict)
@@ -573,24 +713,33 @@ class OpenAIAdapter(LlmProviderAdapter):
                 ):
                     cur["response_format"] = {"type": "json_object"}
                     next_flag = "json_schema"
-                elif "reasoning_effort" in cur:
-                    cur.pop("reasoning_effort", None)
-                    next_flag = "reasoning_effort"
-                elif "extra_body" in cur:
-                    cur.pop("extra_body", None)
-                    next_flag = "extra_body"
-                elif (
-                    isinstance(cur.get("response_format"), dict)
-                    and cur["response_format"].get("type") == "json_schema"
-                ):
-                    cur["response_format"] = {"type": "json_object"}
-                    next_flag = "json_schema"
-                elif "response_format" in cur:
-                    cur.pop("response_format", None)
-                    next_flag = "response_format"
+                elif _is_parameter_compat_bad_request(msg):
+                    if "reasoning_effort" in cur:
+                        cur.pop("reasoning_effort", None)
+                        next_flag = "reasoning_effort"
+                    elif "extra_body" in cur:
+                        cur.pop("extra_body", None)
+                        next_flag = "extra_body"
+                    elif (
+                        isinstance(cur.get("response_format"), dict)
+                        and cur["response_format"].get("type") == "json_schema"
+                    ):
+                        cur["response_format"] = {"type": "json_object"}
+                        next_flag = "json_schema"
+                    elif "response_format" in cur:
+                        cur.pop("response_format", None)
+                        next_flag = "response_format"
 
+                logging.getLogger(__name__).warning(
+                    "upstream /chat returned 400 (model=%s, retrying=%s, category=%s)",
+                    self.name,
+                    next_flag or "no",
+                    category,
+                )
                 if next_flag is None:
-                    raise
+                    raise UpstreamBadRequestError(
+                        f"upstream rejected request ({self.name}): {category}"
+                    ) from None
                 dropped_flags.append(next_flag)
 
     async def generate(self, c: Chat) -> AsyncGenerator[dict[str, Any]]:

@@ -338,6 +338,10 @@ impl App {
         let model_id = field(&body, "model")?.to_owned();
         let model = self.db.get("models", &model_id)?;
         self.ensure_model_enabled(&model)?;
+        let has_image = messages_contain_image(&body["messages"]);
+        if has_image {
+            self.ensure_model_supports_vision(&model)?;
+        }
         let client = if body["stream"].as_bool().unwrap_or(false) {
             &self.stream_client
         } else {
@@ -348,10 +352,27 @@ impl App {
             .dispatch_with_client(client, &model, "/chat", &body)
             .await;
         if let Err(ref primary_err) = result
+            && !primary_err
+                .downcast_ref::<WorkerHttpError>()
+                .is_some_and(|e| {
+                    e.status.is_client_error()
+                        && !matches!(
+                            e.status,
+                            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                        )
+                })
             && let Some(id) = model["fallback_id"].as_str().filter(|s| !s.is_empty())
             && let Ok(fallback) = self.db.get("models", id)
             && self.ensure_model_enabled(&fallback).is_ok()
         {
+            if has_image && self.ensure_model_supports_vision(&fallback).is_err() {
+                tracing::warn!(
+                    primary_model = %model_id,
+                    fallback_model = %id,
+                    "skipping incompatible non-vision fallback for image chat request"
+                );
+                return result;
+            }
             tracing::warn!(
                 primary_model = %model_id,
                 fallback_model = %id,

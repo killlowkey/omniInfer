@@ -270,7 +270,9 @@ const VLM_REVIEW_SYSTEM_PROMPT: &str = "你是工业安防视觉复核专家。�
 1. 一切以画面真实视觉事实为准，不得盲信小模型检测标签。\n\
 2. 警惕误报：排查海报/广告牌人物、显示器/电视屏幕画面、玻璃/水面倒影、树影/灯光阴影、正常办公或生活场景（如拿手机、穿白衣、坐着看电脑）。\n\
 3. 若提示中包含【历史防误报记忆】且当前场景匹配，必须判 confirmed=false。\n\
-4. 仅输出单个合法 JSON 对象，字段：confirmed(bool), description(简洁中文), reason(简短依据), risk_level(low|medium|high), confidence(0~1), scene_tags(逗号分隔的3~8个中文可见元素标签，含人物衣着颜色、手持物品如手机/工具、环境物体，不要重复)。";
+4. 仅输出单个合法 JSON 对象，字段：confirmed(bool), description(简洁中文,≤40字), reason(简短依据,≤40字), risk_level(low|medium|high), confidence(0~1), scene_tags(逗号分隔的3~6个不重复中文短标签，每个≤6字，总长≤36字，严禁重复词，模糊时只写“模糊”)。";
+
+const VLM_REVIEW_RETRY_SYSTEM_PROMPT: &str = "你是工业安防视觉复核专家。仅输出单个合法 JSON 对象，严禁重复词语，字段：confirmed(bool), description(简洁中文,≤30字), reason(简短依据,≤30字), risk_level(low|medium|high), confidence(0~1)。";
 
 pub(crate) struct QueuedTrigger {
     pub stream_id: String,
@@ -401,10 +403,10 @@ fn try_parse_json_object(s: &str) -> Option<Value> {
     None
 }
 
-fn collect_json_objects(trimmed: &str) -> Vec<Value> {
+fn collect_json_objects_with_raw(trimmed: &str) -> Vec<(&str, Value)> {
     let mut found = Vec::new();
     if let Some(v) = try_parse_json_object(trimmed) {
-        found.push(v);
+        found.push((trimmed, v));
         return found;
     }
     // Extract fenced markdown code blocks cleanly without clobbering prose
@@ -420,7 +422,7 @@ fn collect_json_objects(trimmed: &str) -> Vec<Value> {
             None => body.trim(),
         };
         if let Some(v) = try_parse_json_object(candidate) {
-            found.push(v);
+            found.push((candidate, v));
         }
         match body.find("```") {
             Some(close) => rest = &body[close + 3..],
@@ -455,15 +457,34 @@ fn collect_json_objects(trimmed: &str) -> Vec<Value> {
                 depth -= 1;
                 if depth == 0
                     && let Some(s) = start.take()
-                    && let Some(v) = try_parse_json_object(&trimmed[s..=idx])
+                    && let slice = &trimmed[s..=idx]
+                    && let Some(v) = try_parse_json_object(slice)
                 {
-                    found.push(v);
+                    found.push((slice, v));
                 }
             }
             _ => {}
         }
     }
     found
+}
+
+fn collect_json_objects(trimmed: &str) -> Vec<Value> {
+    collect_json_objects_with_raw(trimmed)
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect()
+}
+
+fn pick_best_vlm_object_with_raw(candidates: Vec<(&str, Value)>) -> Option<(&str, Value)> {
+    if let Some((raw, v)) = candidates
+        .iter()
+        .find(|(_, v)| v.get("confirmed").is_some())
+        .cloned()
+    {
+        return Some((raw, v));
+    }
+    candidates.into_iter().next()
 }
 
 fn pick_best_vlm_object(candidates: Vec<Value>) -> Option<Value> {
@@ -489,6 +510,374 @@ pub(crate) fn parse_vlm_json(text: &str) -> anyhow::Result<Value> {
     }
     if let Some(v) = pick_best_vlm_object(collect_json_objects(trimmed)) {
         return Ok(v);
+    }
+    anyhow::bail!("VLM response did not contain valid JSON object")
+}
+
+/// Skip whitespace and return remaining slice.
+fn skip_ws(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t', '\n', '\r'])
+}
+
+/// Parse a complete JSON string literal at the start of `s`.
+/// Returns `Ok(Some((decoded, rest)))` when complete, `Ok(None)` when truncated at EOF,
+/// and `Err(())` when syntactically malformed.
+fn scan_json_string(s: &str) -> Result<Option<(String, &str)>, ()> {
+    let rest = s.strip_prefix('"').ok_or(())?;
+    let mut i = 0usize;
+    let bytes = rest.as_bytes();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return Ok(None);
+                }
+                match bytes[i] {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,
+                    b'u' => {
+                        if i + 4 >= bytes.len() {
+                            return Ok(None);
+                        }
+                        if !bytes[i + 1..=i + 4].iter().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(());
+                        }
+                        i += 5;
+                    }
+                    _ => return Err(()),
+                }
+            }
+            b'"' => {
+                let raw = &s[..=i + 1];
+                let decoded: String = serde_json::from_str(raw).map_err(|_| ())?;
+                return Ok(Some((decoded, &rest[i + 1..])));
+            }
+            b if b < 0x20 => return Err(()),
+            _ => {
+                let ch = rest[i..].chars().next().ok_or(())?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Decode the complete prefix of a truncated JSON string (after the opening `"`),
+/// stopping before any trailing incomplete escape sequence.
+fn decode_truncated_string_prefix(after_quote: &str) -> String {
+    let mut out = String::new();
+    let mut chars = after_quote.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            break;
+        }
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('b') => out.push('\x08'),
+                Some('f') => out.push('\x0c'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('u') => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some(h) = chars.next() {
+                            hex.push(h);
+                        }
+                    }
+                    if hex.len() == 4
+                        && let Ok(code) = u32::from_str_radix(&hex, 16)
+                        && let Some(c) = char::from_u32(code)
+                    {
+                        out.push(c);
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        } else if (ch as u32) < 0x20 {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Scan a single complete JSON value at the start of `s`.
+/// Returns `Ok(Some((value, rest)))` if complete, `Ok(None)` if truncated at EOF,
+/// or `Err(())` if malformed.
+fn scan_json_value(s: &str) -> Result<Option<(Value, &str)>, ()> {
+    let s = skip_ws(s);
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let first = s.as_bytes()[0];
+    match first {
+        b'"' => match scan_json_string(s)? {
+            Some((v, rest)) => Ok(Some((Value::String(v), rest))),
+            None => Ok(None),
+        },
+        b't' => {
+            if let Some(rest) = s.strip_prefix("true") {
+                Ok(Some((Value::Bool(true), rest)))
+            } else if "true".starts_with(s) {
+                Ok(None)
+            } else {
+                Err(())
+            }
+        }
+        b'f' => {
+            if let Some(rest) = s.strip_prefix("false") {
+                Ok(Some((Value::Bool(false), rest)))
+            } else if "false".starts_with(s) {
+                Ok(None)
+            } else {
+                Err(())
+            }
+        }
+        b'n' => {
+            if let Some(rest) = s.strip_prefix("null") {
+                Ok(Some((Value::Null, rest)))
+            } else if "null".starts_with(s) {
+                Ok(None)
+            } else {
+                Err(())
+            }
+        }
+        b'-' | b'0'..=b'9' => {
+            let end = s
+                .find([',', '}', ']', ' ', '\t', '\n', '\r'])
+                .unwrap_or(s.len());
+            if end == s.len() {
+                // Number ran right to EOF without delimiter -> treat as potentially truncated
+                return Ok(None);
+            }
+            let num_slice = &s[..end];
+            let v: Value = serde_json::from_str(num_slice).map_err(|_| ())?;
+            Ok(Some((v, &s[end..])))
+        }
+        b'[' | b'{' => {
+            let mut de = serde_json::Deserializer::from_str(s).into_iter::<Value>();
+            match de.next() {
+                Some(Ok(v)) => Ok(Some((v, &s[de.byte_offset()..]))),
+                Some(Err(e)) if e.is_eof() => Ok(None),
+                _ => Err(()),
+            }
+        }
+        _ => Err(()),
+    }
+}
+
+/// Strictly detect duplicate conflicting `confirmed` keys at top-level JSON object.
+fn has_conflicting_confirmed_key(raw_obj: &str) -> bool {
+    let mut rest = skip_ws(raw_obj);
+    let Some(after_open) = rest.strip_prefix('{') else {
+        return false;
+    };
+    rest = skip_ws(after_open);
+    let mut seen_confirmed: Option<Value> = None;
+    while !rest.is_empty() && !rest.starts_with('}') {
+        let Ok(Some((key, after_key))) = scan_json_string(rest) else {
+            break;
+        };
+        rest = skip_ws(after_key);
+        let Some(after_colon) = rest.strip_prefix(':') else {
+            break;
+        };
+        let Ok(Some((val, after_val))) = scan_json_value(after_colon) else {
+            break;
+        };
+        if key == "confirmed" {
+            if let Some(ref prev) = seen_confirmed
+                && prev != &val
+            {
+                return true;
+            }
+            seen_confirmed = Some(val);
+        }
+        rest = skip_ws(after_val);
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            rest = skip_ws(after_comma);
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Strictly recover a VLM review object ONLY when the JSON was truncated inside the
+/// optional trailing `scene_tags` string while all required fields (`confirmed` as bool
+/// and `description` as non-empty string) are already complete, valid, and unambiguous.
+fn recover_truncated_vlm_review(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    let body = if let Some(end_think) = trimmed.rfind("</think>") {
+        let after = trimmed[end_think + "</think>".len()..].trim();
+        if !after.is_empty() { after } else { trimmed }
+    } else {
+        trimmed
+    };
+    let candidate = if let Some(after_ticks) = body.strip_prefix("```") {
+        let inner = {
+            let nl = after_ticks.find('\n')?;
+            &after_ticks[nl + 1..]
+        };
+        inner.strip_suffix("```").unwrap_or(inner).trim()
+    } else {
+        body
+    };
+    let mut rest = skip_ws(candidate.strip_prefix('{')?);
+    let mut fields = serde_json::Map::new();
+    let mut truncated_scene_tags: Option<String> = None;
+
+    while !rest.is_empty() {
+        let (key, after_key) = match scan_json_string(rest) {
+            Ok(Some(pair)) => pair,
+            // Truncated inside key name or malformed -> fail safely
+            _ => return None,
+        };
+        rest = skip_ws(after_key);
+        rest = skip_ws(rest.strip_prefix(':')?);
+
+        if key == "scene_tags" && rest.starts_with('"') {
+            match scan_json_string(rest) {
+                Ok(Some((val, after_val))) => {
+                    fields.insert(key, Value::String(val));
+                    rest = skip_ws(after_val);
+                    if let Some(after_comma) = rest.strip_prefix(',') {
+                        rest = skip_ws(after_comma);
+                        continue;
+                    }
+                    // Complete object after scene_tags shouldn't reach recovery, reject ambiguity
+                    return None;
+                }
+                Ok(None) => {
+                    let prefix = decode_truncated_string_prefix(&rest[1..]);
+                    // Drop the potentially cut-off trailing tag after the last delimiter
+                    let safe_prefix = match prefix.rfind(|c: char| {
+                        matches!(c, ',' | '，' | '、' | ';' | '；' | '\n' | '\r' | '｜' | '|')
+                    }) {
+                        Some(pos) => prefix[..pos].trim().to_owned(),
+                        None => String::new(),
+                    };
+                    truncated_scene_tags = Some(safe_prefix);
+                    break;
+                }
+                Err(()) => return None,
+            }
+        }
+
+        let (val, after_val) = match scan_json_value(rest) {
+            Ok(Some(pair)) => pair,
+            // Any non-scene_tags field truncated or malformed -> reject so retry/error runs
+            _ => return None,
+        };
+        if let Some(prev) = fields.get(&key)
+            && prev != &val
+        {
+            // Conflicting duplicate key -> ambiguous, reject
+            return None;
+        }
+        fields.insert(key, val);
+        rest = skip_ws(after_val);
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            rest = skip_ws(after_comma);
+            continue;
+        }
+        return None;
+    }
+
+    let safe_tags = truncated_scene_tags?;
+    // Required fields must be strictly complete, typed, and non-empty
+    if !matches!(fields.get("confirmed"), Some(Value::Bool(_))) {
+        return None;
+    }
+    if !matches!(fields.get("description"), Some(Value::String(s)) if !s.trim().is_empty()) {
+        return None;
+    }
+    if let Some(r) = fields.get("reason")
+        && !r.is_string()
+    {
+        return None;
+    }
+    if let Some(rl) = fields.get("risk_level")
+        && !matches!(rl.as_str(), Some("low" | "medium" | "high"))
+    {
+        return None;
+    }
+    if let Some(c) = fields.get("confidence")
+        && !matches!(c.as_f64(), Some(n) if n.is_finite())
+    {
+        return None;
+    }
+
+    let normalized = normalize_scene_tags(Some(&Value::String(safe_tags)));
+    if !normalized.is_empty() {
+        fields.insert("scene_tags".to_owned(), json!(normalized));
+    }
+    Some(Value::Object(fields))
+}
+
+fn coerce_vlm_confirmed(val: &Value) -> Option<bool> {
+    val.as_bool()
+        .or_else(|| {
+            val.as_str()
+                .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => Some(true),
+                    "false" | "0" | "no" => Some(false),
+                    _ => None,
+                })
+        })
+        .or_else(|| {
+            val.as_i64().and_then(|n| match n {
+                1 => Some(true),
+                0 => Some(false),
+                _ => None,
+            })
+        })
+}
+
+/// Parse VLM review JSON strictly, never falling back into `<think>...</think>` examples.
+/// Complete JSON requires valid `confirmed` (bool or protocol-compatible bool) and non-empty
+/// string `description`, and rejects conflicting duplicate `confirmed` keys (including fenced
+/// or prose-prefixed objects). Truncated recovery is restricted solely to a truncated trailing
+/// `scene_tags` string when `confirmed` (strict bool) and non-empty `description` are complete.
+/// Returns `(parsed_object, recovered_from_truncation)`.
+pub(crate) fn parse_vlm_review_json(text: &str) -> anyhow::Result<(Value, bool)> {
+    let trimmed = text.trim();
+    // Only inspect content after the last </think> tag so echoed examples inside <think> never leak
+    let candidate = if let Some(end_think) = trimmed.rfind("</think>") {
+        let after = trimmed[end_think + "</think>".len()..].trim();
+        if after.is_empty() {
+            anyhow::bail!("VLM response ended inside thinking block without final JSON");
+        }
+        after
+    } else {
+        trimmed
+    };
+    if let Some((raw_slice, v)) =
+        pick_best_vlm_object_with_raw(collect_json_objects_with_raw(candidate))
+    {
+        if has_conflicting_confirmed_key(raw_slice) {
+            anyhow::bail!("VLM response contains conflicting duplicate 'confirmed' keys");
+        }
+        if coerce_vlm_confirmed(&v["confirmed"]).is_none() {
+            anyhow::bail!("VLM response missing valid 'confirmed' boolean");
+        }
+        if !v["description"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            anyhow::bail!("VLM response missing non-empty 'description' string");
+        }
+        return Ok((v, false));
+    }
+    if let Some(recovered) = recover_truncated_vlm_review(candidate) {
+        return Ok((recovered, true));
     }
     anyhow::bail!("VLM response did not contain valid JSON object")
 }
@@ -832,6 +1221,10 @@ impl App {
         prompt: &str,
         state: &mut Value,
     ) -> anyhow::Result<u64> {
+        let model_spec = self.db.get("models", model)?;
+        self.ensure_model_enabled(&model_spec)?;
+        self.ensure_model_supports_vision(&model_spec)?;
+
         let stream_id = state["stream_id"]
             .as_str()
             .map(str::trim)
@@ -909,7 +1302,7 @@ impl App {
                             "reason": { "type": "string" },
                             "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
                             "confidence": { "type": "number" },
-                            "scene_tags": { "type": "string" }
+                            "scene_tags": { "type": "string", "maxLength": 60 }
                         },
                         "required": ["confirmed", "description"]
                     }
@@ -921,44 +1314,83 @@ impl App {
         let resp = self
             .answer_with_meta(model, &base_prompt, state, true, opts)
             .await?;
-        let vlm_latency_ms = vlm_started.elapsed().as_millis() as u64;
-        let text = resp.text;
-        let result = match parse_vlm_json(&text) {
-            Ok(v) => v,
-            Err(e) => {
-                let preview: String = text.trim().chars().take(240).collect();
+        let mut total_input_tokens = resp.input_tokens;
+        let mut total_output_tokens = resp.output_tokens;
+        let (result, recovered_truncation) = match parse_vlm_review_json(&resp.text) {
+            Ok((v, recovered)) => {
+                if recovered {
+                    tracing::warn!(
+                        model = %model,
+                        "vlm_analyze recovered complete required fields after truncated scene_tags"
+                    );
+                }
+                (v, recovered)
+            }
+            Err(first_err) => {
+                let preview: String = resp.text.trim().chars().take(240).collect();
                 tracing::warn!(
                     model = %model,
                     raw_preview = %preview,
-                    "vlm_analyze response did not contain valid JSON object"
+                    error = %first_err,
+                    "vlm_analyze response invalid, retrying once without scene_tags"
                 );
-                return Err(e);
+                let retry_opts = json!({
+                    "system": VLM_REVIEW_RETRY_SYSTEM_PROMPT,
+                    "max_tokens": 180,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "vlm_review_compact",
+                            "strict": false,
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "confirmed": { "type": "boolean" },
+                                    "description": { "type": "string" },
+                                    "reason": { "type": "string" },
+                                    "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
+                                    "confidence": { "type": "number" }
+                                },
+                                "required": ["confirmed", "description"]
+                            }
+                        }
+                    },
+                    "reasoning_effort": "none",
+                    "temperature": 0.1
+                });
+                let retry_resp = self
+                    .answer_with_meta(model, &base_prompt, state, true, retry_opts)
+                    .await?;
+                total_input_tokens = total_input_tokens.saturating_add(retry_resp.input_tokens);
+                total_output_tokens = total_output_tokens.saturating_add(retry_resp.output_tokens);
+                match parse_vlm_review_json(&retry_resp.text) {
+                    Ok((v, _)) => (v, false),
+                    Err(retry_err) => {
+                        let retry_preview: String =
+                            retry_resp.text.trim().chars().take(240).collect();
+                        tracing::warn!(
+                            model = %model,
+                            raw_preview = %retry_preview,
+                            error = %retry_err,
+                            "vlm_analyze retry response did not contain valid JSON object"
+                        );
+                        return Err(retry_err);
+                    }
+                }
             }
         };
-        let confirmed = result["confirmed"]
-            .as_bool()
-            .or_else(|| {
-                result["confirmed"].as_str().and_then(|s| {
-                    match s.trim().to_ascii_lowercase().as_str() {
-                        "true" | "1" | "yes" => Some(true),
-                        "false" | "0" | "no" => Some(false),
-                        _ => None,
-                    }
-                })
-            })
-            .or_else(|| {
-                result["confirmed"].as_i64().and_then(|n| match n {
-                    1 => Some(true),
-                    0 => Some(false),
-                    _ => None,
-                })
-            })
-            .context("expected boolean confirmed")?;
-        let description = if result["description"].is_string() {
-            result["description"].clone()
-        } else {
-            json!(text.trim())
-        };
+        let vlm_latency_ms = vlm_started.elapsed().as_millis() as u64;
+        if recovered_truncation {
+            state["vlm_scene_tags_truncated"] = json!(true);
+        }
+        let confirmed =
+            coerce_vlm_confirmed(&result["confirmed"]).context("expected boolean confirmed")?;
+        let description = result["description"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .map(Value::String)
+            .context("expected non-empty string description")?;
         let reason = result["reason"].as_str().map(str::to_owned);
         let risk_level = result["risk_level"]
             .as_str()
@@ -983,8 +1415,8 @@ impl App {
         }
         state["vlm_model"] = json!(model);
         state["vlm_latency_ms"] = json!(vlm_latency_ms);
-        state["vlm_input_tokens"] = json!(resp.input_tokens);
-        state["vlm_output_tokens"] = json!(resp.output_tokens);
+        state["vlm_input_tokens"] = json!(total_input_tokens);
+        state["vlm_output_tokens"] = json!(total_output_tokens);
 
         if let Some((key, primary_box)) = dedup_info
             && let Ok(mut cache) = self.vlm_review_cache.lock()

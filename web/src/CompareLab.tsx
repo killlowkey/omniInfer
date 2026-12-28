@@ -14,6 +14,7 @@ import {
 import {
   fetchSampleAsBase64,
   getSampleManifest,
+  modelSupportsVision,
   request,
   type InferResult,
   type SampleImage,
@@ -87,10 +88,7 @@ export function CompareLab({
 } = {}) {
   const { data, notice } = useConsole()
   const enabledVlms = useMemo(
-    () =>
-      data.models.filter(
-        (m) => !m.disabled && (!m.type || m.type === 'vlm' || m.type === 'llm'),
-      ),
+    () => data.models.filter((m) => !m.disabled && modelSupportsVision(m)),
     [data.models],
   )
   const [samples, setSamples] = useState<SampleImage[]>([])

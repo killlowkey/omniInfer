@@ -103,6 +103,40 @@ function getRunDurationMs(r: RunRecord): number {
   return trace.reduce((sum, t) => sum + (t.duration_ms ?? 0), 0)
 }
 
+export function resolveRunSource(
+  r: RunRecord,
+  pipelines: Pipeline[],
+  streams: Stream[],
+): { title: string; sourceType: 'pipeline' | 'stream' | 'unknown'; sourceLabel: string; sourceId: string } {
+  const rawPid = (r.result?.pipeline_id || r.pipeline_id || '').trim()
+  if (rawPid) {
+    const pname = pipelines.find((p) => p.id === rawPid)?.name?.trim()
+    return {
+      title: pname || rawPid,
+      sourceType: 'pipeline',
+      sourceLabel: '流程',
+      sourceId: rawPid,
+    }
+  }
+  const resultSid = typeof r.result?.stream_id === 'string' ? r.result.stream_id : ''
+  const rawSid = (r.stream_id || resultSid || '').trim()
+  if (rawSid) {
+    const sname = streams.find((s) => s.id === rawSid)?.name?.trim()
+    return {
+      title: sname || rawSid,
+      sourceType: 'stream',
+      sourceLabel: '视频流',
+      sourceId: rawSid,
+    }
+  }
+  return {
+    title: '未知来源',
+    sourceType: 'unknown',
+    sourceLabel: '未知',
+    sourceId: r.id,
+  }
+}
+
 function summarizeEventClean(e: Log, pipelines: Pipeline[]): string {
   const d = e.data
   if (typeof d.answer === 'string' && d.answer) return cleanSummary(d.answer, 96)
@@ -112,7 +146,7 @@ function summarizeEventClean(e: Log, pipelines: Pipeline[]): string {
     const score = typeof d.score === 'number' ? ` · 置信度 ${(d.score * 100).toFixed(0)}%` : ''
     return `${d.stream_name}${score}`
   }
-  if (typeof d.pipeline_id === 'string') {
+  if (typeof d.pipeline_id === 'string' && d.pipeline_id.trim()) {
     const pname = pipelines.find((p) => p.id === d.pipeline_id)?.name ?? d.pipeline_id
     if (typeof d.score === 'number') return `${pname} · ${(d.score * 100).toFixed(1)}%`
     return pname
@@ -480,7 +514,7 @@ export default function Overview() {
       { runs: number; alerts: number; avgMs: number; totalMs: number; msCount: number }
     >()
     for (const r of data.runs) {
-      const pid = r.result?.pipeline_id ?? r.pipeline_id
+      const pid = (r.result?.pipeline_id || r.pipeline_id || '').trim()
       if (!pid) continue
       const cur = map.get(pid) ?? { runs: 0, alerts: 0, avgMs: 0, totalMs: 0, msCount: 0 }
       cur.runs += 1
@@ -1560,8 +1594,7 @@ export default function Overview() {
             {filteredRuns.length ? (
               <div className="ov-run-list">
                 {filteredRuns.map((r) => {
-                  const pid = r.result?.pipeline_id ?? r.pipeline_id ?? '未知流程'
-                  const pname = data.pipelines.find((p) => p.id === pid)?.name ?? pid
+                  const runSource = resolveRunSource(r, data.pipelines, data.streams)
                   const rawSummary = r.error ?? r.result?.answer ?? r.result?.description ?? ''
                   const summary = cleanSummary(rawSummary, 88)
                   const ms = getRunDurationMs(r)
@@ -1590,7 +1623,7 @@ export default function Overview() {
                     >
                       <div className="ov-run-main">
                         <div className="ov-run-top">
-                          <strong>{pname}</strong>
+                          <strong>{runSource.title}</strong>
                           <Badge tone={statusTone}>{statusText}</Badge>
                           {detCount > 0 && <span className="mono-pill">{detCount} 目标</span>}
                           {ms > 0 && <span className="ov-run-ms">{formatDuration(ms)}</span>}
@@ -1773,15 +1806,22 @@ export default function Overview() {
         <QuickRunDrawer pipeline={runningPipeline} close={() => setRunningPipeline(undefined)} />
       )}
 
-      {inspectRun && (
-        <Drawer
-          title="执行详情"
-          subtitle={`${inspectRun.id.slice(0, 12)} · ${time(inspectRun.created)}`}
-          close={() => setInspectRun(undefined)}
-        >
-          <RunResultView result={inspectRun.result} error={inspectRun.error} />
-        </Drawer>
-      )}
+      {inspectRun && (() => {
+        const inspectSource = resolveRunSource(inspectRun, data.pipelines, data.streams)
+        return (
+          <Drawer
+            title="执行详情"
+            subtitle={`${inspectSource.sourceLabel} · ${inspectSource.title} · ${inspectRun.id.slice(0, 12)} · ${time(inspectRun.created)}`}
+            close={() => setInspectRun(undefined)}
+          >
+            <div className="row" style={{ gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+              <Badge tone="neutral">来源：{inspectSource.sourceLabel}</Badge>
+              <span className="mono-pill">{inspectSource.sourceId}</span>
+            </div>
+            <RunResultView result={inspectRun.result} error={inspectRun.error} />
+          </Drawer>
+        )
+      })()}
     </div>
   )
 }

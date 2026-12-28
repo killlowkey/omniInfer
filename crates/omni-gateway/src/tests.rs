@@ -3867,7 +3867,7 @@ async fn concurrent_vlm_reviews_share_only_matching_successful_results() {
         post(move || {
             let call = counter.fetch_add(1, Ordering::SeqCst);
             async move {
-                let text = if call == 0 {
+                let text = if call < 2 {
                     "invalid"
                 } else {
                     r#"{"confirmed":true,"description":"person","confidence":0.9}"#
@@ -3901,7 +3901,7 @@ async fn concurrent_vlm_reviews_share_only_matching_successful_results() {
         tokio::join!(biased; review(input.clone()), review(input.clone()), review(input.clone()));
     assert!(a.is_err());
     let (b, c) = (b.unwrap(), c.unwrap());
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(b["vlm_input_tokens"], 120);
     assert_eq!(c["vlm_input_tokens"], 0);
     assert_eq!(c["vlm_dedup_hit"], true);
@@ -3913,7 +3913,7 @@ async fn concurrent_vlm_reviews_share_only_matching_successful_results() {
     let (first, duplicate) = tokio::join!(biased; review(other.clone()), review(other));
     assert_eq!(first.unwrap()["vlm_input_tokens"], 120);
     assert_eq!(duplicate.unwrap()["vlm_dedup_hit"], true);
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 
     let mut moved = input.clone();
     moved["detections"][0]["box"] = json!([200, 200, 290, 290]);
@@ -3923,7 +3923,7 @@ async fn concurrent_vlm_reviews_share_only_matching_successful_results() {
     let (d, e) = tokio::join!(review(anonymous.clone()), review(anonymous));
     assert_eq!(d.unwrap()["vlm_input_tokens"], 120);
     assert_eq!(e.unwrap()["vlm_input_tokens"], 120);
-    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
 }
 
 #[tokio::test]
@@ -5934,4 +5934,635 @@ async fn raw_list_and_concurrent_alert_search_and_session_cache_invalidation() {
         .await
         .unwrap();
     assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn vlm_review_json_truncation_recovery_and_bounded_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Real-world truncated repeating scene_tags with complete confirmed=false + description recovers cleanly
+    let truncated_false = r#"{"confirmed": false, "description": "画面中存在模糊人物图像", "reason": "图像模糊导致人物特征不清晰", "risk_level": "low", "scene_tags": "人穿黑外套, 人穿灰裤子, 人穿黑鞋, 人穿黑外套, 人穿灰裤子, 人穿黑外套, "#;
+    let (parsed_false, recovered_false) = flows::parse_vlm_review_json(truncated_false).unwrap();
+    assert!(recovered_false);
+    assert_eq!(parsed_false["confirmed"], false);
+    assert_eq!(parsed_false["description"], "画面中存在模糊人物图像");
+    assert_eq!(parsed_false["risk_level"], "low");
+    assert_eq!(
+        parsed_false["scene_tags"],
+        json!(["人穿黑外套", "人穿灰裤子", "人穿黑鞋"])
+    );
+
+    // 2. Truncated scene_tags with complete confirmed=true preserves true (never flips sign)
+    let truncated_true = r#"{"confirmed": true, "description": "禁区发现明火", "risk_level": "high", "scene_tags": "明火, 浓烟, 半截被"#;
+    let (parsed_true, recovered_true) = flows::parse_vlm_review_json(truncated_true).unwrap();
+    assert!(recovered_true);
+    assert_eq!(parsed_true["confirmed"], true);
+    assert_eq!(parsed_true["scene_tags"], json!(["明火", "浓烟"]));
+
+    // 3. Truncated scene_tags with missing confirmed MUST be rejected (never silent false/true)
+    let missing_confirmed = r#"{"description": "画面模糊", "scene_tags": "模糊, 模糊, "#;
+    assert!(flows::parse_vlm_review_json(missing_confirmed).is_err());
+
+    // 4. Truncated description MUST be rejected so retry/error runs
+    let truncated_desc = r#"{"confirmed": false, "description": "画面模糊无"#;
+    assert!(flows::parse_vlm_review_json(truncated_desc).is_err());
+
+    // 5. Conflicting duplicate confirmed keys MUST be rejected (ambiguous)
+    let dup_confirmed = r#"{"confirmed": true, "confirmed": false, "description": "冲突"}"#;
+    assert!(flows::parse_vlm_review_json(dup_confirmed).is_err());
+    let dup_confirmed_trunc =
+        r#"{"confirmed": true, "confirmed": false, "description": "冲突", "scene_tags": "a, a"#;
+    assert!(flows::parse_vlm_review_json(dup_confirmed_trunc).is_err());
+
+    // 6. Garbled / non-JSON output MUST be rejected
+    assert!(flows::parse_vlm_review_json("乱码 ### 完全不是JSON").is_err());
+
+    // 6b. Single-tag repeat loop and multi-tag cycle loop recover cleanly with dedup
+    let single_loop = r#"{"confirmed": false, "description": "路边桶", "reason": "误检", "risk_level": "low", "scene_tags": "垃圾桶, 垃圾桶, 垃圾桶, 垃圾桶, 垃"#;
+    let (p_single, r_single) = flows::parse_vlm_review_json(single_loop).unwrap();
+    assert!(r_single);
+    assert_eq!(p_single["confirmed"], false);
+    assert_eq!(p_single["scene_tags"], json!(["垃圾桶"]));
+
+    let multi_loop = r#"{"confirmed": false, "description": "反光", "reason": "玻璃倒影", "risk_level": "low", "scene_tags": "植物, 玻璃幕墙, 植物, 灯光, 植物, 玻璃幕墙, 植"#;
+    let (p_multi, r_multi) = flows::parse_vlm_review_json(multi_loop).unwrap();
+    assert!(r_multi);
+    assert_eq!(p_multi["scene_tags"], json!(["植物", "玻璃幕墙", "灯光"]));
+
+    // 6c. Escaped quotes inside description/reason survive truncated scene_tags recovery
+    let escaped_ok = r#"{"confirmed": true, "description": "发现\"异常\"人员", "reason": "位于\\\"通道\\\"", "scene_tags": "黑衣, 通道, 黑"#;
+    let (p_esc, r_esc) = flows::parse_vlm_review_json(escaped_ok).unwrap();
+    assert!(r_esc);
+    assert_eq!(p_esc["confirmed"], true);
+    assert_eq!(p_esc["description"], "发现\"异常\"人员");
+    assert_eq!(p_esc["reason"], "位于\\\"通道\\\"");
+    assert_eq!(p_esc["scene_tags"], json!(["黑衣", "通道"]));
+
+    // 6d. Malformed middle fields MUST prevent truncated recovery
+    let bad_risk_trunc = r#"{"confirmed": false, "description": "ok", "risk_level": "invalid_level", "scene_tags": "a, b"#;
+    assert!(flows::parse_vlm_review_json(bad_risk_trunc).is_err());
+    let bad_conf_trunc =
+        r#"{"confirmed": false, "description": "ok", "confidence": "bad", "scene_tags": "a, b"#;
+    assert!(flows::parse_vlm_review_json(bad_conf_trunc).is_err());
+    let bad_mid_struct =
+        r#"{"confirmed": false, "description": "ok", "extra": [1, 2, "scene_tags": "a, b"#;
+    assert!(flows::parse_vlm_review_json(bad_mid_struct).is_err());
+
+    // 6e. alerts.rs:903 compatibility: parse_vlm_json still parses scene/people/objects without confirmed
+    let caption = flows::parse_vlm_json(
+        r#"{"scene": "街道", "people": "行人穿黑衣", "objects": "手机, 红灯笼"}"#,
+    )
+    .unwrap();
+    assert_eq!(caption["scene"], "街道");
+    assert_eq!(caption["people"], "行人穿黑衣");
+    assert_eq!(caption["objects"], "手机, 红灯笼");
+
+    // 6f. Never fall back into <think>...</think> examples when post-think JSON is truncated
+    let think_leak = r#"<think>{"confirmed":true,"description":"示例"}</think>{"confirmed":false,"description":"真实","scene_tags":"重复,重"#;
+    let (p_think, r_think) = flows::parse_vlm_review_json(think_leak).unwrap();
+    assert!(r_think);
+    assert_eq!(p_think["confirmed"], false);
+    assert_eq!(p_think["description"], "真实");
+    assert_eq!(p_think["scene_tags"], json!(["重复"]));
+
+    // 6g. Fenced and prose-prefixed conflicting confirmed keys MUST be rejected
+    let fenced_dup =
+        "```json\n{\"confirmed\": true, \"confirmed\": false, \"description\": \"冲突\"}\n```";
+    assert!(flows::parse_vlm_review_json(fenced_dup).is_err());
+    let prose_dup =
+        "最终结论：{\"confirmed\": true, \"confirmed\": false, \"description\": \"冲突\"}";
+    assert!(flows::parse_vlm_review_json(prose_dup).is_err());
+
+    // 6h. Complete JSON missing confirmed/description or empty description MUST be rejected;
+    //     protocol-compatible boolean values remain accepted
+    assert!(flows::parse_vlm_review_json(r#"{"confirmed": false}"#).is_err());
+    assert!(flows::parse_vlm_review_json(r#"{"confirmed": false, "description": "   "}"#).is_err());
+    assert!(flows::parse_vlm_review_json(r#"{"description": "缺确认字段"}"#).is_err());
+    let (compat_str, compat_rec) =
+        flows::parse_vlm_review_json(r#"{"confirmed": "true", "description": "兼容布尔"}"#)
+            .unwrap();
+    assert!(!compat_rec);
+    assert_eq!(compat_str["confirmed"], "true");
+    let (compat_int, _) =
+        flows::parse_vlm_review_json(r#"{"confirmed": 1, "description": "兼容整数"}"#).unwrap();
+    assert_eq!(compat_int["confirmed"], 1);
+
+    // 7. execute_vlm_review: normal JSON -> 1 call, truncated scene_tags -> 1 call,
+    //    garbled/truncated description -> bounded 1 retry without scene_tags -> succeeds
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let ci = call_idx.clone();
+    let seen_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sr = seen_reqs.clone();
+    let worker = serve(Router::new().route(
+        "/chat",
+        post(move |Json(body): Json<Value>| {
+            let ci = ci.clone();
+            let sr = sr.clone();
+            async move {
+                let n = ci.fetch_add(1, Ordering::SeqCst);
+                sr.lock().unwrap().push(body);
+                let text = match n {
+                    // Case A: normal JSON
+                    0 => r#"{"confirmed": true, "description": "发现入侵", "scene_tags": "黑衣, 通道"}"#.to_owned(),
+                    // Case B: truncated repeating scene_tags
+                    1 => r#"{"confirmed": false, "description": "画面模糊", "reason": "看不清", "risk_level": "low", "scene_tags": "模糊, 人影, 模糊, 人影, 模"#.to_owned(),
+                    // Case C: truncated description -> triggers 1 simplified retry (call 3)
+                    2 => r#"{"confirmed": false, "description": "被截断"#.to_owned(),
+                    3 => r#"{"confirmed": true, "description": "重试后确认入侵", "risk_level": "high"}"#.to_owned(),
+                    // Case D: both calls garbled -> must return Err (calls 4 and 5)
+                    _ => "乱码无法解析".to_owned(),
+                };
+                Json(json!({"text": text, "input_tokens": 10, "output_tokens": 20}))
+            }
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_trunc", "url": worker, "seen": now()}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "models",
+            &json!({"id": "vlm-test", "name": "VLM", "engine": "ollama", "type": "vlm", "model": "qwen3-vl:2b"}),
+        )
+        .unwrap();
+
+    // Case A: normal JSON
+    let mut s_a = json!({"detections": [{"label": "person", "score": 0.8}]});
+    app.execute_vlm_review("vlm-test", "复核", &mut s_a)
+        .await
+        .unwrap();
+    assert_eq!(s_a["confirmed"], true);
+    assert_eq!(s_a["scene_tags"], json!(["黑衣", "通道"]));
+    assert_eq!(call_idx.load(Ordering::SeqCst), 1);
+
+    // Case B: truncated scene_tags recovers in 1 call (no retry needed)
+    let mut s_b = json!({"detections": [{"label": "person", "score": 0.6}]});
+    app.execute_vlm_review("vlm-test", "复核", &mut s_b)
+        .await
+        .unwrap();
+    assert_eq!(s_b["confirmed"], false);
+    assert_eq!(s_b["description"], "画面模糊");
+    assert_eq!(s_b["scene_tags"], json!(["模糊", "人影"]));
+    assert_eq!(s_b["vlm_scene_tags_truncated"], true);
+    assert_eq!(call_idx.load(Ordering::SeqCst), 2);
+
+    // Case C: truncated description retries ONCE without scene_tags and succeeds
+    let mut s_c = json!({"detections": [{"label": "person", "score": 0.7}]});
+    app.execute_vlm_review("vlm-test", "复核", &mut s_c)
+        .await
+        .unwrap();
+    assert_eq!(s_c["confirmed"], true);
+    assert_eq!(s_c["description"], "重试后确认入侵");
+    assert_eq!(call_idx.load(Ordering::SeqCst), 4);
+    {
+        let reqs = seen_reqs.lock().unwrap();
+        // Verify primary prompt has length constraints & maxLength hint
+        assert!(
+            reqs[0]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("≤36字")
+        );
+        assert_eq!(
+            reqs[0]["response_format"]["json_schema"]["schema"]["properties"]["scene_tags"]["maxLength"],
+            60
+        );
+        // Verify retry omits scene_tags and uses compact max_tokens=180
+        assert_eq!(reqs[3]["max_tokens"], 180);
+        assert!(
+            reqs[3]["response_format"]["json_schema"]["schema"]["properties"]
+                .get("scene_tags")
+                .is_none()
+        );
+    }
+
+    // Case D: both attempts garbled -> returns error (bounded at 2 attempts, never silent false/true)
+    let mut s_d = json!({"detections": [{"label": "person", "score": 0.9}]});
+    assert!(
+        app.execute_vlm_review("vlm-test", "复核", &mut s_d)
+            .await
+            .is_err()
+    );
+    assert_eq!(call_idx.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn vision_capability_validation_across_admin_pipeline_and_chat() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Unit checks for unified model_supports_vision / model_is_explicit_vision
+    assert!(model_supports_vision(
+        &json!({"id": "v", "engine": "ollama", "type": "vlm"})
+    ));
+    assert!(!model_supports_vision(
+        &json!({"id": "l", "engine": "ollama", "type": "llm"})
+    ));
+    assert!(model_supports_vision(
+        &json!({"id": "demo", "engine": "mock", "type": "llm"})
+    ));
+    assert!(model_supports_vision(
+        &json!({"id": "local-vlm", "engine": "local_vision", "type": "vlm"})
+    ));
+    assert!(!model_supports_vision(
+        &json!({"id": "e", "engine": "openai", "type": "embedding"})
+    ));
+    assert!(!model_supports_vision(
+        &json!({"id": "c", "engine": "onnx", "type": "cv"})
+    ));
+    // Explicit capability metadata overrides type
+    assert!(model_supports_vision(
+        &json!({"id": "x", "engine": "ollama", "type": "llm", "supports_vision": true})
+    ));
+    assert!(!model_supports_vision(
+        &json!({"id": "x", "engine": "ollama", "type": "vlm", "supports_vision": false})
+    ));
+    assert!(model_supports_vision(
+        &json!({"id": "x", "engine": "ollama", "type": "llm", "capabilities": ["vision"]})
+    ));
+    assert!(!model_supports_vision(
+        &json!({"id": "x", "engine": "ollama", "type": "vlm", "capabilities": ["text"]})
+    ));
+    // Missing type: known vision vs known text-only vs unknown custom endpoint
+    assert!(model_supports_vision(
+        &json!({"id": "u1", "engine": "ollama", "model": "qwen3-vl:8b"})
+    ));
+    assert!(!model_supports_vision(
+        &json!({"id": "u2", "engine": "ollama", "model": "qwen2.5:14b-instruct"})
+    ));
+    assert!(model_supports_vision(
+        &json!({"id": "u3", "engine": "openai", "model": "custom-prod-endpoint"})
+    ));
+    assert!(!model_is_explicit_vision(
+        &json!({"id": "u3", "engine": "openai", "model": "custom-prod-endpoint"})
+    ));
+    assert!(!model_is_explicit_vision(
+        &json!({"id": "demo", "engine": "mock", "type": "llm"})
+    ));
+
+    let worker_calls = Arc::new(AtomicUsize::new(0));
+    let wc = worker_calls.clone();
+    let worker = serve(Router::new().route(
+        "/chat",
+        post(move || {
+            let wc = wc.clone();
+            async move {
+                wc.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"text": "ok", "input_tokens": 2, "output_tokens": 1}))
+            }
+        }),
+    ))
+    .await;
+
+    let app = new_app();
+    app.db
+        .put(
+            "nodes",
+            &json!({"id": "w_vis", "url": worker, "seen": now()}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "models",
+            &json!({"id": "text-llm", "name": "Text LLM", "engine": "ollama", "type": "llm", "model": "qwen2.5:14b-instruct", "fallback_id": "vlm-ok"}),
+        )
+        .unwrap();
+    app.db
+        .put(
+            "models",
+            &json!({"id": "vlm-ok", "name": "VLM OK", "engine": "ollama", "type": "vlm", "model": "qwen3-vl:2b"}),
+        )
+        .unwrap();
+
+    // pick_default_vlm_model skips text-only LLM and picks an enabled VLM
+    let default_vlm = admin::pick_default_vlm_model(&app).unwrap();
+    let default_vlm_spec = app.db.get("models", &default_vlm).unwrap();
+    assert!(model_supports_vision(&default_vlm_spec));
+    assert_ne!(default_vlm, "text-llm");
+
+    let base = serve(app.clone().router("web/dist")).await;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&app);
+    let chat_key = test_app_key(&app, &["chat"], None);
+
+    // 2. Stream validation rejects text-only LLM as vlm_review.model
+    let bad_stream = client
+        .post(format!("{base}/api/v1/streams"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({
+            "id": "s_bad_vlm",
+            "name": "Bad VLM Stream",
+            "url": "sample://cctv_pedestrians.mp4",
+            "analysis_mode": "hybrid",
+            "vlm_review": {"model": "text-llm"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_stream.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Pipeline validation rejects text-only LLM in vlm_analyze, accepts llm_reason
+    let bad_pipe = client
+        .post(format!("{base}/api/v1/pipelines"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({
+            "id": "p_bad_vlm",
+            "name": "Bad VLM Pipe",
+            "nodes": [
+                {"id": "0", "type": "input"},
+                {"id": "1", "type": "vlm_analyze", "model": "text-llm"}
+            ],
+            "edges": [{"source": "0", "target": "1"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pipe.status(), StatusCode::BAD_REQUEST);
+
+    let good_llm_pipe = client
+        .post(format!("{base}/api/v1/pipelines"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({
+            "id": "p_good_llm",
+            "name": "Good LLM Pipe",
+            "nodes": [
+                {"id": "0", "type": "input"},
+                {"id": "1", "type": "llm_reason", "model": "text-llm"}
+            ],
+            "edges": [{"source": "0", "target": "1"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(good_llm_pipe.status().is_success());
+
+    // 4. Image chat to text-only LLM fails with 400 BEFORE hitting worker or fallback
+    let bad_chat = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-api-key", &chat_key)
+        .json(&json!({
+            "model": "text-llm",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QQ=="}}
+            ]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_chat.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(worker_calls.load(Ordering::SeqCst), 0);
+
+    // 5. Pure text chat to text-only LLM STILL succeeds
+    let text_chat = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-api-key", &chat_key)
+        .json(&json!({
+            "model": "text-llm",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "你好"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(text_chat.status(), StatusCode::OK);
+    assert_eq!(worker_calls.load(Ordering::SeqCst), 1);
+
+    // 6. Image chat to VLM and mock/demo succeed
+    let vlm_chat = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-api-key", &chat_key)
+        .json(&json!({
+            "model": "vlm-ok",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QQ=="}}
+            ]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vlm_chat.status(), StatusCode::OK);
+    assert_eq!(worker_calls.load(Ordering::SeqCst), 2);
+
+    // 7. Already-saved bad config fails clearly at runtime without calling worker
+    app.db
+        .put(
+            "pipelines",
+            &json!({
+                "id": "p_legacy_bad",
+                "name": "Legacy Bad",
+                "nodes": [
+                    {"id": "0", "type": "input"},
+                    {"id": "1", "type": "vlm_analyze", "model": "text-llm"}
+                ],
+                "edges": [{"source": "0", "target": "1"}]
+            }),
+        )
+        .unwrap();
+    let err = app
+        .run("p_legacy_bad", json!({"detections": []}), None)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("不支持图片"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(worker_calls.load(Ordering::SeqCst), 2);
+
+    // 8. Image chat fallback skips incompatible text-only fallback_id, still uses VLM fallback
+    let fb_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fb_srv = fb_seen.clone();
+    let fb_worker = serve(Router::new().route(
+        "/chat",
+        post(move |Json(body): Json<Value>| {
+            let fb_srv = fb_srv.clone();
+            async move {
+                let mid = body["model"]["id"].as_str().unwrap_or("").to_owned();
+                fb_srv.lock().unwrap().push(mid.clone());
+                if mid.starts_with("vlm-primary") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"detail": "primary down"})),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({"text": "fallback ok", "input_tokens": 1, "output_tokens": 1})),
+                )
+            }
+        }),
+    ))
+    .await;
+    let fb_app = new_app();
+    fb_app
+        .db
+        .put(
+            "nodes",
+            &json!({"id": "w_fb", "url": fb_worker, "seen": now()}),
+        )
+        .unwrap();
+    fb_app
+        .db
+        .put(
+            "models",
+            &json!({"id": "llm-fb", "name": "LLM FB", "engine": "ollama", "type": "llm", "model": "qwen2.5:14b"}),
+        )
+        .unwrap();
+    fb_app
+        .db
+        .put(
+            "models",
+            &json!({"id": "vlm-fb", "name": "VLM FB", "engine": "ollama", "type": "vlm", "model": "qwen3-vl:2b"}),
+        )
+        .unwrap();
+    fb_app
+        .db
+        .put(
+            "models",
+            &json!({"id": "vlm-primary-bad-fb", "name": "P1", "engine": "ollama", "type": "vlm", "model": "qwen3-vl:2b", "fallback_id": "llm-fb"}),
+        )
+        .unwrap();
+    fb_app
+        .db
+        .put(
+            "models",
+            &json!({"id": "vlm-primary-good-fb", "name": "P2", "engine": "ollama", "type": "vlm", "model": "qwen3-vl:2b", "fallback_id": "vlm-fb"}),
+        )
+        .unwrap();
+    let img_payload = |m: &str| {
+        json!({
+            "model": m,
+            "max_tokens": 16,
+            "stream": false,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QQ=="}}
+            ]}]
+        })
+    };
+    assert!(
+        fb_app
+            .chat(img_payload("vlm-primary-bad-fb"))
+            .await
+            .is_err()
+    );
+    assert_eq!(*fb_seen.lock().unwrap(), vec!["vlm-primary-bad-fb"]);
+
+    let ok_resp = fb_app
+        .chat(img_payload("vlm-primary-good-fb"))
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        *fb_seen.lock().unwrap(),
+        vec!["vlm-primary-bad-fb", "vlm-primary-good-fb", "vlm-fb"]
+    );
+
+    // 9. Worker HTTP 400 (non-parameter client error) MUST NOT fall back to demo/local-vlm
+    let c400_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let c400_srv = c400_seen.clone();
+    let c400_worker = serve(Router::new().route(
+        "/chat",
+        post(move |Json(body): Json<Value>| {
+            let c400_srv = c400_srv.clone();
+            async move {
+                let mid = body["model"]["id"].as_str().unwrap_or("").to_owned();
+                c400_srv.lock().unwrap().push(mid);
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"detail": "upstream rejected request: model does not support image/vision input"})),
+                )
+            }
+        }),
+    ))
+    .await;
+    let c400_app = new_app();
+    c400_app
+        .db
+        .put(
+            "nodes",
+            &json!({"id": "w_400", "url": c400_worker, "seen": now()}),
+        )
+        .unwrap();
+    c400_app
+        .db
+        .put(
+            "models",
+            &json!({"id": "custom-vlm-400", "name": "Custom", "engine": "ollama", "type": "vlm", "model": "bad-vlm", "fallback_id": "demo"}),
+        )
+        .unwrap();
+    let c400_err = c400_app
+        .chat(img_payload("custom-vlm-400"))
+        .await
+        .unwrap_err();
+    assert!(c400_err.to_string().contains("400"));
+    assert_eq!(*c400_seen.lock().unwrap(), vec!["custom-vlm-400"]);
+
+    // Verify gateway HTTP endpoint maps worker 400 -> HTTP 400 (not 502) and 5xx stays 502
+    let c400_base = serve(c400_app.clone().router("web/dist")).await;
+    let c400_key = test_app_key(&c400_app, &["chat"], None);
+    let c400_http = client
+        .post(format!("{c400_base}/v1/chat/completions"))
+        .header("x-api-key", &c400_key)
+        .json(&img_payload("custom-vlm-400"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c400_http.status(), StatusCode::BAD_REQUEST);
+
+    // 429 rate-limit error remains eligible for fallback
+    let fb429_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fb429_srv = fb429_seen.clone();
+    let fb429_worker = serve(Router::new().route(
+        "/chat",
+        post(move |Json(body): Json<Value>| {
+            let fb429_srv = fb429_srv.clone();
+            async move {
+                let mid = body["model"]["id"].as_str().unwrap_or("").to_owned();
+                fb429_srv.lock().unwrap().push(mid.clone());
+                if mid == "vlm-429" {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"detail": "rate limited"})),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({"text": "ok", "input_tokens": 1, "output_tokens": 1})),
+                )
+            }
+        }),
+    ))
+    .await;
+    let fb429_app = new_app();
+    fb429_app
+        .db
+        .put(
+            "nodes",
+            &json!({"id": "w_429", "url": fb429_worker, "seen": now()}),
+        )
+        .unwrap();
+    fb429_app
+        .db
+        .put(
+            "models",
+            &json!({"id": "vlm-429-fb", "name": "FB", "engine": "ollama", "type": "vlm", "model": "qwen3-vl:2b"}),
+        )
+        .unwrap();
+    fb429_app
+        .db
+        .put(
+            "models",
+            &json!({"id": "vlm-429", "name": "P", "engine": "ollama", "type": "vlm", "model": "qwen3-vl:2b", "fallback_id": "vlm-429-fb"}),
+        )
+        .unwrap();
+    let fb429_resp = fb429_app.chat(img_payload("vlm-429")).await.unwrap();
+    assert_eq!(fb429_resp.status(), StatusCode::OK);
+    assert_eq!(*fb429_seen.lock().unwrap(), vec!["vlm-429", "vlm-429-fb"]);
 }

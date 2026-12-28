@@ -361,6 +361,19 @@ fn validate(app: &App, kind: &str, v: &mut Value) -> anyhow::Result<()> {
         }
         "pipelines" => {
             Graph::parse(v)?;
+            if let Some(nodes) = v["nodes"].as_array() {
+                for node in nodes {
+                    if node["type"].as_str() == Some("vlm_analyze")
+                        && let Some(mid) = node["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        && let Ok(model) = app.db.get("models", mid)
+                    {
+                        app.ensure_model_supports_vision(&model)?;
+                    }
+                }
+            }
         }
         "algorithms" | "models" => {
             let engine = field(v, "engine")?.to_owned();
@@ -449,14 +462,25 @@ pub(crate) fn pick_default_vlm_model(app: &App) -> Option<String> {
     for preferred in ["ollama-qwen3-vl", "local-vlm"] {
         if let Ok(m) = app.db.get("models", preferred)
             && !app.is_model_disabled(&m)
+            && model_supports_vision(&m)
         {
             return Some(preferred.to_owned());
         }
     }
     if let Ok(models) = app.db.list("models") {
-        for m in models {
-            if !app.is_model_disabled(&m)
-                && matches!(m["type"].as_str(), Some("vlm" | "llm") | None)
+        // Prefer explicitly declared vision/VLM models first
+        for m in &models {
+            if !app.is_model_disabled(m)
+                && model_is_explicit_vision(m)
+                && let Some(mid) = m["id"].as_str()
+            {
+                return Some(mid.to_owned());
+            }
+        }
+        // Fallback to any enabled vision-capable model (e.g. mock/demo)
+        for m in &models {
+            if !app.is_model_disabled(m)
+                && model_supports_vision(m)
                 && let Some(mid) = m["id"].as_str()
             {
                 return Some(mid.to_owned());
@@ -481,6 +505,7 @@ pub(crate) fn normalize_vlm_review(
     if let Some(ref mid) = model {
         let m = app.db.get("models", mid)?;
         app.ensure_model_enabled(&m)?;
+        app.ensure_model_supports_vision(&m)?;
     } else if require_model {
         model = pick_default_vlm_model(app);
         ensure!(model.is_some(), "vlm_review.model is required");

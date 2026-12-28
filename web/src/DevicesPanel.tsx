@@ -28,6 +28,8 @@ import {
   getGb28181Config,
   listDevices,
   listPlugins,
+  modelSupportsVision,
+  isExplicitVisionModel,
   probeOnvif,
   saveDevice,
   syncDevice,
@@ -450,8 +452,9 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
       : allIds.filter((cid) => !boundMap.has(cid))
 
     const defaultVlm =
-      data.models.find((m) => !m.disabled && m.id === 'ollama-qwen3-vl')?.id ??
-      data.models.find((m) => !m.disabled && m.type === 'vlm')?.id ??
+      data.models.find((m) => !m.disabled && m.id === 'ollama-qwen3-vl' && modelSupportsVision(m))?.id ??
+      data.models.find((m) => !m.disabled && isExplicitVisionModel(m))?.id ??
+      data.models.find((m) => !m.disabled && modelSupportsVision(m))?.id ??
       ''
 
     setBindMode('hybrid')
@@ -1776,9 +1779,7 @@ export function DevicesPanel({ onStreamsChanged }: { onStreamsChanged?: () => vo
                   <select value={bindVlmModel} onChange={(e) => setBindVlmModel(e.target.value)}>
                     <option value="">自动选择默认 VLM</option>
                     <Options
-                      items={data.models.filter(
-                        (m) => !m.disabled && (!m.type || m.type === 'vlm' || m.type === 'llm'),
-                      )}
+                      items={data.models.filter((m) => !m.disabled && modelSupportsVision(m))}
                     />
                   </select>
                 </label>

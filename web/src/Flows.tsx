@@ -62,6 +62,8 @@ import {
 import {
   fetchSampleAsBase64,
   getSampleManifest,
+  isExplicitVisionModel,
+  modelSupportsVision,
   remove,
   request,
   save,
@@ -1245,17 +1247,17 @@ export default function Flows() {
     if (type === 'webhook_push')
       Object.assign(step, { webhook_id: data.webhooks[0]?.id, event: 'pipeline.push' })
     if (type === 'llm_reason' || type === 'vlm_analyze') {
-      const enabled = data.models.filter(
-        (m) => !m.disabled && (!m.type || ['llm', 'vlm'].includes(m.type)),
-      )
+      const enabled =
+        type === 'vlm_analyze'
+          ? data.models.filter((m) => !m.disabled && modelSupportsVision(m))
+          : data.models.filter((m) => !m.disabled && (!m.type || ['llm', 'vlm'].includes(m.type)))
       step.model =
         (type === 'vlm_analyze'
           ? enabled.find((m) => m.id === 'ollama-qwen3-vl')?.id ??
-            enabled.find((m) => m.type === 'vlm')?.id
+            enabled.find((m) => isExplicitVisionModel(m))?.id
           : enabled.find((m) => m.id === 'ollama-qwen25-14b')?.id ??
             enabled.find((m) => m.type === 'llm')?.id) ??
-        enabled[0]?.id ??
-        data.models[0]?.id
+        enabled[0]?.id
     }
     return step
   }
@@ -1616,6 +1618,13 @@ export default function Flows() {
               id: `disabled-${n.id}`,
               severity: 'error',
               message: `${label} 引用的模型「${m.name}」已禁用`,
+              nodeId: n.id,
+            })
+          } else if (s.type === 'vlm_analyze' && !modelSupportsVision(m)) {
+            out.push({
+              id: `vision-${n.id}`,
+              severity: 'error',
+              message: `${label} 引用的模型「${m.name}」不支持图片/视觉输入，请切换至 VLM 模型`,
               nodeId: n.id,
             })
           }
@@ -3381,6 +3390,9 @@ export default function Flows() {
                   const selectedModelObj = data.models.find((m) => m.id === selectedStep.model)
                   const missingModel = Boolean(selectedStep.model && !selectedModelObj)
                   const disabledModel = Boolean(selectedModelObj?.disabled)
+                  const unsupportedVisionModel = Boolean(
+                    isVlm && selectedModelObj && !modelSupportsVision(selectedModelObj),
+                  )
 
                   return (
                     <div className="stack-sm">
@@ -3400,16 +3412,30 @@ export default function Flows() {
                             items={data.models
                               .filter(
                                 (m) =>
-                                  (!m.type || ['llm', 'vlm'].includes(m.type)) &&
+                                  (isVlm
+                                    ? modelSupportsVision(m)
+                                    : !m.type || ['llm', 'vlm'].includes(m.type)) &&
                                   (!m.disabled || m.id === selectedStep.model),
+                              )
+                              .concat(
+                                unsupportedVisionModel && selectedModelObj
+                                  ? [selectedModelObj]
+                                  : [],
                               )
                               .map((m) => ({
                                 ...m,
-                                name: `${m.name}${m.type ? ` [${m.type.toUpperCase()}]` : ''}${m.disabled ? '（已禁用）' : ''}`,
+                                name: `${m.name}${m.type ? ` [${m.type.toUpperCase()}]` : ''}${m.disabled ? '（已禁用）' : ''}${isVlm && !modelSupportsVision(m) ? '（不支持视觉）' : ''}`,
                               }))}
                           />
                         </select>
                       </label>
+
+                      {unsupportedVisionModel && (
+                        <div className="inline-alert">
+                          <AlertTriangle />
+                          <span>该模型不支持图片/视觉输入，无法用于 VLM 视觉分析节点，请重新选择多模态模型。</span>
+                        </div>
+                      )}
 
                       {missingModel && (
                         <div className="inline-alert">
