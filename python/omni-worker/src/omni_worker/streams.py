@@ -188,6 +188,9 @@ def validate_stream_url(url: str) -> str:
 _FFMPEG_BIN: str | None = shutil.which("ffmpeg")
 _GB_NO_PACKET_RECONNECT_SEC = 6.0
 _GB_STALE_PACKET_RECONNECT_SEC = 10.0
+_GB_GRAY_RESTART_SEC = 3.0
+_GB_GRAY_RESTART_MIN_FRAMES = 15
+_GB_MAX_DECODER_SOFT_RESTARTS = 2
 
 # Ensure OpenCV's bundled FFmpeg uses low-latency TCP defaults when not overridden by operator.
 os.environ.setdefault(
@@ -196,12 +199,45 @@ os.environ.setdefault(
 )
 
 
+def is_decoder_gray_frame(frame: np.ndarray) -> bool:
+    """Detects FFmpeg/libavcodec error-concealment gray frames (YUV 128,128,128 -> BGR ~128-130).
+
+    Catches both solid mid-gray frames (missing IDR reference) and heavily concealed ghost frames
+    (>=60% flat mid-gray concealment background with sparse P-frame motion residuals).
+    Real CCTV frames (night/dark, bright glare, painted walls, colored test frames) stay unaffected.
+    """
+    if frame is None or frame.size == 0 or frame.ndim != 3 or frame.shape[2] != 3:
+        return False
+    small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
+    b_mean, g_mean, r_mean = (float(x) for x in small.mean(axis=(0, 1)))
+    if (
+        122.0 <= b_mean <= 136.0
+        and 122.0 <= g_mean <= 136.0
+        and 122.0 <= r_mean <= 136.0
+        and max(b_mean, g_mean, r_mean) - min(b_mean, g_mean, r_mean) <= 3.0
+        and float(small.std()) < 3.0
+    ):
+        return True
+    cmax = small.max(axis=2)
+    cmin = small.min(axis=2)
+    mid_gray = (cmin >= 123) & (cmax <= 136) & ((cmax - cmin) <= 4)
+    if float(mid_gray.mean()) < 0.60:
+        return False
+    gray = small[:, :, 1].astype(np.int16)
+    dx = np.abs(gray[:, 1:] - gray[:, :-1]) <= 2
+    dy = np.abs(gray[1:, :] - gray[:-1, :]) <= 2
+    flat = np.zeros_like(mid_gray)
+    flat[:-1, :-1] = dx[:-1, :] & dy[:, :-1]
+    return float((mid_gray & flat).mean()) >= 0.60
+
+
 class _FfmpegStreamDecoder:
     """Low-latency FFmpeg pipe decoder fed directly from an in-process RtpStreamReceiver.
 
     Bypasses OpenCV VideoCapture's hard-coded 5 MB / 5 s `avformat_find_stream_info` probe
     stall on live HTTP MPEG-PS / H.264 streams (especially Hikvision/NVR PS streams that
-    declare silent audio tracks in PSM) and always retains only the newest decoded frame.
+    declare silent audio tracks in PSM), filters out error-concealment gray frames, and
+    always retains only the newest valid decoded frame.
     """
 
     def __init__(self, receiver: RtpStreamReceiver, ffmpeg_bin: str) -> None:
@@ -213,6 +249,11 @@ class _FfmpegStreamDecoder:
         self._frame_seq = 0
         self._last_delivered_seq = 0
         self._error: str | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=8)
+        self._gray_dropped = 0
+        self._consecutive_gray = 0
+        self._gray_since = 0.0
+        self.soft_restart_requested = False
 
         attached = receiver.subscribe_stream()
         if attached is None:
@@ -223,15 +264,15 @@ class _FfmpegStreamDecoder:
             ffmpeg_bin,
             "-hide_banner",
             "-loglevel",
-            "error",
+            "warning",
             "-fflags",
             "+nobuffer+discardcorrupt",
             "-flags",
             "+low_delay",
             "-probesize",
-            "32768",
+            "262144",
             "-analyzeduration",
-            "200000",
+            "1000000",
             "-fpsprobesize",
             "0",
             "-threads",
@@ -248,8 +289,8 @@ class _FfmpegStreamDecoder:
                 "-an",
                 "-sn",
                 "-dn",
-                "-vsync",
-                "0",
+                "-fps_mode",
+                "passthrough",
                 "-vf",
                 "scale='min(1280,iw)':-2",
                 "-threads",
@@ -270,7 +311,7 @@ class _FfmpegStreamDecoder:
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 bufsize=0,
             )
         except OSError:
@@ -288,8 +329,28 @@ class _FfmpegStreamDecoder:
             name=f"gb-ff-out-{receiver.rtp_port}",
             daemon=True,
         )
+        self._stderr_thread = threading.Thread(
+            target=self._stderr_loop,
+            name=f"gb-ff-err-{receiver.rtp_port}",
+            daemon=True,
+        )
         self._feeder_thread.start()
         self._reader_thread.start()
+        self._stderr_thread.start()
+
+    def _stderr_loop(self) -> None:
+        stderr = self._proc.stderr
+        if stderr is None:
+            return
+        try:
+            for raw_line in stderr:
+                if self._closed.is_set():
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line:
+                    self._stderr_tail.append(line)
+        except OSError:
+            pass
 
     def _feed_loop(self, preroll: list[bytes]) -> None:
         stdin = self._proc.stdin
@@ -330,6 +391,7 @@ class _FfmpegStreamDecoder:
             return
         fd = stdout.fileno()
         buf = bytearray()
+        log = logging.getLogger(__name__)
         try:
             while not self._closed.is_set():
                 try:
@@ -360,12 +422,39 @@ class _FfmpegStreamDecoder:
                     arr = np.frombuffer(latest_jpg, np.uint8)
                     frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                     if frame is not None:
+                        if is_decoder_gray_frame(frame):
+                            now = time.monotonic()
+                            self._gray_dropped += 1
+                            self._consecutive_gray += 1
+                            if self._gray_since == 0.0:
+                                self._gray_since = now
+                            if (
+                                self._consecutive_gray >= _GB_GRAY_RESTART_MIN_FRAMES
+                                and (now - self._gray_since) >= _GB_GRAY_RESTART_SEC
+                            ):
+                                log.warning(
+                                    "GB28181 FFmpeg decoder produced %d consecutive gray frames "
+                                    "(%.1fs); restarting decoder to resync on next keyframe",
+                                    self._consecutive_gray,
+                                    now - self._gray_since,
+                                )
+                                self.soft_restart_requested = True
+                                self._error = (
+                                    "GB28181 FFmpeg decoder stuck on gray frames"
+                                )
+                                break
+                            continue
+                        self._consecutive_gray = 0
+                        self._gray_since = 0.0
                         with self._frame_lock:
                             self._latest_frame = frame
                             self._frame_seq += 1
                         self._frame_event.set()
         finally:
-            if not self._closed.is_set():
+            if not self._closed.is_set() and self._error is None:
+                tail = " | ".join(list(self._stderr_tail)[-3:])
+                if tail:
+                    log.debug("GB28181 FFmpeg exited stderr: %s", tail)
                 self._error = "GB28181 FFmpeg decoder stopped"
             self._frame_event.set()
 
@@ -422,11 +511,12 @@ class _FfmpegStreamDecoder:
                     proc.wait(timeout=1.5)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
 
 class Sampler:
@@ -435,6 +525,9 @@ class Sampler:
         self.count = 0
         self.cap: cv2.VideoCapture | None = None
         self._ffmpeg_decoder: _FfmpegStreamDecoder | None = None
+        self._gb_soft_restarts = 0
+        self._cap_gray_count = 0
+        self._cap_gray_since = 0.0
         self.prev: np.ndarray | None = None
         self._static_frame: np.ndarray | None = None
         self.source_fps: float = 0.0
@@ -550,7 +643,7 @@ class Sampler:
                 rec = self.gb_session.receiver
                 if rec.is_closed:
                     raise OSError("GB28181 media session closed")
-                if rec.packets == 0:
+                if not rec.is_ready_for_decode():
                     rec.wait_for_media(timeout=1.5)
                 if self.closed:
                     return None
@@ -563,7 +656,7 @@ class Sampler:
                         self.count += 1
                         return self._finalize_frame(frame) if apply_diff else frame
                     return None
-                if rec.packets == 0:
+                if not rec.is_ready_for_decode():
                     return None
                 if _FFMPEG_BIN:
                     if self._ffmpeg_decoder is None:
@@ -571,11 +664,22 @@ class Sampler:
                     try:
                         decoded = self._ffmpeg_decoder.read(timeout=1.5)
                     except OSError:
-                        self._ffmpeg_decoder.close()
+                        dec = self._ffmpeg_decoder
                         self._ffmpeg_decoder = None
+                        dec.close()
+                        # If RTP is still flowing, try resyncing FFmpeg on the latest keyframe
+                        # before tearing down the SIP Play session with BYE/re-INVITE.
+                        if (
+                            not rec.is_closed
+                            and rec.packets > 0
+                            and self._gb_soft_restarts < _GB_MAX_DECODER_SOFT_RESTARTS
+                        ):
+                            self._gb_soft_restarts += 1
+                            return None
                         raise
                     if decoded is None:
                         return None
+                    self._gb_soft_restarts = 0
                     frame = self._resize_if_needed(decoded)
                     self.count += 1
                     return self._finalize_frame(frame) if apply_diff else frame
@@ -643,6 +747,23 @@ class Sampler:
                     else:
                         raise OSError("no frame")
                 else:
+                    if self.gb_session is not None and is_decoder_gray_frame(frame):
+                        now_mono = time.monotonic()
+                        self._cap_gray_count += 1
+                        if self._cap_gray_since == 0.0:
+                            self._cap_gray_since = now_mono
+                        if (
+                            self._cap_gray_count >= _GB_GRAY_RESTART_MIN_FRAMES
+                            and (now_mono - self._cap_gray_since)
+                            >= _GB_GRAY_RESTART_SEC
+                        ):
+                            self.cap.release()
+                            self.cap = None
+                            self._cap_gray_count = 0
+                            self._cap_gray_since = 0.0
+                        return None
+                    self._cap_gray_count = 0
+                    self._cap_gray_since = 0.0
                     frame = self._resize_if_needed(frame)
             self.count += 1
             return self._finalize_frame(frame) if apply_diff else frame

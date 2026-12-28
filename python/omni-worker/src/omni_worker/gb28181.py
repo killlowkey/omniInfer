@@ -55,8 +55,8 @@ _MAX_SIP_BODY_BYTES = 2 * 1024 * 1024
 _DIRECT_FRAME_STALE_SEC = 5.0
 # Pre-buffer latest keyframe-aligned PS/H.264 GOP so attaching decoders start immediately
 # instead of waiting 2-4s for the next periodic IDR.
-_BRIDGE_PREROLL_BYTES = 1024 * 1024
-_BRIDGE_PREROLL_PACKETS = 1200
+_BRIDGE_PREROLL_BYTES = 2 * 1024 * 1024
+_BRIDGE_PREROLL_PACKETS = 2048
 # Brief window to accept a mismatched SSRC on a freshly allocated per-session RTP port
 # without discarding the camera's initial IDR keyframe.
 _SSRC_MISMATCH_GRACE_SEC = 0.15
@@ -64,9 +64,17 @@ _SSRC_MISMATCH_PROMOTE_PKTS = 4
 _SSRC_MISMATCH_BUF_MAX = 32
 # Bound the H.264 depacketizer buffer so a dropped FU-A tail can never wedge the next IDR.
 _FU_IDLE_RESET_SEC = 1.0
-# Cap per-HTTP-client backlog so a slow FFmpeg reader drops stale bytes instead of stalling the
-# RTP receive thread (which would otherwise drop live UDP packets at the kernel socket buffer).
-_BRIDGE_CLIENT_QUEUE_MAX = 512
+# Cap per-HTTP-client backlog so a slow FFmpeg reader resyncs on the next keyframe instead of
+# stalling the RTP receive thread or slicing an IDR mid-frame.
+_BRIDGE_CLIENT_QUEUE_MAX = 2048
+# Short UDP RTP reorder window absorbs LAN burst out-of-order packets without breaking keyframes.
+_RTP_REORDER_MAX_PACKETS = 32
+_RTP_REORDER_MAX_WAIT_SEC = 0.035
+# Wait for a clean keyframe before handing a new GB28181 stream to FFmpeg; fall back after this
+# grace period for non-standard intra-refresh streams that never emit an explicit IDR NAL.
+_KEYFRAME_WAIT_FALLBACK_SEC = 2.5
+_PS_PACK_HEADER = b"\x00\x00\x01\xba"
+_ANNEXB_SC_RE = re.compile(rb"\x00\x00\x00?\x01")
 
 
 def _validate_sip_token(value: str, label: str) -> str:
@@ -376,24 +384,281 @@ def parse_rtp_packet(packet: bytes) -> tuple[int, int, int, int, bytes] | None:
     return payload_type, seq, timestamp, ssrc, packet[offset:end]
 
 
+def _iter_annexb_nals(data: bytes) -> list[bytes]:
+    """Splits Annex-B byte stream into individual NAL units (supporting 3- and 4-byte start codes)."""
+    if not data:
+        return []
+    matches = list(_ANNEXB_SC_RE.finditer(data))
+    if not matches:
+        return []
+    nals: list[bytes] = []
+    for idx, match in enumerate(matches):
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(data)
+        nal = data[match.start() : end]
+        # Require at least start code + 1 header byte
+        if len(nal) > (match.end() - match.start()):
+            nals.append(nal)
+    return nals
+
+
+def _annexb_nal_header_offset(nal: bytes) -> int:
+    if nal.startswith(b"\x00\x00\x00\x01"):
+        return 4
+    if nal.startswith(b"\x00\x00\x01"):
+        return 3
+    return -1
+
+
+def _parse_psm_video_codec(ps_chunk: bytes) -> tuple[str | None, bytes]:
+    """Parses ISO 13818-1 Program Stream Map (00 00 01 BC) to identify H.264 vs H.265 and cache PSM."""
+    pos = ps_chunk.find(b"\x00\x00\x01\xbc")
+    if pos == -1 or pos + 10 > len(ps_chunk):
+        return None, b""
+    psm_len = struct.unpack("!H", ps_chunk[pos + 4 : pos + 6])[0]
+    psm_end = pos + 6 + psm_len
+    if psm_len < 10 or psm_end > len(ps_chunk):
+        return None, b""
+    psm_bytes = ps_chunk[pos:psm_end]
+    # Header: 4B start code + 2B len + 2B flags + 2B ps_info_len
+    ps_info_len = struct.unpack("!H", ps_chunk[pos + 8 : pos + 10])[0]
+    es_map_len_pos = pos + 10 + ps_info_len
+    if es_map_len_pos + 2 > psm_end:
+        return None, psm_bytes
+    es_map_len = struct.unpack("!H", ps_chunk[es_map_len_pos : es_map_len_pos + 2])[0]
+    cur = es_map_len_pos + 2
+    es_map_end = min(psm_end - 4, cur + es_map_len)
+    codec: str | None = None
+    while cur + 4 <= es_map_end:
+        stream_type = ps_chunk[cur]
+        es_id = ps_chunk[cur + 1]
+        es_info_len = struct.unpack("!H", ps_chunk[cur + 2 : cur + 4])[0]
+        if 0xE0 <= es_id <= 0xEF:
+            if stream_type == 0x24:
+                codec = "hevc"
+                break
+            if stream_type == 0x1B:
+                codec = "h264"
+                break
+        cur += 4 + es_info_len
+    return codec, psm_bytes
+
+
+def _inspect_es_nals(
+    es_bytes: bytes, codec_hint: str | None = None
+) -> tuple[bool, bool, str | None]:
+    """Inspects Annex-B video elementary stream bytes for keyframe vs non-keyframe slices.
+
+    Returns (has_keyframe_nal, has_non_keyframe_slice, detected_codec).
+    """
+    if not es_bytes:
+        return False, False, codec_hint
+    has_key = False
+    has_non_key = False
+    codec = codec_hint
+    for match in _ANNEXB_SC_RE.finditer(es_bytes):
+        hdr_pos = match.end()
+        if hdr_pos >= len(es_bytes):
+            continue
+        b0 = es_bytes[hdr_pos]
+        if b0 & 0x80:
+            # forbidden_zero_bit must be 0 for both H.264 and H.265
+            continue
+        # Detect HEVC parameter sets (VPS=32, SPS=33, PPS=34) when codec is not yet known from PSM
+        if codec is None and hdr_pos + 1 < len(es_bytes):
+            b1 = es_bytes[hdr_pos + 1]
+            hevc_type = (b0 >> 1) & 0x3F
+            nuh_layer_id = ((b0 & 0x01) << 5) | ((b1 >> 3) & 0x1F)
+            nuh_tid = b1 & 0x07
+            if hevc_type in (32, 33, 34) and nuh_layer_id == 0 and nuh_tid >= 1:
+                codec = "hevc"
+        if codec == "hevc":
+            if hdr_pos + 1 >= len(es_bytes):
+                continue
+            b1 = es_bytes[hdr_pos + 1]
+            hevc_type = (b0 >> 1) & 0x3F
+            nuh_layer_id = ((b0 & 0x01) << 5) | ((b1 >> 3) & 0x1F)
+            nuh_tid = b1 & 0x07
+            if nuh_layer_id == 0 and nuh_tid >= 1:
+                if hevc_type in (19, 20, 21):  # IDR_W_RADL, IDR_N_LP, CRA_NUT
+                    has_key = True
+                elif hevc_type in (0, 1):  # TRAIL_N, TRAIL_R (non-IRAP slice)
+                    has_non_key = True
+        else:
+            h264_type = b0 & 0x1F
+            if h264_type == 5:  # H.264 IDR slice
+                has_key = True
+                if codec is None:
+                    codec = "h264"
+            elif h264_type == 1:  # H.264 non-IDR slice
+                has_non_key = True
+                if codec is None:
+                    codec = "h264"
+            elif h264_type in (7, 8) and codec is None:
+                codec = "h264"
+    return has_key, has_non_key, codec
+
+
+def _insert_psm_after_pack_header(ps_bytes: bytes, psm_bytes: bytes) -> bytes:
+    """Injects cached PSM right after the first PS Pack Header when missing on reconnect."""
+    if not psm_bytes or not ps_bytes.startswith(_PS_PACK_HEADER) or len(ps_bytes) < 14:
+        return ps_bytes
+    if b"\x00\x00\x01\xbc" in ps_bytes[:512]:
+        return ps_bytes
+    stuffing = ps_bytes[13] & 0x07
+    insert_pos = 14 + stuffing
+    if insert_pos > len(ps_bytes):
+        return ps_bytes
+    # If a System Header (00 00 01 BB) follows the Pack Header, place PSM after it per ISO 13818-1.
+    if (
+        insert_pos + 6 <= len(ps_bytes)
+        and ps_bytes[insert_pos : insert_pos + 4] == b"\x00\x00\x01\xbb"
+    ):
+        sys_len = struct.unpack("!H", ps_bytes[insert_pos + 4 : insert_pos + 6])[0]
+        after_sys = insert_pos + 6 + sys_len
+        if after_sys <= len(ps_bytes):
+            insert_pos = after_sys
+    return ps_bytes[:insert_pos] + psm_bytes + ps_bytes[insert_pos:]
+
+
+class _RtpReorderBuffer:
+    """Bounded 16-bit sequence-number reorder buffer for UDP RTP streams.
+
+    In-order packets pass through with zero latency; short out-of-order bursts (typical during
+    large IDR keyframes over LAN UDP) are reordered before reaching the MPEG-PS / H.264 decoder.
+    """
+
+    def __init__(
+        self,
+        max_packets: int = _RTP_REORDER_MAX_PACKETS,
+        max_wait_sec: float = _RTP_REORDER_MAX_WAIT_SEC,
+    ) -> None:
+        self._max_packets = max(2, max_packets)
+        self._max_wait_sec = max(0.005, max_wait_sec)
+        self._expected_seq: int | None = None
+        self._buf: dict[int, bytes] = {}
+        self._gap_since: float = 0.0
+
+    @staticmethod
+    def _seq_diff(a: int, b: int) -> int:
+        d = (a - b) & 0xFFFF
+        return d - 0x10000 if d >= 0x8000 else d
+
+    def _drain_contiguous(self) -> list[tuple[int, bytes]]:
+        out: list[tuple[int, bytes]] = []
+        assert self._expected_seq is not None
+        while self._expected_seq in self._buf:
+            seq = self._expected_seq
+            out.append((seq, self._buf.pop(seq)))
+            self._expected_seq = (seq + 1) & 0xFFFF
+        if not self._buf:
+            self._gap_since = 0.0
+        return out
+
+    def _advance_past_gap(self, now: float) -> list[tuple[int, bytes]]:
+        if not self._buf or self._expected_seq is None:
+            self._gap_since = 0.0
+            return []
+        next_seq = min(
+            self._buf.keys(),
+            key=lambda s: self._seq_diff(s, self._expected_seq or 0),
+        )
+        self._expected_seq = next_seq
+        out = self._drain_contiguous()
+        if self._buf:
+            self._gap_since = now
+        return out
+
+    def push(
+        self, seq: int, payload: bytes, now: float
+    ) -> tuple[list[tuple[int, bytes]], bool]:
+        if self._expected_seq is None:
+            self._expected_seq = (seq + 1) & 0xFFFF
+            return [(seq, payload)], False
+
+        diff = self._seq_diff(seq, self._expected_seq)
+        if diff == 0:
+            self._expected_seq = (seq + 1) & 0xFFFF
+            out = [(seq, payload)]
+            if self._buf:
+                out.extend(self._drain_contiguous())
+                if (
+                    self._buf
+                    and self._gap_since
+                    and (now - self._gap_since) >= self._max_wait_sec
+                ):
+                    out.extend(self._advance_past_gap(now))
+                    return out, True
+            return out, False
+
+        if diff < 0:
+            if diff > -1000:
+                # Duplicate or late packet already skipped
+                return [], False
+            # Major sequence reset (encoder restarted)
+            self._buf.clear()
+            self._gap_since = 0.0
+            self._expected_seq = (seq + 1) & 0xFFFF
+            return [(seq, payload)], True
+
+        if diff > 1000:
+            # Major forward jump (stream discontinuity)
+            self._buf.clear()
+            self._gap_since = 0.0
+            self._expected_seq = (seq + 1) & 0xFFFF
+            return [(seq, payload)], True
+
+        if seq not in self._buf:
+            self._buf[seq] = payload
+            if not self._gap_since:
+                self._gap_since = now
+
+        if len(self._buf) >= self._max_packets or (
+            self._gap_since and (now - self._gap_since) >= self._max_wait_sec
+        ):
+            return self._advance_past_gap(now), True
+        return [], False
+
+    def flush_expired(self, now: float) -> tuple[list[tuple[int, bytes]], bool]:
+        if (
+            self._buf
+            and self._gap_since
+            and (now - self._gap_since) >= self._max_wait_sec
+        ):
+            return self._advance_past_gap(now), True
+        return [], False
+
+
+@dataclass
+class _StreamClient:
+    queue: queue.Queue[bytes | None]
+    needs_keyframe: bool = False
+
+
 class _H264Depacketizer:
     """RFC 6184 H.264 RTP depacketizer (Single NAL, STAP-A, FU-A) -> Annex-B bytes."""
 
     def __init__(self) -> None:
         self._fu_buf = bytearray()
         self._fu_started_at = 0.0
+        self._fu_last_seq: int | None = None
         self._last_nal_type = 0
 
-    def push(self, payload: bytes) -> bytes:
+    def reset(self) -> None:
+        self._fu_buf.clear()
+        self._fu_last_seq = None
+
+    def push(self, payload: bytes, *, seq: int | None = None) -> bytes:
         if not payload:
             return b""
         nal_type = payload[0] & 0x1F
         if 1 <= nal_type <= 23:
             self._fu_buf.clear()
+            self._fu_last_seq = None
             self._last_nal_type = nal_type
             return b"\x00\x00\x00\x01" + payload
         if nal_type == 24:  # STAP-A
             self._fu_buf.clear()
+            self._fu_last_seq = None
             out = bytearray()
             pos = 1
             while pos + 2 <= len(payload):
@@ -418,23 +683,37 @@ class _H264Depacketizer:
                 self._fu_buf.append(orig_nal_header)
                 self._fu_buf.extend(payload[2:])
                 self._fu_started_at = now
+                self._fu_last_seq = seq
                 self._last_nal_type = orig_nal_header & 0x1F
             elif self._fu_buf:
-                # A fragment whose previous FU-A never ended (lost tail) would otherwise corrupt
-                # every following frame until the next IDR; drop the stale partial NAL.
+                # Drop partial NAL immediately if a mid-FU RTP packet was lost or stalled so
+                # the decoder never receives a corrupted IDR/slice that triggers gray screens.
+                if (
+                    seq is not None
+                    and self._fu_last_seq is not None
+                    and ((seq - self._fu_last_seq) & 0xFFFF) != 1
+                ):
+                    self._fu_buf.clear()
+                    self._fu_last_seq = None
+                    return b""
                 if now - self._fu_started_at > _FU_IDLE_RESET_SEC:
                     self._fu_buf.clear()
+                    self._fu_last_seq = None
                     return b""
                 if len(self._fu_buf) + len(payload) - 2 > _MAX_H264_FU_BYTES:
                     self._fu_buf.clear()
+                    self._fu_last_seq = None
                     return b""
                 self._fu_buf.extend(payload[2:])
+                self._fu_last_seq = seq
             if end and self._fu_buf:
                 res = bytes(self._fu_buf)
                 self._fu_buf.clear()
+                self._fu_last_seq = None
                 return res
             return b""
         self._fu_buf.clear()
+        self._fu_last_seq = None
         return b""
 
 
@@ -468,15 +747,20 @@ class RtpStreamReceiver:
         self.bytes_received = 0
         self.payload_type: int | None = None
         self.last_packet_at = 0.0
+        self._first_packet_mono = 0.0
         self._created_mono = time.monotonic()
         self._closed = threading.Event()
         self._media_ready = threading.Event()
+        self._keyframe_ready = threading.Event()
         self._queues_lock = threading.Lock()
-        self._client_queues: list[queue.Queue[bytes | None]] = []
+        self._clients: list[_StreamClient] = []
         # Rolling keyframe-aligned preroll buffer kept updated across the session lifetime so
         # both first attach and any decoder reconnect start on a valid PS/H.264 keyframe.
         self._preroll: deque[bytes] = deque()
         self._preroll_bytes = 0
+        self._preroll_has_keyframe = False
+        self._has_verified_keyframe = False
+        self._preroll_corrupt = False
         self._preroll_lock = threading.Lock()
         self._mismatch_ssrc: int | None = None
         self._mismatch_first_mono: float = 0.0
@@ -487,6 +771,21 @@ class RtpStreamReceiver:
         self._h264_pps: bytes = b""
         self._h264_last_idr: bytes = b""
         self._h264_param_lock = threading.Lock()
+        # MPEG-PS pack & codec state (PT 96) so multi-packet PS keyframes (BA+BB+BC+E0+IDR)
+        # are anchored cleanly on the PS Pack Header boundary and retain PSM across reconnects.
+        self._ps_video_codec: str | None = None
+        self._ps_psm_packet: bytes = b""
+        self._ps_pack_chunks: list[bytes] = []
+        self._ps_pack_bytes = 0
+        self._ps_pack_promoted = False
+        self._ps_pack_has_sys_psm = False
+        self._ps_pack_saw_non_key = False
+        self._ps_pack_corrupt = False
+        self._ps_tail = b""
+        self._ps_lock = threading.Lock()
+        self._reorder: _RtpReorderBuffer | None = (
+            _RtpReorderBuffer() if self.transport == "udp" else None
+        )
         self._direct_lock = threading.Lock()
         self._direct_frame: np.ndarray | None = None
         self._direct_at = 0.0
@@ -518,7 +817,7 @@ class RtpStreamReceiver:
                     pass
                 self._udp_sock.bind((bind_host, rtp_port))
                 self.rtp_port = int(self._udp_sock.getsockname()[1])
-                self._udp_sock.settimeout(0.25)
+                self._udp_sock.settimeout(0.05)
 
             self._http_server = self._start_http_bridge()
             self.local_stream_url = (
@@ -556,6 +855,22 @@ class RtpStreamReceiver:
     def is_closed(self) -> bool:
         return self._closed.is_set()
 
+    @property
+    def has_keyframe(self) -> bool:
+        return self._keyframe_ready.is_set()
+
+    def is_ready_for_decode(self) -> bool:
+        """True once media has a clean keyframe (or fallback grace elapsed for intra-refresh)."""
+        if self._closed.is_set() or self.packets == 0:
+            return False
+        if self.payload_type == 26 or self._keyframe_ready.is_set():
+            return True
+        return (
+            self._first_packet_mono > 0.0
+            and (time.monotonic() - self._first_packet_mono)
+            >= _KEYFRAME_WAIT_FALLBACK_SEC
+        )
+
     def subscribe_stream(self) -> tuple[list[bytes], queue.Queue[bytes | None]] | None:
         """Attaches an in-process decoder queue and returns (preroll_chunks, live_queue)."""
         q: queue.Queue[bytes | None] = queue.Queue(maxsize=_BRIDGE_CLIENT_QUEUE_MAX)
@@ -563,13 +878,23 @@ class RtpStreamReceiver:
             if self._closed.is_set():
                 return None
             preroll = self._preroll_for_attach()
-            self._client_queues.append(q)
+            # If no clean keyframe is available in preroll yet, gate live writes until one arrives
+            # (unless the fallback window already elapsed for intra-refresh-only streams).
+            need_kf = (
+                not preroll
+                and not self._keyframe_ready.is_set()
+                and (
+                    self._first_packet_mono == 0.0
+                    or (time.monotonic() - self._first_packet_mono)
+                    < _KEYFRAME_WAIT_FALLBACK_SEC
+                )
+            )
+            self._clients.append(_StreamClient(queue=q, needs_keyframe=need_kf))
         return preroll, q
 
     def unsubscribe_stream(self, q: queue.Queue[bytes | None]) -> None:
         with self._queues_lock:
-            if q in self._client_queues:
-                self._client_queues.remove(q)
+            self._clients = [c for c in self._clients if c.queue is not q]
 
     def _start_http_bridge(self) -> ThreadingHTTPServer:
         receiver = self
@@ -630,95 +955,353 @@ class RtpStreamReceiver:
         return server
 
     def _record_h264(self, annexb: bytes) -> bool:
-        """Tracks latest SPS/PPS/IDR and returns True if this chunk contains an IDR slice."""
+        """Tracks latest SPS/PPS/IDR (3- or 4-byte start codes) and returns True if IDR present."""
         saw_idr = False
-        pos = 0
-        n = len(annexb)
-        while pos + 5 <= n:
-            start = annexb.find(b"\x00\x00\x00\x01", pos)
-            if start == -1:
-                break
-            next_start = annexb.find(b"\x00\x00\x00\x01", start + 4)
-            end = n if next_start == -1 else next_start
-            nal = annexb[start:end]
-            if len(nal) > 5:
-                nal_type = nal[4] & 0x1F
-                if nal_type == 7:
-                    with self._h264_param_lock:
-                        self._h264_sps = nal
-                elif nal_type == 8:
-                    with self._h264_param_lock:
-                        self._h264_pps = nal
-                elif nal_type == 5:
-                    saw_idr = True
-                    with self._h264_param_lock:
-                        self._h264_last_idr = nal
-            pos = end if next_start != -1 else n
+        for nal in _iter_annexb_nals(annexb):
+            off = _annexb_nal_header_offset(nal)
+            if off < 0 or off >= len(nal):
+                continue
+            nal_type = nal[off] & 0x1F
+            if nal_type == 7:
+                with self._h264_param_lock:
+                    self._h264_sps = nal
+            elif nal_type == 8:
+                with self._h264_param_lock:
+                    self._h264_pps = nal
+            elif nal_type == 5:
+                saw_idr = True
+                with self._h264_param_lock:
+                    self._h264_last_idr = nal
         return saw_idr
 
     def _preroll_for_attach(self) -> list[bytes]:
         with self._preroll_lock:
             preroll = list(self._preroll)
+            has_kf = self._preroll_has_keyframe
+            corrupt = self._preroll_corrupt
         if self.payload_type == 98:
             with self._h264_param_lock:
                 prefix = self._h264_sps + self._h264_pps
                 idr = self._h264_last_idr
-            if prefix:
-                joined = b"".join(preroll)
-                if idr and idr not in joined:
-                    return [prefix + idr, *preroll]
-                return [prefix, *preroll]
-            return preroll
-        if preroll and self.payload_type == 96:
-            # MPEG-PS: align to the first PS pack header so FFmpeg probes cleanly on a pack boundary.
+            if not (prefix and idr):
+                # Never feed SPS+PPS + P-frames without an IDR; FFmpeg would decode gray frames.
+                if (
+                    self._first_packet_mono > 0.0
+                    and (time.monotonic() - self._first_packet_mono)
+                    >= _KEYFRAME_WAIT_FALLBACK_SEC
+                ):
+                    return [prefix, *preroll] if prefix else preroll
+                return []
+            if corrupt or not has_kf:
+                return [prefix + idr]
             joined = b"".join(preroll)
-            pack_idx = joined.find(b"\x00\x00\x01\xba")
+            if idr not in joined:
+                return [prefix + idr, *preroll]
+            return [prefix, *preroll]
+        if self.payload_type == 96 or self.payload_type is None:
+            if not preroll:
+                return []
+            if not has_kf and (
+                self._first_packet_mono == 0.0
+                or (time.monotonic() - self._first_packet_mono)
+                < _KEYFRAME_WAIT_FALLBACK_SEC
+            ):
+                return []
+            # MPEG-PS: align to the first PS pack header and ensure PSM is present so FFmpeg
+            # identifies H.264/H.265 immediately without mis-probing mid-GOP bytes.
+            joined = b"".join(preroll)
+            pack_idx = joined.find(_PS_PACK_HEADER)
             if pack_idx > 0:
                 joined = joined[pack_idx:]
+            elif pack_idx == -1:
+                return []
+            with self._ps_lock:
+                psm = self._ps_psm_packet
+            if psm:
+                joined = _insert_psm_after_pack_header(joined, psm)
             return [joined]
         return preroll
 
+    @staticmethod
+    def _clear_queue_nowait(q: queue.Queue[bytes | None]) -> None:
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                return
+
     def _enqueue_stream_bytes(
-        self, data: bytes, *, is_keyframe_start: bool = False
+        self,
+        data: bytes,
+        *,
+        is_keyframe_start: bool = False,
+        keyframe_chunks: list[bytes] | None = None,
+        mark_corrupt: bool = False,
     ) -> None:
         if not data:
             return
         with self._queues_lock:
-            queues = list(self._client_queues)
+            clients = list(self._clients)
             with self._preroll_lock:
                 if is_keyframe_start:
-                    # Anchor rolling GOP buffer on the latest keyframe boundary so late or
-                    # reconnecting decoders decode frame #1 immediately without waiting a GOP.
+                    # Anchor rolling GOP buffer on the latest clean keyframe boundary so late or
+                    # reconnecting decoders decode frame #1 cleanly without waiting a GOP.
                     self._preroll.clear()
                     self._preroll_bytes = 0
-                self._preroll.append(data)
-                self._preroll_bytes += len(data)
+                    self._preroll_has_keyframe = True
+                    self._preroll_corrupt = False
+                    if keyframe_chunks:
+                        for kc in keyframe_chunks:
+                            if kc:
+                                self._preroll.append(kc)
+                                self._preroll_bytes += len(kc)
+                    else:
+                        self._preroll.append(data)
+                        self._preroll_bytes += len(data)
+                else:
+                    if mark_corrupt:
+                        self._preroll_corrupt = True
+                    self._preroll.append(data)
+                    self._preroll_bytes += len(data)
                 while (
                     self._preroll_bytes > _BRIDGE_PREROLL_BYTES
                     or len(self._preroll) > _BRIDGE_PREROLL_PACKETS
                 ):
                     dropped = self._preroll.popleft()
                     self._preroll_bytes -= len(dropped)
-        for q in queues:
+                    self._preroll_has_keyframe = False
+        fallback_open = (
+            self._first_packet_mono > 0.0
+            and (time.monotonic() - self._first_packet_mono)
+            >= _KEYFRAME_WAIT_FALLBACK_SEC
+        )
+        resync_chunks: list[bytes] | None = None
+        if is_keyframe_start:
+            if keyframe_chunks:
+                resync_chunks = list(keyframe_chunks)
+                if self.payload_type == 96:
+                    with self._ps_lock:
+                        psm = self._ps_psm_packet
+                    if psm and resync_chunks:
+                        resync_chunks[0] = _insert_psm_after_pack_header(
+                            resync_chunks[0], psm
+                        )
+            elif self.payload_type == 98:
+                with self._h264_param_lock:
+                    prefix = self._h264_sps + self._h264_pps
+                resync_chunks = [prefix + data] if prefix else [data]
+            else:
+                resync_chunks = [data]
+
+        for client in clients:
+            q = client.queue
+            if client.needs_keyframe:
+                if is_keyframe_start and resync_chunks is not None:
+                    self._clear_queue_nowait(q)
+                    ok = True
+                    for chunk in resync_chunks:
+                        if not chunk:
+                            continue
+                        try:
+                            q.put_nowait(chunk)
+                        except queue.Full:
+                            ok = False
+                            break
+                    if ok:
+                        client.needs_keyframe = False
+                    else:
+                        self._clear_queue_nowait(q)
+                elif fallback_open and not self._keyframe_ready.is_set():
+                    client.needs_keyframe = False
+                    try:
+                        q.put_nowait(data)
+                    except queue.Full:
+                        self._clear_queue_nowait(q)
+                        client.needs_keyframe = True
+                continue
             try:
                 q.put_nowait(data)
             except queue.Full:
-                # Drop oldest queued bytes so decoder stays close to live instead of
-                # stalling the RTP receive thread.
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    q.put_nowait(data)
-                except queue.Full:
-                    pass
+                # Never slice a frame by popping a single RTP packet from the head; flush the
+                # stale backlog and resync cleanly on the next keyframe boundary instead.
+                self._clear_queue_nowait(q)
+                if is_keyframe_start and resync_chunks is not None:
+                    ok = True
+                    for chunk in resync_chunks:
+                        if not chunk:
+                            continue
+                        try:
+                            q.put_nowait(chunk)
+                        except queue.Full:
+                            ok = False
+                            break
+                    client.needs_keyframe = not ok
+                else:
+                    client.needs_keyframe = True
+
+    def _process_ps_payload(
+        self, payload: bytes, *, discontinuity: bool = False
+    ) -> None:
+        """Tracks MPEG-PS pack boundaries, PSM codec type, and true H.264/H.265 IDR keyframes."""
+        if not payload:
+            return
+        is_pack_start = payload.startswith(_PS_PACK_HEADER)
+        if discontinuity and not is_pack_start:
+            self._ps_pack_corrupt = True
+            self._ps_tail = b""
+
+        if is_pack_start:
+            self._ps_pack_chunks = [payload]
+            self._ps_pack_bytes = len(payload)
+            self._ps_pack_promoted = False
+            self._ps_pack_saw_non_key = False
+            self._ps_pack_corrupt = False
+            self._ps_pack_has_sys_psm = (
+                b"\x00\x00\x01\xbb" in payload[:256]
+                or b"\x00\x00\x01\xbc" in payload[:256]
+            )
+            self._ps_tail = b""
+        elif (
+            self._ps_pack_chunks
+            and not self._ps_pack_promoted
+            and self._ps_pack_bytes < 65536
+        ):
+            self._ps_pack_chunks.append(payload)
+            self._ps_pack_bytes += len(payload)
+            if not self._ps_pack_has_sys_psm and (
+                b"\x00\x00\x01\xbb" in payload[:128]
+                or b"\x00\x00\x01\xbc" in payload[:128]
+            ):
+                self._ps_pack_has_sys_psm = True
+
+        # Parse and cache PSM whenever present (some NVRs emit PSM only on the first keyframe)
+        if b"\x00\x00\x01\xbc" in payload:
+            codec, psm_bytes = _parse_psm_video_codec(payload)
+            with self._ps_lock:
+                if codec:
+                    self._ps_video_codec = codec
+                if psm_bytes:
+                    self._ps_psm_packet = psm_bytes
+
+        # Inspect video elementary stream bytes (including 6-byte boundary overlap across RTP pkts)
+        with self._ps_lock:
+            codec_hint = self._ps_video_codec
+        scan_es = b""
+        if b"\x00\x00\x01" in payload:
+            extracted = extract_ps_video_es(payload)
+            if extracted:
+                if not is_pack_start and not payload.startswith(b"\x00\x00\x01"):
+                    # Continuation bytes before the next PES header in this RTP packet also belong to ES.
+                    first_sc = payload.find(b"\x00\x00\x01")
+                    scan_es = self._ps_tail + payload[:first_sc] + extracted
+                else:
+                    scan_es = extracted
+        if not scan_es and not is_pack_start:
+            scan_es = self._ps_tail + payload
+        has_key_nal, has_non_key_nal, detected_codec = _inspect_es_nals(
+            scan_es, codec_hint
+        )
+        if detected_codec and detected_codec != codec_hint:
+            with self._ps_lock:
+                self._ps_video_codec = detected_codec
+            codec_hint = detected_codec
+        self._ps_tail = scan_es[-6:] if scan_es else payload[-6:]
+
+        if has_non_key_nal and not has_key_nal:
+            self._ps_pack_saw_non_key = True
+            # If an earlier header-only BA+BB/BC packet was optimistically promoted before codec
+            # detection, revoke keyframe readiness when the actual slice turns out to be non-IDR.
+            if self._ps_pack_promoted and not self._ps_pack_corrupt:
+                self._ps_pack_promoted = False
+                with self._preroll_lock:
+                    if not self._has_verified_keyframe:
+                        self._preroll_has_keyframe = False
+                        self._keyframe_ready.clear()
+
+        promote_keyframe = False
+        verified_keyframe = False
+        if (
+            not self._ps_pack_promoted
+            and not self._ps_pack_corrupt
+            and self._ps_pack_chunks
+        ):
+            if has_key_nal:
+                promote_keyframe = True
+                verified_keyframe = True
+            elif (
+                codec_hint is None
+                and is_pack_start
+                and self._ps_pack_has_sys_psm
+                and not self._ps_pack_saw_non_key
+                and not scan_es
+            ):
+                # Compatibility with synthetic/minimal PS packets carrying BA+BB/BC without ES NALs
+                promote_keyframe = True
+
+        if promote_keyframe:
+            self._ps_pack_promoted = True
+            if verified_keyframe:
+                self._has_verified_keyframe = True
+            self._keyframe_ready.set()
+            self._enqueue_stream_bytes(
+                payload,
+                is_keyframe_start=True,
+                keyframe_chunks=list(self._ps_pack_chunks),
+            )
+        else:
+            self._enqueue_stream_bytes(
+                payload,
+                is_keyframe_start=False,
+                mark_corrupt=discontinuity,
+            )
+
+    def _deliver_ordered_payload(
+        self, pt: int, seq: int, payload: bytes, *, discontinuity: bool = False
+    ) -> None:
+        now_ts = time.time()
+        if pt == 26:
+            # Direct JPEG payload (used by lightweight MJPEG/test devices)
+            if not payload:
+                return
+            arr = np.frombuffer(payload, np.uint8)
+            try:
+                frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            except cv2.error:
+                return
+            if frame is not None:
+                with self._direct_lock:
+                    self._direct_frame = frame
+                    self._direct_at = now_ts
+                    self._direct_seq += 1
+                self._media_ready.set()
+                self._keyframe_ready.set()
+        elif pt == 98:
+            self._media_ready.set()
+            if discontinuity:
+                self._h264.reset()
+            annexb = self._h264.push(payload, seq=seq)
+            if annexb:
+                saw_idr = self._record_h264(annexb)
+                with self._h264_param_lock:
+                    has_params = bool(self._h264_sps and self._h264_pps)
+                is_clean_key = saw_idr and has_params
+                if is_clean_key:
+                    self._keyframe_ready.set()
+                self._enqueue_stream_bytes(
+                    annexb,
+                    is_keyframe_start=is_clean_key,
+                    mark_corrupt=discontinuity,
+                )
+        else:
+            # PT 96 MPEG-PS (GB/T 28181 mandatory default) or raw stream.
+            self._media_ready.set()
+            self._process_ps_payload(payload, discontinuity=discontinuity)
 
     def _handle_rtp_packet(self, packet: bytes) -> None:
         parsed = parse_rtp_packet(packet)
         if parsed is None:
             return
-        pt, _seq, _ts, pkt_ssrc, payload = parsed
+        pt, seq, _ts, pkt_ssrc, payload = parsed
         if self._expected_ssrc is not None and pkt_ssrc != self._expected_ssrc:
             # Many IPCs/NVRs ignore SDP y= and send their own SSRC. Buffer mismatched packets
             # briefly on this freshly-allocated port and promote them as soon as a consistent
@@ -751,39 +1334,22 @@ class RtpStreamReceiver:
         self.bytes_received += len(payload)
         self.payload_type = pt
         now_ts = time.time()
+        now_mono = time.monotonic()
+        if self._first_packet_mono == 0.0:
+            self._first_packet_mono = now_mono
         self.last_packet_at = now_ts
 
-        if pt == 26:
-            # Direct JPEG payload (used by lightweight MJPEG/test devices)
-            if not payload:
-                return
-            arr = np.frombuffer(payload, np.uint8)
-            try:
-                frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-            except cv2.error:
-                return
-            if frame is not None:
-                with self._direct_lock:
-                    self._direct_frame = frame
-                    self._direct_at = now_ts
-                    self._direct_seq += 1
-                self._media_ready.set()
-        elif pt == 98:
-            self._media_ready.set()
-            annexb = self._h264.push(payload)
-            if annexb:
-                saw_idr = self._record_h264(annexb)
-                self._enqueue_stream_bytes(annexb, is_keyframe_start=saw_idr)
+        if self._reorder is not None and pt != 26:
+            ready, discontinuity = self._reorder.push(seq, payload, now_mono)
+            for idx, (ordered_seq, ordered_payload) in enumerate(ready):
+                self._deliver_ordered_payload(
+                    pt,
+                    ordered_seq,
+                    ordered_payload,
+                    discontinuity=(discontinuity and idx == 0),
+                )
         else:
-            # PT 96 MPEG-PS (GB/T 28181 mandatory default) or raw stream.
-            # In GB28181 PS, cameras precede each IDR with a PS Pack Header (00 00 01 BA)
-            # accompanied by System Header (00 00 01 BB) / Program Stream Map (00 00 01 BC).
-            is_ps_key = payload.startswith(b"\x00\x00\x01\xba") and (
-                b"\x00\x00\x01\xbb" in payload[:128]
-                or b"\x00\x00\x01\xbc" in payload[:128]
-            )
-            self._media_ready.set()
-            self._enqueue_stream_bytes(payload, is_keyframe_start=is_ps_key)
+            self._deliver_ordered_payload(pt, seq, payload, discontinuity=False)
 
     def _recv_loop_udp(self) -> None:
         assert self._udp_sock is not None
@@ -791,6 +1357,15 @@ class RtpStreamReceiver:
             try:
                 packet, _ = self._udp_sock.recvfrom(65535)
             except TimeoutError:
+                if self._reorder is not None and self.payload_type not in (None, 26):
+                    ready, discontinuity = self._reorder.flush_expired(time.monotonic())
+                    for idx, (ordered_seq, ordered_payload) in enumerate(ready):
+                        self._deliver_ordered_payload(
+                            self.payload_type,
+                            ordered_seq,
+                            ordered_payload,
+                            discontinuity=(discontinuity and idx == 0),
+                        )
                 continue
             except OSError:
                 break
@@ -855,7 +1430,17 @@ class RtpStreamReceiver:
                     pass
 
     def wait_for_media(self, timeout: float = 1.5) -> bool:
-        return self._media_ready.wait(timeout=max(0.0, timeout))
+        if self.is_ready_for_decode():
+            return True
+        deadline = time.monotonic() + max(0.0, timeout)
+        while not self._closed.is_set():
+            if self.is_ready_for_decode():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return self.is_ready_for_decode()
+            self._keyframe_ready.wait(timeout=min(remaining, 0.2))
+        return False
 
     def get_direct_frame(
         self, max_age: float = _DIRECT_FRAME_STALE_SEC
@@ -872,13 +1457,18 @@ class RtpStreamReceiver:
             return
         self._closed.set()
         self._media_ready.set()
+        self._keyframe_ready.set()
         with self._queues_lock:
-            queues = list(self._client_queues)
-        for q in queues:
+            clients = list(self._clients)
+        for client in clients:
             try:
-                q.put_nowait(None)
+                client.queue.put_nowait(None)
             except queue.Full:
-                pass
+                self._clear_queue_nowait(client.queue)
+                try:
+                    client.queue.put_nowait(None)
+                except queue.Full:
+                    pass
         for sock in (self._tcp_client, self._tcp_sock, self._udp_sock):
             if sock is not None:
                 try:

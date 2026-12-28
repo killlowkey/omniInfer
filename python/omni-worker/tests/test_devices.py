@@ -997,3 +997,265 @@ def test_gb28181_ssrc_mismatch_preserves_initial_keyframe_and_preroll(client):
         assert snap_no_img["image"] is None
     finally:
         client.post("/streams/stop", json={"id": "snap-resize-test"})
+
+
+def test_gb28181_rtp_reorder_fua_loss_and_h264_keyframe_gating():
+    from omni_worker.gb28181 import RtpStreamReceiver, _RtpReorderBuffer
+
+    # 1. UDP RTP reorder buffer handles out-of-order packets, duplicates, 16-bit wrap, and gaps
+    rb = _RtpReorderBuffer(max_packets=8, max_wait_sec=0.03)
+    now = 100.0
+    assert rb.push(65534, b"a", now) == ([(65534, b"a")], False)
+    # Seq 0 arrives before 65535 -> buffered
+    assert rb.push(0, b"c", now + 0.005) == ([], False)
+    # Duplicate old packet dropped
+    assert rb.push(65534, b"dup", now + 0.006) == ([], False)
+    # Missing 65535 arrives in time -> drains 65535 and 0 cleanly without discontinuity
+    assert rb.push(65535, b"b", now + 0.01) == ([(65535, b"b"), (0, b"c")], False)
+    # Missing seq 1 times out -> advances to seq 2 with discontinuity=True
+    assert rb.push(2, b"e", now + 0.02) == ([], False)
+    assert rb.flush_expired(now + 0.06) == ([(2, b"e")], True)
+
+    # 2. H.264 FU-A drops corrupted partial NAL when an intermediate RTP packet is lost
+    dep = _H264Depacketizer()
+    assert dep.push(bytes([0x7C, 0x85, 0x11, 0x22]), seq=10) == b""
+    # Seq 11 lost; seq 12 (end) must discard the broken IDR rather than emit corrupt bytes
+    assert dep.push(bytes([0x7C, 0x45, 0x33, 0x44]), seq=12) == b""
+    # Next intact FU-A works cleanly
+    assert dep.push(bytes([0x7C, 0x85, 0xAA]), seq=13) == b""
+    assert (
+        dep.push(bytes([0x7C, 0x45, 0xBB]), seq=14) == b"\x00\x00\x00\x01\x65\xaa\xbb"
+    )
+
+    # 3. PT 98 gates decode readiness until SPS + PPS + IDR are received (never feeds bare P-frames)
+    rec = RtpStreamReceiver("127.0.0.1", 0, ssrc="0123456789", transport="udp")
+    try:
+        ssrc = int("0123456789")
+        sps = b"\x67\x42\x00\x1f\x95\xa8"
+        pps = b"\x68\xce\x3c\x80"
+        p_slice = b"\x41\x9a\x01\x02"
+        idr = b"\x65\x88\x84\x00\x11"
+        for seq, nal in enumerate([sps, pps, p_slice], start=1):
+            pkt = struct.pack("!BBHII", 0x80, 98, seq, seq * 3600, ssrc) + nal
+            rec._handle_rtp_packet(pkt)
+        assert rec.packets == 3
+        assert rec.is_ready_for_decode() is False
+        attached_early = rec.subscribe_stream()
+        assert attached_early is not None
+        preroll_early, q_early = attached_early
+        assert preroll_early == []
+        rec.unsubscribe_stream(q_early)
+
+        # Now deliver the IDR -> receiver becomes ready and preroll starts with SPS+PPS+IDR
+        idr_pkt = struct.pack("!BBHII", 0x80, 98, 4, 4 * 3600, ssrc) + idr
+        rec._handle_rtp_packet(idr_pkt)
+        assert rec.is_ready_for_decode() is True
+        attached = rec.subscribe_stream()
+        assert attached is not None
+        preroll, q = attached
+        joined = b"".join(preroll)
+        assert b"\x00\x00\x00\x01" + sps in joined
+        assert b"\x00\x00\x00\x01" + pps in joined
+        assert b"\x00\x00\x00\x01" + idr in joined
+        rec.unsubscribe_stream(q)
+    finally:
+        rec.close()
+
+
+def test_gb28181_ps_hevc_multiframe_keyframe_psm_injection_and_queue_resync():
+    from omni_worker.gb28181 import RtpStreamReceiver
+
+    def make_psm(stream_type: int) -> bytes:
+        # Minimal valid ISO 13818-1 PSM: 00 00 01 BC + len + 2B flags + ps_info_len(0) + es_map + 4B CRC
+        es_map = bytes([stream_type, 0xE0, 0x00, 0x00])
+        body = (
+            b"\xe1\xff\x00\x00"
+            + struct.pack("!H", len(es_map))
+            + es_map
+            + b"\x00\x00\x00\x00"
+        )
+        return b"\x00\x00\x01\xbc" + struct.pack("!H", len(body)) + body
+
+    def make_pes_video(es: bytes) -> bytes:
+        pes_hdr = b"\x80\x00\x00"
+        return (
+            b"\x00\x00\x01\xe0"
+            + struct.pack("!H", len(pes_hdr) + len(es))
+            + pes_hdr
+            + es
+        )
+
+    pack_hdr = b"\x00\x00\x01\xba" + b"\x00" * 9 + b"\x00"
+    hevc_psm = make_psm(0x24)  # H.265 / HEVC
+    # HEVC TRAIL_R (type 1 -> b0 = 0x02, b1 = 0x01)
+    hevc_p_es = b"\x00\x00\x00\x01\x02\x01\xaa\xbb"
+    # HEVC VPS(32=0x40), SPS(33=0x42), PPS(34=0x44), IDR_N_LP(20=0x28)
+    hevc_vps_sps_pps = (
+        b"\x00\x00\x00\x01\x40\x01\x0c"
+        b"\x00\x00\x00\x01\x42\x01\x01"
+        b"\x00\x00\x00\x01\x44\x01\xc0"
+    )
+    hevc_idr_es = b"\x00\x00\x01\x28\x01\xde\xad\xbe\xef"  # 3-byte start code!
+
+    rec = RtpStreamReceiver("127.0.0.1", 0, ssrc="0123456789", transport="udp")
+    try:
+        ssrc = int("0123456789")
+        # 1. A P-frame that also carries a PSM must NOT be mistaken for a keyframe
+        p_with_psm = pack_hdr + hevc_psm + make_pes_video(hevc_p_es)
+        rec._handle_rtp_packet(
+            struct.pack("!BBHII", 0x80, 96, 1, 3600, ssrc) + p_with_psm
+        )
+        assert rec.is_ready_for_decode() is False
+
+        # 2. Multi-packet HEVC keyframe WITHOUT repeating PSM (sent out-of-order: seq 3 before seq 2!)
+        pkt2_payload = pack_hdr + make_pes_video(hevc_vps_sps_pps)
+        pkt3_payload = make_pes_video(hevc_idr_es)
+        rec._handle_rtp_packet(
+            struct.pack("!BBHII", 0x80, 96, 3, 7200, ssrc) + pkt3_payload
+        )
+        assert rec.is_ready_for_decode() is False  # waiting for seq 2 in reorder buffer
+        rec._handle_rtp_packet(
+            struct.pack("!BBHII", 0x80, 96, 2, 7200, ssrc) + pkt2_payload
+        )
+        assert rec.is_ready_for_decode() is True
+
+        # Preroll must start on the PS Pack Header, inject the cached HEVC PSM, and include the IDR
+        attached = rec.subscribe_stream()
+        assert attached is not None
+        preroll, q = attached
+        joined = b"".join(preroll)
+        assert joined.startswith(pack_hdr)
+        assert hevc_psm in joined[:128]
+        assert hevc_idr_es in joined
+
+        # 3. Overflowing client queue must flush and resync cleanly on next keyframe (never slice P-frames)
+        while not q.full():
+            q.put_nowait(b"fill")
+        p_only = pack_hdr + make_pes_video(hevc_p_es)
+        rec._handle_rtp_packet(struct.pack("!BBHII", 0x80, 96, 4, 10800, ssrc) + p_only)
+        # Queue was flushed and client is now waiting for the next keyframe; P-frame is skipped
+        assert q.empty()
+        rec._handle_rtp_packet(struct.pack("!BBHII", 0x80, 96, 5, 14400, ssrc) + p_only)
+        assert q.empty()
+
+        # Next clean HEVC keyframe resumes delivery starting on a full PS Pack + PSM + IDR
+        kf2 = pack_hdr + make_pes_video(hevc_vps_sps_pps + hevc_idr_es)
+        rec._handle_rtp_packet(struct.pack("!BBHII", 0x80, 96, 6, 18000, ssrc) + kf2)
+        resumed = q.get_nowait()
+        assert resumed is not None
+        assert resumed.startswith(pack_hdr)
+        assert hevc_psm in resumed[:128]
+        assert hevc_idr_es in resumed
+        rec.unsubscribe_stream(q)
+    finally:
+        rec.close()
+
+
+def test_decoder_gray_frame_guard_and_ffmpeg_filters_corrupt_hevc_gray():
+    import shutil
+    import subprocess
+
+    from omni_worker.gb28181 import RtpStreamReceiver
+    from omni_worker.streams import _FfmpegStreamDecoder, is_decoder_gray_frame
+
+    # Unit checks for gray concealment detection vs real/colored/dark/bright scenes
+    assert (
+        is_decoder_gray_frame(np.full((360, 640, 3), (130, 130, 130), np.uint8)) is True
+    )
+    assert (
+        is_decoder_gray_frame(np.full((360, 640, 3), (128, 128, 128), np.uint8)) is True
+    )
+    # 75% flat mid-gray concealment + 25% motion residual ghosting
+    ghost = np.full((360, 640, 3), (130, 130, 130), np.uint8)
+    ghost[40:140, 100:260] = (40, 180, 220)
+    assert is_decoder_gray_frame(ghost) is True
+    # Normal dark, bright, and solid colored test frames must NOT be rejected
+    assert is_decoder_gray_frame(np.zeros((360, 640, 3), np.uint8)) is False
+    assert is_decoder_gray_frame(np.full((360, 640, 3), 255, np.uint8)) is False
+    assert (
+        is_decoder_gray_frame(np.full((360, 640, 3), (50, 180, 90), np.uint8)) is False
+    )
+    assert (
+        is_decoder_gray_frame(np.full((360, 640, 3), (120, 70, 210), np.uint8)) is False
+    )
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        pytest.skip("ffmpeg not installed in test environment")
+
+    # End-to-end verification: generate an H.264-in-MPEG-PS stream with a corrupted 1st GOP
+    # (or truncated HEVC) followed by a clean keyframe, and confirm _FfmpegStreamDecoder
+    # skips all error-concealment gray frames and delivers only valid video frames.
+    hevc_raw = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x240:r=25,drawbox=x=60:y=60:w=80:h=80:c=red:t=fill",
+            "-t",
+            "2.5",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "keyint=25:bframes=0:repeat-headers=1:log-level=error",
+            "-f",
+            "hevc",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout
+    # Truncate the first HEVC IDR so FFmpeg emits ~25 consecutive gray RGB(130,130,130) frames
+    # before recovering at the 2nd IDR.
+    matches = list(re.finditer(rb"\x00\x00\x00?\x01", hevc_raw))
+    corrupt_stream = bytearray()
+    truncated_first = False
+    for idx, m in enumerate(matches):
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(hevc_raw)
+        nal = hevc_raw[m.start() : end]
+        nal_type = (hevc_raw[m.end()] >> 1) & 0x3F
+        if nal_type in (19, 20, 21) and not truncated_first:
+            truncated_first = True
+            corrupt_stream.extend(nal[:20])
+        else:
+            corrupt_stream.extend(nal)
+    assert truncated_first
+
+    # Wrap in raw receiver queue (payload_type=None lets FFmpeg auto-detect raw HEVC)
+    rec = RtpStreamReceiver("127.0.0.1", 0, transport="tcp")
+    try:
+        dec = _FfmpegStreamDecoder(rec, ffmpeg_bin)
+        try:
+            # Feed the corrupted-start + recovered-second-GOP stream into the decoder queue
+            data = bytes(corrupt_stream)
+            for off in range(0, len(data), 1400):
+                dec._q.put(data[off : off + 1400])
+            dec._q.put(None)
+
+            got_frames = []
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    fr = dec.read(timeout=0.3)
+                except OSError:
+                    break
+                if fr is not None:
+                    assert not is_decoder_gray_frame(fr)
+                    got_frames.append(fr)
+                    break
+            assert got_frames, (
+                "decoder should recover and deliver a valid non-gray frame"
+            )
+            assert dec._gray_dropped >= 1, (
+                "corrupt HEVC gray frames must have been filtered"
+            )
+        finally:
+            dec.close()
+    finally:
+        rec.close()
